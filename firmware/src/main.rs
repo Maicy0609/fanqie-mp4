@@ -26,6 +26,7 @@ mod power;
 #[allow(dead_code)]
 mod settings;
 mod storage;
+mod sync;
 mod touch;
 #[allow(dead_code)]
 mod ui;
@@ -42,17 +43,42 @@ use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::wifi::WifiState;
 
 /// 骨架阶段的屏状态：阅读占位页 / 设置占位页 / Wi-Fi 屏 /
-/// 服务器地址键盘。完整导航状态机（锁屏→主屏→电子书）在
-/// reader-core nav，接入时替换这里，不要在此长出第二套导航。
+/// 同步屏 / 服务器地址与 Token 键盘。完整导航状态机
+/// （锁屏→主屏→电子书）在 reader-core nav，接入时替换
+/// 这里，不要在此长出第二套导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Reading,
     Settings,
     Wifi,
-    /// 服务器地址键盘；`return_to_wifi` 决定关键盘后回哪屏。
+    /// 手动同步屏（进屏不联网，点「开始同步」才联网）。
+    Sync,
+    /// 服务器地址键盘；`return_to` 决定关键盘后回哪屏。
     ServerKeyboard {
-        return_to_wifi: bool,
+        return_to: KbReturn,
     },
+    /// 同步 Token 键盘（掩码）；`return_to` 同上。
+    TokenKeyboard {
+        return_to: KbReturn,
+    },
+}
+
+/// 键盘屏关闭后回哪屏（设置/Wi-Fi/同步三处都能进键盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KbReturn {
+    Settings,
+    Wifi,
+    Sync,
+}
+
+impl KbReturn {
+    fn screen(self) -> Screen {
+        match self {
+            KbReturn::Settings => Screen::Settings,
+            KbReturn::Wifi => Screen::Wifi,
+            KbReturn::Sync => Screen::Sync,
+        }
+    }
 }
 
 /// 睡眠开关：INT 实测（方案书 §7 第 3 项）决定分支后再打开，
@@ -122,6 +148,12 @@ fn main() {
             None
         }
     };
+
+    // --- 同步服务：读 NVS token + 当前服务器地址建配置，
+    // 不联网（手动同步口径，见 sync 模块头）。地址真相源
+    // 在 WifiService，变更后 refresh_config 同步过来。
+    let mut sync_service =
+        sync::SyncService::new(wifi_service.as_ref().and_then(|s| s.server_address()));
 
     // BOOT 键（GPIO0，低有效）：骨架里作下一页键。
     // 注意它同时是 strapping/下载模式脚，只在运行期读电平，
@@ -198,7 +230,7 @@ fn main() {
         // 非阅读屏周期重绘占位色块（扫描已用秒数/连接状态
         // 变化靠它刷新；完整 UI 后改为状态变化才重绘）。
         if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
-            render_screen(&mut display, screen, wifi_service.as_ref());
+            render_screen(&mut display, screen, wifi_service.as_ref(), &sync_service);
             last_redraw = Instant::now();
         }
 
@@ -227,7 +259,12 @@ fn main() {
                                     // 骨架阶段中间热区进设置占位页，
                                     // Wi-Fi 入口在设置里。
                                     screen = Screen::Settings;
-                                    render_screen(&mut display, screen, wifi_service.as_ref());
+                                    render_screen(
+                                        &mut display,
+                                        screen,
+                                        wifi_service.as_ref(),
+                                        &sync_service,
+                                    );
                                     last_redraw = Instant::now();
                                     None
                                 }
@@ -239,34 +276,84 @@ fn main() {
                                 point.y,
                                 &mut device_settings,
                                 wifi_service.as_mut(),
+                                &mut sync_service,
                             );
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &sync_service,
+                            );
                             last_redraw = Instant::now();
                         }
                         Screen::Wifi => {
                             screen = handle_wifi_tap(point.x, point.y, wifi_service.as_mut());
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &sync_service,
+                            );
                             last_redraw = Instant::now();
                         }
-                        Screen::ServerKeyboard { return_to_wifi } => {
+                        Screen::Sync => {
+                            screen = handle_sync_tap(
+                                point.x,
+                                point.y,
+                                wifi_service.as_mut(),
+                                &mut sync_service,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &sync_service,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::ServerKeyboard { return_to } => {
                             if let Some(service) = wifi_service.as_mut() {
                                 if let Some(keyboard) = service.server_keyboard() {
                                     if let Some(key) =
                                         ui::keyboard_tap_at(keyboard, point.x, point.y)
                                     {
                                         if service.press_server_key(key) {
-                                            screen = if return_to_wifi {
-                                                Screen::Wifi
-                                            } else {
-                                                Screen::Settings
-                                            };
+                                            screen = return_to.screen();
+                                            // 地址可能变了，同步配置跟上。
+                                            sync_service.refresh_config(service.server_address());
                                         } else if let Some(notice) = service.server_notice() {
                                             log::info!("server keyboard: {notice}");
                                         }
                                     }
                                 }
                             }
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &sync_service,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::TokenKeyboard { return_to } => {
+                            if let Some(keyboard) = sync_service.token_keyboard() {
+                                if let Some(key) = ui::keyboard_tap_at(keyboard, point.x, point.y) {
+                                    if sync_service.press_token_key(key) {
+                                        screen = return_to.screen();
+                                        sync_service.refresh_config(
+                                            wifi_service.as_ref().and_then(|s| s.server_address()),
+                                        );
+                                    } else if let Some(notice) = sync_service.token_notice() {
+                                        log::info!("token keyboard: {notice}");
+                                    }
+                                }
+                            }
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &sync_service,
+                            );
                             last_redraw = Instant::now();
                         }
                     }
@@ -359,6 +446,7 @@ fn render_screen(
     display: &mut Option<display::Display>,
     screen: Screen,
     wifi_service: Option<&wifi::WifiService>,
+    sync_service: &sync::SyncService,
 ) {
     let Some(display) = display.as_mut() else {
         return;
@@ -370,7 +458,12 @@ fn render_screen(
             Some(service) => display.render_wifi_placeholder(service.flow()),
             None => display.render_settings_placeholder(),
         },
+        Screen::Sync => display.render_sync_placeholder(sync_service.state()),
         Screen::ServerKeyboard { .. } => match wifi_service.and_then(|s| s.server_keyboard()) {
+            Some(keyboard) => display.render_keyboard_placeholder(keyboard),
+            None => display.render_settings_placeholder(),
+        },
+        Screen::TokenKeyboard { .. } => match sync_service.token_keyboard() {
             Some(keyboard) => display.render_keyboard_placeholder(keyboard),
             None => display.render_settings_placeholder(),
         },
@@ -388,6 +481,7 @@ fn handle_settings_tap(
     y: u16,
     device_settings: &mut settings::Settings,
     wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
 ) -> Screen {
     match ui::settings_row_at(x, y) {
         Some(ui::SettingsRow::Wifi) => {
@@ -430,11 +524,28 @@ fn handle_settings_tap(
                 );
                 service.open_server_keyboard();
                 Screen::ServerKeyboard {
-                    return_to_wifi: false,
+                    return_to: KbReturn::Settings,
                 }
             } else {
                 Screen::Settings
             }
+        }
+        Some(ui::SettingsRow::SyncToken) => {
+            log::info!(
+                "settings: open token keyboard (saved={})",
+                sync_service.token_saved()
+            );
+            sync_service.open_token_keyboard();
+            Screen::TokenKeyboard {
+                return_to: KbReturn::Settings,
+            }
+        }
+        Some(ui::SettingsRow::Sync) => {
+            log::info!(
+                "settings: open sync screen (state={}, no auto network)",
+                sync_service.state().message()
+            );
+            Screen::Sync
         }
         None => Screen::Reading,
     }
@@ -460,7 +571,7 @@ fn handle_wifi_tap(x: u16, y: u16, wifi_service: Option<&mut wifi::WifiService>)
         ui::WifiTap::ServerAddress => {
             service.open_server_keyboard();
             return Screen::ServerKeyboard {
-                return_to_wifi: true,
+                return_to: KbReturn::Wifi,
             };
         }
         ui::WifiTap::Key(key) => service.press_password_key(key),
@@ -471,7 +582,7 @@ fn handle_wifi_tap(x: u16, y: u16, wifi_service: Option<&mut wifi::WifiService>)
                 (WifiState::Connected, 0) => {
                     service.open_server_keyboard();
                     return Screen::ServerKeyboard {
-                        return_to_wifi: true,
+                        return_to: KbReturn::Wifi,
                     };
                 }
                 (WifiState::Connected, 1) => service.disconnect(),
@@ -484,4 +595,48 @@ fn handle_wifi_tap(x: u16, y: u16, wifi_service: Option<&mut wifi::WifiService>)
         }
     }
     Screen::Wifi
+}
+
+/// 同步屏点按分发（命中几何在 ui::sync_tap_at）。
+/// 「开始同步」是唯一联网入口：Wi-Fi 未连接时 SyncService
+/// 只提示、不自动联网。返回下一屏。
+fn handle_sync_tap(
+    x: u16,
+    y: u16,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+) -> Screen {
+    let Some(tap) = ui::sync_tap_at(x, y) else {
+        return Screen::Sync;
+    };
+    match tap {
+        ui::SyncTap::Start => {
+            let connected = wifi_service
+                .as_ref()
+                .is_some_and(|s| s.flow().connected_ssid().is_some());
+            // 阻塞执行完整同步（串行请求+pacing），期间
+            // 同步屏停在当前帧；完成后由调用方重绘结果横幅。
+            sync_service.start_sync(connected);
+            if let Some(notice) = sync_service.notice() {
+                log::info!("sync: {notice}");
+            }
+            Screen::Sync
+        }
+        ui::SyncTap::ServerAddress => match wifi_service {
+            Some(service) => {
+                service.open_server_keyboard();
+                Screen::ServerKeyboard {
+                    return_to: KbReturn::Sync,
+                }
+            }
+            None => Screen::Sync,
+        },
+        ui::SyncTap::Token => {
+            sync_service.open_token_keyboard();
+            Screen::TokenKeyboard {
+                return_to: KbReturn::Sync,
+            }
+        }
+        ui::SyncTap::Back => Screen::Settings,
+    }
 }

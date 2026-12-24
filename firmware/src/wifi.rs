@@ -750,7 +750,7 @@ fn save_server_address(address: &str) -> Result<()> {
 /// 读 NVS blob。无 key/命名空间返回 None；长度先探后读，
 /// 上限 256 字节（凭据编码最长 4+32+63=99，地址 ≤128 字符，
 /// 超限视为损坏数据拒绝，避免按损坏长度分配）。
-fn get_blob(key: &core::ffi::CStr) -> Result<Option<Vec<u8>>> {
+pub(crate) fn get_blob(key: &core::ffi::CStr) -> Result<Option<Vec<u8>>> {
     const MAX_BLOB_LEN: usize = 256;
     unsafe {
         let mut handle: sys::nvs_handle_t = 0;
@@ -795,7 +795,7 @@ fn get_blob(key: &core::ffi::CStr) -> Result<Option<Vec<u8>>> {
 
 /// 写 NVS blob 并 commit（凭据/地址丢了要重输，commit 语义
 /// 与 bookmark 一致，不赌 EspNvs 包装的自动 commit 行为）。
-fn set_blob(key: &core::ffi::CStr, bytes: &[u8]) -> Result<()> {
+pub(crate) fn set_blob(key: &core::ffi::CStr, bytes: &[u8]) -> Result<()> {
     unsafe {
         let mut handle: sys::nvs_handle_t = 0;
         check(sys::nvs_open(

@@ -335,7 +335,7 @@ impl Display {
         );
     }
 
-    /// 设置页占位渲染：米白底 + Wi-Fi 相关三行色块。
+    /// 设置页占位渲染：米白底 + 设置行色块。
     /// TODO: 字库接入后画行标题/值（Wi-Fi 状态、扫描时长
     /// 档位、服务器地址）；现在只有色块，靠串口日志确认状态，
     /// 不要把色块当成设置页已完成。
@@ -415,6 +415,36 @@ impl Display {
                     fb.fill_rect(rect.x, rect.y, rect.w, rect.h, 0xFFFF);
                 }
             }
+        }
+    }
+
+    /// 同步屏占位渲染：状态大横幅（颜色随状态：进行中
+    /// 强调色、完成强调色、失败深色、未同步白色）+ 四个
+    /// 纵向大按钮色块，几何来自 sync-client 与 ui 命中
+    /// 共用。TODO: 字库接入后画横幅文案（SyncState::
+    /// message）与按钮标签；现在靠串口日志确认状态。
+    pub fn render_sync_placeholder(&mut self, state: &sync_client::SyncState) {
+        let fb = &mut self.framebuffer;
+        fb.fill(crate::ui::COLOR_BG_MI_WHITE);
+        fb.fill_rect(0, 0, board::LCD_WIDTH, 30, crate::ui::COLOR_BORDER);
+        let banner = sync_client::sync_status_banner_rect();
+        let banner_color = match state {
+            sync_client::SyncState::Idle => 0xFFFF,
+            sync_client::SyncState::Running { .. } | sync_client::SyncState::Done(_) => {
+                crate::ui::COLOR_ACCENT
+            }
+            sync_client::SyncState::Failed { .. } => crate::ui::COLOR_INK,
+        };
+        fb.fill_rect(banner.x, banner.y, banner.w, banner.h, banner_color);
+        for index in 0..sync_client::SYNC_BUTTON_COUNT {
+            let rect = sync_client::sync_button_rect(index);
+            // 「开始同步」是主操作，强调色；其余白色。
+            let color = if index == 0 {
+                crate::ui::COLOR_ACCENT
+            } else {
+                0xFFFF
+            };
+            fb.fill_rect(rect.x, rect.y, rect.w, rect.h, color);
         }
     }
 

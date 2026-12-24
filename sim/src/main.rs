@@ -40,6 +40,16 @@ enum Screen {
     Home,
     Wifi,
     Keyboard,
+    Sync,
+}
+
+/// 同步屏状态变体（离屏渲染对照用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncSampleState {
+    Idle,
+    Running,
+    Done,
+    Failed,
 }
 
 /// Wi-Fi 屏状态变体（离屏渲染对照用）。
@@ -52,11 +62,13 @@ enum WifiSampleState {
     Failed,
 }
 
-/// 键盘屏输入目标：Wi-Fi 密码 / 同步服务器地址（同一键盘）。
+/// 键盘屏输入目标：Wi-Fi 密码 / 同步服务器地址 / 同步
+/// Token（同一键盘，Token 掩码）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyboardTarget {
     Password,
     Server,
+    Token,
 }
 
 struct Args {
@@ -68,6 +80,7 @@ struct Args {
     window: bool,
     locked_cooldown: bool,
     wifi_state: WifiSampleState,
+    sync_state: SyncSampleState,
     keyboard_page: reader_core::keyboard::KeyboardPage,
     keyboard_shift: reader_core::keyboard::ShiftState,
     keyboard_reveal: bool,
@@ -84,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
         window: false,
         locked_cooldown: false,
         wifi_state: WifiSampleState::List,
+        sync_state: SyncSampleState::Idle,
         keyboard_page: reader_core::keyboard::KeyboardPage::Letters,
         keyboard_shift: reader_core::keyboard::ShiftState::Off,
         keyboard_reveal: false,
@@ -100,7 +114,7 @@ fn parse_args() -> Result<Args, String> {
             "--screen" => {
                 let v = iter
                     .next()
-                    .ok_or("--screen needs reading|catalog|lock|home|wifi|keyboard")?;
+                    .ok_or("--screen needs reading|catalog|lock|home|wifi|keyboard|sync")?;
                 args.screen = match v.as_str() {
                     "reading" => Screen::Reading,
                     "catalog" | "jump" => Screen::Catalog,
@@ -108,10 +122,11 @@ fn parse_args() -> Result<Args, String> {
                     "home" => Screen::Home,
                     "wifi" => Screen::Wifi,
                     "keyboard" => Screen::Keyboard,
+                    "sync" => Screen::Sync,
                     other => {
                         return Err(format!(
                             "invalid --screen value: {other} \
-                             (reading|catalog|lock|home|wifi|keyboard)"
+                             (reading|catalog|lock|home|wifi|keyboard|sync)"
                         ))
                     }
                 };
@@ -159,6 +174,23 @@ fn parse_args() -> Result<Args, String> {
                     }
                 };
             }
+            "--sync-state" => {
+                let v = iter
+                    .next()
+                    .ok_or("--sync-state needs idle|running|done|failed")?;
+                args.sync_state = match v.as_str() {
+                    "idle" => SyncSampleState::Idle,
+                    "running" => SyncSampleState::Running,
+                    "done" => SyncSampleState::Done,
+                    "failed" => SyncSampleState::Failed,
+                    other => {
+                        return Err(format!(
+                            "invalid --sync-state value: {other} \
+                             (idle|running|done|failed)"
+                        ))
+                    }
+                };
+            }
             "--keyboard-page" => {
                 use reader_core::keyboard::KeyboardPage;
                 let v = iter
@@ -195,13 +227,14 @@ fn parse_args() -> Result<Args, String> {
             "--keyboard-target" => {
                 let v = iter
                     .next()
-                    .ok_or("--keyboard-target needs password|server")?;
+                    .ok_or("--keyboard-target needs password|server|token")?;
                 args.keyboard_target = match v.as_str() {
                     "password" => KeyboardTarget::Password,
                     "server" => KeyboardTarget::Server,
+                    "token" => KeyboardTarget::Token,
                     other => {
                         return Err(format!(
-                            "invalid --keyboard-target value: {other} (password|server)"
+                            "invalid --keyboard-target value: {other} (password|server|token)"
                         ))
                     }
                 };
@@ -209,11 +242,12 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "fanqie-sim — 320x480 reader simulator\n\n\
-                     USAGE:\n  fanqie-sim [--screen reading|catalog|lock|home|wifi|keyboard] [--png <path>] [--page <n>]\n  \
+                     USAGE:\n  fanqie-sim [--screen reading|catalog|lock|home|wifi|keyboard|sync] [--png <path>] [--page <n>]\n  \
                      fanqie-sim [--font <path>] [--font-index <n>] [--locked-cooldown]\n  \
                      fanqie-sim [--wifi-state list|scanning|connecting|connected|failed]\n  \
                      fanqie-sim [--keyboard-page letters|symbols|more] [--keyboard-shift off|once|locked]\n  \
-                     fanqie-sim [--keyboard-reveal] [--keyboard-target password|server]\n  \
+                     fanqie-sim [--keyboard-reveal] [--keyboard-target password|server|token]\n  \
+                     fanqie-sim [--sync-state idle|running|done|failed]\n  \
                      fanqie-sim --window   (requires building with --features window)\n\n\
                      Default: render reading page 1 to ./sim-page.png (offscreen,\n\
                      headless-safe). --screen catalog renders the chapter-jump\n\
@@ -224,7 +258,9 @@ fn parse_args() -> Result<Args, String> {
                      the Wi-Fi list to ./sim-wifi.png (--wifi-state picks the\n\
                      scanning/connecting/connected/failed variants); --screen\n\
                      keyboard the English keyboard to ./sim-keyboard.png\n\
-                     (--keyboard-* picks page/shift/reveal/target variants)."
+                     (--keyboard-* picks page/shift/reveal/target variants); --screen\
+                     sync the manual-sync screen to ./sim-sync.png (--sync-state picks\
+                     the running/done/failed variants)."
                 );
                 std::process::exit(0);
             }
@@ -277,8 +313,15 @@ fn main() -> ExitCode {
                 WifiSampleState::Connected => "sim-wifi-connected.png",
                 WifiSampleState::Failed => "sim-wifi-failed.png",
             },
+            Screen::Sync => match args.sync_state {
+                SyncSampleState::Idle => "sim-sync.png",
+                SyncSampleState::Running => "sim-sync-running.png",
+                SyncSampleState::Done => "sim-sync-done.png",
+                SyncSampleState::Failed => "sim-sync-failed.png",
+            },
             Screen::Keyboard => match (args.keyboard_target, args.keyboard_page) {
                 (KeyboardTarget::Server, _) => "sim-keyboard-server.png",
+                (KeyboardTarget::Token, _) => "sim-keyboard-token.png",
                 (_, reader_core::keyboard::KeyboardPage::Symbols) => "sim-keyboard-symbols.png",
                 (_, reader_core::keyboard::KeyboardPage::MoreSymbols) => {
                     "sim-keyboard-more-symbols.png"
@@ -352,6 +395,16 @@ fn main() -> ExitCode {
             }
             format!("wifi screen ({:?})", flow.state())
         }
+        Screen::Sync => {
+            let flow = match args.sync_state {
+                SyncSampleState::Idle => sample::sync_flow_idle(),
+                SyncSampleState::Running => sample::sync_flow_running(),
+                SyncSampleState::Done => sample::sync_flow_done(),
+                SyncSampleState::Failed => sample::sync_flow_failed(),
+            };
+            render::render_sync(&mut fb, &renderer, &flow);
+            format!("sync screen ({})", flow.state().message())
+        }
         Screen::Keyboard => {
             let (mut input, title, label, placeholder) = match args.keyboard_target {
                 KeyboardTarget::Password => (
@@ -369,6 +422,12 @@ fn main() -> ExitCode {
                     "同步服务器",
                     "服务器地址",
                     "如 http://192.168.1.10:18921",
+                ),
+                KeyboardTarget::Token => (
+                    sample::keyboard_token_input(),
+                    "同步 Token",
+                    "Token（掩码显示）",
+                    "输入同步 Token",
                 ),
             };
             sample::adjust_keyboard_sample(
