@@ -1,0 +1,35 @@
+{
+  "format": "FQF1",
+  "format_version": 1,
+  "px": 20,
+  "bpp": 4,
+  "glyph_count": 7552,
+  "glyph_bytes": 200,
+  "blob_bytes": 1601056,
+  "blob_sha256": "fc849bdee680df72519e7e579d59f20afd3268889667a226980e28fc2e108afc",
+  "charset": "gb2312",
+  "charset_counts": {
+    "gb2312_symbols": 682,
+    "gb2312_level1_hanzi": 3755,
+    "gb2312_level2_hanzi": 3008,
+    "ascii_printable": 95,
+    "fullwidth_forms": 94,
+    "extra_punctuation": 60
+  },
+  "charset_total_requested": 7552,
+  "missing_from_source": [],
+  "rasterize": {
+    "supersample": 4,
+    "em_scale": 0.94,
+    "baseline_frac": 0.82,
+    "quantize": "16 grey levels, round-to-nearest"
+  },
+  "source_font": {
+    "file": "NotoSansCJKsc-Regular.otf",
+    "index": 0,
+    "sha256": "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b",
+    "url": "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+    "license": "SIL Open Font License 1.1 (see LICENSE-OFL.txt)"
+  },
+  "generated_by": "sim/tools/font_subset.py"
+}

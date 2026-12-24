@@ -1,8 +1,7 @@
 # 中文字体子集方案
 
-> 状态：设计稿，未实现。工具骨架在 [`sim/tools/font_subset.py`](../sim/tools/font_subset.py)
-> （参数与流程已定，栅格化/打包为 TODO）。模拟器现用系统 Noto Sans CJK
-> 矢量字体渲染，仅验证布局；固件上板用本文的子集字库。
+> 状态：已实现（见文末「已落地」）。工具在 [`sim/tools/font_subset.py`](../sim/tools/font_subset.py)，
+> 模拟器默认用子集点阵字库渲染，固件 TF 三档为主、内置 16px 兜底。
 
 ## 为什么要子集化
 
@@ -75,3 +74,32 @@ Flash 里只留一份最小字库（16px/1bpp/常用 3500 字，约 140KB 量级
 
 源字体选 Noto Sans/Serif CJK SC（SIL OFL 1.1，可自由使用与再分发，
 子集产物需保留许可证声明，manifest 里记录）。**禁用 CC-NC 授权字体/代码**。
+
+## 已落地（feat/font-subset）
+
+- 工具：`sim/tools/font_subset.py` 已实现栅格化/打包（Pillow 4x
+  超采样、em 缩放 0.94、基线 0.82、LANCZOS 降采样量化）。
+  源字体 Noto Sans CJK SC（SIL OFL 1.1），从 notofonts/noto-cjk
+  官方仓下载 `NotoSansCJKsc-Regular.otf`，SHA-256 与来源 URL
+  记录在每份 manifest；许可证文本随字库分发
+  （`assets/font/LICENSE-OFL.txt`、`firmware/assets/LICENSE-OFL.txt`）。
+- 字集：GB2312 符号 682 + 一级 3755 + 二级 3008 + ASCII 可打印
+  95 + 全角形式 94 + 额外标点（含 □），去重共 **7552 字**，
+  源字体全覆盖、零缺字。
+- 产物（`FQF1` v1：32B 头 + 12B/字排序索引二分查找 + 定长
+  方格位图，CRC32 校验；格式细则见工具文件头）：
+  - TF 三档 4bpp 灰度 `assets/font/font{16,20,24}.bin`：
+    1,057,312 / 1,601,056 / 2,265,632 字节，合计约 4.92MB。
+    使用时把 `assets/font/` 拷到 TF 卡 `font/` 目录，固件开机
+    读入 PSRAM 并校验 CRC，损坏/缺失自动降级兜底。
+  - Flash 兜底 `firmware/assets/font16-1bpp.bin`：同字集
+    16px/1bpp，332,320 字节，`include_bytes!` 进 app 分区，
+    无卡时界面文字全靠它（大字号缩放放大，会糊不缺字）。
+- 读取：`reader-core::font::BitmapFont`（no_std、零拷贝借用
+  blob），查字二分查找，缺字画 □（次选 ?）并计数，
+  `glyph_set()` 对接导入期缺字回退。
+- sim 默认用真字库渲染（`--no-bitmap-font` 切回矢量对照），
+  档位间字号双线性缩放；固件 Wi-Fi/键盘/设置屏已改真文字。
+- 未验证：TF 实卡读取与上板显示效果（等实机），16px/1bpp
+  兜底的实际可读性，生僻字增量补字流程（`--books` 已支持
+  扫描书库用字并集，尚未接同步流程）。
