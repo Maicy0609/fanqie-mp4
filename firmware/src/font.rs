@@ -121,6 +121,9 @@ impl Fonts {
         px: u8,
         color: u16,
     ) -> i32 {
+        // font 借用了 self 的字库数据，缺字计数先取出本地累加，
+        // 画完再合并回去，避免与 font 的不可变借用冲突。
+        let mut missing = core::mem::take(&mut self.missing);
         let font = self.pick(px);
         let tier = f32::from(font.px());
         let scale = f32::from(px) / tier;
@@ -128,7 +131,7 @@ impl Fonts {
         for ch in text.chars() {
             let advance = font.advance(ch) as f32 * scale;
             if !ch.is_whitespace() {
-                match font.resolve(ch, &mut self.missing) {
+                match font.resolve(ch, &mut missing) {
                     Some(glyph) => {
                         let top = baseline_y as f32 - f32::from(px) * 0.82;
                         let dest = i32::from(px);
@@ -160,6 +163,7 @@ impl Fonts {
             }
             pen += advance;
         }
+        self.missing.missing_count += missing.missing_count;
         pen.round() as i32
     }
 }
