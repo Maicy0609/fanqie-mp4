@@ -1,0 +1,184 @@
+//! 字库接入：TF 卡完整三档为主、Flash 内置 16px 最小字库兜底
+//! （docs/font-subset.md「TF 卡为主、Flash 兜底」）。
+//!
+//! - TF：`/sdcard/font/font{16,20,24}.bin`（4bpp 灰度，GB2312
+//!   一级+二级+标点+ASCII+全角，共 7552 字），开机时整文件读入
+//!   PSRAM（`CONFIG_SPIRAM_USE_MALLOC` + 16KB 阈值，大块分配走
+//!   PSRAM），解析 + CRC 校验通过才用；文件缺失/损坏只打日志，
+//!   降级到兜底字库，不阻塞开机（无卡也要能看界面）。
+//! - 兜底：`firmware/assets/font16-1bpp.bin`（同字集 16px/1bpp，
+//!   约 325KB）`include_bytes!` 进 app 分区。无 TF 时界面文字
+//!   全部靠它，缺字画 □ 并计数（`missing`），不静默吞字。
+//! - 字形数据由 `sim/tools/font_subset.py` 从 Noto Sans CJK SC
+//!   （SIL OFL 1.1）栅格化，许可证文本在 `assets/font/` 与
+//!   `firmware/assets/` 的 `LICENSE-OFL.txt`，随字库一起分发。
+//!
+//! 请求字号在档位之间时从不小于它的档位双线性缩放（与 sim 同
+//! 口径），保证布局宽度不随字库来源漂移；无 TF 时大字号从
+//! 16px 兜底放大，会糊但不溢出、不缺字。
+
+use reader_core::{BitmapFont, MissingGlyphCounter};
+
+use crate::display::FrameBuffer;
+
+/// 内置兜底字库（16px/1bpp/7552 字）。编译期嵌入，解析失败是
+/// 构建期资产错误，开机日志会报（见 `Fonts::load`）。
+static FALLBACK_FONT16: &[u8] = include_bytes!("../assets/font16-1bpp.bin");
+
+/// TF 字库目录：把仓库 `assets/font/` 拷到卡上 `font/` 即可。
+const TF_FONT_DIR: &str = "/sdcard/font";
+
+pub struct Fonts {
+    /// TF 上成功加载的档位 (px, blob)，按 px 升序。
+    tf_tiers: Vec<(u8, Vec<u8>)>,
+    /// 缺字计数（画 □ 的次数），日志/设置页上报用。
+    pub missing: MissingGlyphCounter,
+}
+
+impl Fonts {
+    /// 加载字库：先验兜底，再逐档尝试 TF。TF 未挂载时读文件
+    /// 自然失败，统一降级兜底，不需要调用方传挂载状态。
+    pub fn load() -> Self {
+        match BitmapFont::parse(FALLBACK_FONT16) {
+            Ok(font) => log::info!(
+                "font: built-in fallback {}px/{}bpp, {} glyphs ({} bytes)",
+                font.px(),
+                font.bpp(),
+                font.glyph_count(),
+                FALLBACK_FONT16.len()
+            ),
+            Err(e) => log::error!("font: built-in fallback blob invalid: {e:?}"),
+        }
+        let mut tf_tiers = Vec::new();
+        for px in [16u8, 20, 24] {
+            let path = format!("{TF_FONT_DIR}/font{px}.bin");
+            match std::fs::read(&path) {
+                Ok(data) => match BitmapFont::parse(&data) {
+                    Ok(font) if font.px() == px => match font.verify_crc() {
+                        Ok(()) => {
+                            log::info!(
+                                "font: TF {path} {}px/{}bpp, {} glyphs ({} bytes)",
+                                font.px(),
+                                font.bpp(),
+                                font.glyph_count(),
+                                data.len()
+                            );
+                            tf_tiers.push((px, data));
+                        }
+                        Err(e) => {
+                            log::warn!("font: TF {path} CRC check failed: {e:?}, ignoring")
+                        }
+                    },
+                    Ok(font) => log::warn!(
+                        "font: TF {path} px mismatch ({} != {px}), ignoring",
+                        font.px()
+                    ),
+                    Err(e) => log::warn!("font: TF {path} parse failed: {e:?}, ignoring"),
+                },
+                Err(e) => log::info!("font: TF {path} not loaded ({e}), using fallback"),
+            }
+        }
+        Self {
+            tf_tiers,
+            missing: MissingGlyphCounter::new(),
+        }
+    }
+
+    /// TF 三档是否齐全（设置页/日志显示字库状态用）。
+    pub fn tf_tier_count(&self) -> usize {
+        self.tf_tiers.len()
+    }
+
+    /// 选档：不小于请求字号的最小 TF 档；没有则最大 TF 档；
+    /// TF 全无则内置 16px 兜底。
+    fn pick(&self, px: u8) -> BitmapFont<'_> {
+        let chosen = self
+            .tf_tiers
+            .iter()
+            .find(|(tier_px, _)| *tier_px >= px)
+            .or_else(|| self.tf_tiers.last());
+        match chosen {
+            Some((_, data)) => BitmapFont::parse(data).expect("TF font blob validated at load"),
+            None => BitmapFont::parse(FALLBACK_FONT16)
+                .expect("built-in fallback font validated at load"),
+        }
+    }
+
+    /// 文本在请求字号下的像素宽（缺字按 □ 宽计，与绘制一致）。
+    pub fn text_width(&self, text: &str, px: u8) -> i32 {
+        let font = self.pick(px);
+        (font.text_width(text) as f32 * f32::from(px) / f32::from(font.px())).round() as i32
+    }
+
+    /// 画一行文本，基线在 `baseline_y`，返回末尾 x。缺字画 □
+    /// 并计数；缩放口径与 sim 一致（基线在字格 0.82 处）。
+    pub fn draw_text(
+        &mut self,
+        fb: &mut FrameBuffer,
+        text: &str,
+        x: i32,
+        baseline_y: i32,
+        px: u8,
+        color: u16,
+    ) -> i32 {
+        let font = self.pick(px);
+        let tier = f32::from(font.px());
+        let scale = f32::from(px) / tier;
+        let mut pen = x as f32;
+        for ch in text.chars() {
+            let advance = font.advance(ch) as f32 * scale;
+            if !ch.is_whitespace() {
+                match font.resolve(ch, &mut self.missing) {
+                    Some(glyph) => {
+                        let top = baseline_y as f32 - f32::from(px) * 0.82;
+                        let dest = i32::from(px);
+                        let max_level = f32::from(glyph.max_level());
+                        for dy in 0..dest {
+                            let sy = (dy as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                            for dx in 0..dest {
+                                let sx = (dx as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                                let level = bilinear(&glyph, sx, sy) / max_level;
+                                if level > 0.0 {
+                                    fb.blend_pixel(
+                                        pen as i32 + dx,
+                                        top as i32 + dy,
+                                        color,
+                                        (level.clamp(0.0, 1.0) * 255.0) as u16,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // 连 □ 都没有（兜底字库损坏时）：画空心框，
+                        // 绝不静默留白。
+                        let w = (advance as i32 - 2).max(2);
+                        let h = (i32::from(px) - 2).max(2);
+                        fb.stroke_rect(pen as i32 + 1, baseline_y - h, w, h + 1, color);
+                    }
+                }
+            }
+            pen += advance;
+        }
+        pen.round() as i32
+    }
+}
+
+/// 双线性采样字格（与 sim 同实现口径）。
+fn bilinear(glyph: &reader_core::Glyph<'_>, sx: f32, sy: f32) -> f32 {
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let sample = |x: i32, y: i32| -> f32 {
+        if x < 0 || y < 0 || x >= i32::from(glyph.px) || y >= i32::from(glyph.px) {
+            0.0
+        } else {
+            f32::from(glyph.pixel(x as u8, y as u8))
+        }
+    };
+    sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
+        + sample(x0 + 1, y0) * fx * (1.0 - fy)
+        + sample(x0, y0 + 1) * (1.0 - fx) * fy
+        + sample(x0 + 1, y0 + 1) * fx * fy
+}
