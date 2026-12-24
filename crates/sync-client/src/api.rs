@@ -402,8 +402,6 @@ pub struct ChapterMeta {
     pub item_id: String,
     pub title: String,
     pub index: u32,
-    /// 目录 `version`（段评 item_version 用；本客户端暂存）。
-    pub version: Option<String>,
 }
 
 /// 一章正文：已去 HTML 标签、按段落切分。
@@ -630,7 +628,6 @@ pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, Syn
             item_id,
             title: field_string(entry, &["title", "chapter_title", "name"]).unwrap_or_default(),
             index: pos as u32,
-            version: field_string(entry, &["version", "item_version"]),
         });
     }
     Ok(chapters)
@@ -906,7 +903,6 @@ mod tests {
         let chapters = parse_directory(200, body).unwrap();
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].index, 1);
-        assert_eq!(chapters[0].version.as_deref(), Some("3"));
     }
 
     #[test]

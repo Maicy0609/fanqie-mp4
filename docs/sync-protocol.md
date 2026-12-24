@@ -39,7 +39,7 @@ scheme 时客户端补 `http://`）。鉴权一律
 |---|---|---|---|---|
 | 读账号书架 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"shelf_list"}`，query 必须为空 | 包装 `{resource, device_id, upstream_status, payload}`；上游失败时 `payload:null` + `error`，HTTP 仍 200 | 账号只读采集默认开启；`--no-account-routes` 关闭后 403 |
 | 读阅读进度 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"progress_list"}` | 同上包装；进度行字段 `book_id/item_id/index/read_timestamp/genre_type` 为字符串数字、`read_progress` 为整数（实测记录） | 同上 |
-| 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`/`version`） | 默认开启（Bearer 必填） |
+| 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`） | 默认开启（Bearer 必填） |
 | 单章正文 | `GET /api/v1/chapters/{item_id}?book_id={book_id}` | 无 body；带 `book_id` 时服务端空 body/非零 code 自动回退 chapters/full | `code` + `data`（正文容器见未验证项）；正文可能是 HTML（`<p idx="N">` 段落） | 同上 |
 | 回传阅读进度 | `POST /api/v1/account/fanqie/progress/update` | JSON body `{book_id, item_id, index, read_progress?, genre_type?}`；时间戳服务端生成，客户端不传 | 包装 `{code:0, action, upstream_status, payload}`，payload 为上游 JSON；`payload.code != 0` 或 `payload:null`+`error` 都算失败 | **账号写默认关闭**，须服务端 `--account-write` 显式开启，关时 403 |
 
@@ -62,12 +62,9 @@ scheme 时客户端补 `http://`）。鉴权一律
 - 常见错误映射：401 token 不对；403 account 路由关闭
   或账号写未开启；429 太频繁；其余 HTTP 状态原样上报。
 
-未使用但文档存在的相关接口（将来按需再接，不要猜）：
-书架增删/分组（`shelf/add|delete|update`，账号写）、
-阅读历史（`account/fanqie/history`，实验性适配）、
-批量正文（`chapters/batch`、`chapters/full`）、书籍
-详情（`books/{id}/detail`）。本客户端第一版只做
-书架/目录/正文/进度读写四件事。
+范围口径（Maicy 定）：设备端只做小说拉取四类——
+书架、章节目录、章节正文、阅读进度读写，上表即全部
+接口，不接其它功能。
 
 ## 手动同步与省电策略
 

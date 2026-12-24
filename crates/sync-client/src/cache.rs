@@ -262,7 +262,6 @@ mod tests {
                     item_id: alloc::format!("900{i}"),
                     title: String::new(),
                     index: i,
-                    version: None,
                 })
                 .collect(),
         );
