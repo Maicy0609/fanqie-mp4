@@ -42,6 +42,18 @@ pub const MAX_SEARCH_QUERY_CHARS: usize = 64;
 /// 其它 tab 一律不请求、不解析。
 pub const SEARCH_TAB_NOVEL: u64 = 3;
 
+/// 批量正文每批最多章数（一键更新分批下载的批大小）。
+///
+/// 取 20 的账：单章正文 HTML 通常几 KB 到十几 KB，20 章
+/// 响应体约 100–300 KB；解析时响应体 + serde_json Value
+/// 树 + 切好的段落三份瞬时共存，峰值仍在 1 MB 量级，
+/// 对板上 8 MB PSRAM（大分配走 PSRAM）可控。再大则峰值
+/// 内存与整批失败要重拉的粒度一起涨，省下的请求数却
+/// 有限（1000 章也只是 50 次 vs 100 次请求）；再小则
+/// 批量收益打折。请求 URL 里 20 个 ≤19 位 id 加逗号
+/// 约 400 字符，无长度问题。
+pub const CHAPTER_BATCH_SIZE: usize = 20;
+
 /// id 合法性上限：文档要求 id 纯数字、为正、≤19 位。
 const MAX_ID_DIGITS: usize = 19;
 /// 进度 `index`（章序号）上限：文档本地校验 ≤10000。
@@ -296,7 +308,9 @@ impl SyncConfig {
 
     /// 单章正文：`GET /api/v1/chapters/{item_id}?book_id=..`
     /// 带 book_id 时服务端空 body/非零 code 自动回退
-    /// chapters/full，客户端不自己重试换链。
+    /// chapters/full，客户端不自己重试换链。一键更新里
+    /// 单章接口只作批量失败/缺章时的回退（见 flow 模块），
+    /// 按需读一章也走它。
     pub fn chapter_request(&self, book_id: &str, item_id: &str) -> Result<HttpRequest, SyncError> {
         if !valid_id(book_id) || !valid_id(item_id) {
             return Err(SyncError::InvalidId);
@@ -304,6 +318,27 @@ impl SyncConfig {
         Ok(self.request(
             HttpMethod::Get,
             &format!("/api/v1/chapters/{item_id}?book_id={book_id}"),
+            None,
+            false,
+        ))
+    }
+
+    /// 批量正文：`GET /api/v1/chapters/batch?item_ids=<逗号分隔>`
+    /// （fanqie-api-collection docs/API.md 声明的形状；
+    /// 文档未声明 `book_id` 参数，不自作主张加）。
+    /// 一批至多 [`CHAPTER_BATCH_SIZE`] 章，超限/为空/含
+    /// 不合法 id 一律本地拒绝、不发请求；分批切分由调用方
+    /// （一键更新状态机）负责。
+    pub fn chapters_batch_request(&self, item_ids: &[&str]) -> Result<HttpRequest, SyncError> {
+        if item_ids.is_empty() || item_ids.len() > CHAPTER_BATCH_SIZE {
+            return Err(SyncError::InvalidBatch);
+        }
+        if item_ids.iter().any(|id| !valid_id(id)) {
+            return Err(SyncError::InvalidId);
+        }
+        Ok(self.request(
+            HttpMethod::Get,
+            &format!("/api/v1/chapters/batch?item_ids={}", item_ids.join(",")),
             None,
             false,
         ))
@@ -375,6 +410,9 @@ pub enum SyncError {
     InvalidProgress,
     /// 搜索关键词不合法（空/含控制字符/超长），未发出请求。
     InvalidQuery,
+    /// 批量正文请求不合法（空批或超过批大小上限），
+    /// 未发出请求。
+    InvalidBatch,
     /// HTTP 401：token 不对。
     Unauthorized,
     /// HTTP 403：account 路由关闭或账号写未开启。
@@ -397,6 +435,7 @@ impl SyncError {
             SyncError::InvalidId => String::from("书籍编号不合法"),
             SyncError::InvalidProgress => String::from("阅读进度超出范围"),
             SyncError::InvalidQuery => String::from("请输入搜索关键词（不超过 64 字）"),
+            SyncError::InvalidBatch => String::from("批量下载章节数不合法"),
             SyncError::Unauthorized => String::from("Token 不对，请检查同步 Token"),
             SyncError::AccountDisabled => String::from("服务端未开启账号功能（或账号写未开启）"),
             SyncError::RateLimited => String::from("同步太频繁，请稍后再试"),
@@ -866,6 +905,157 @@ pub fn parse_chapter(
     })
 }
 
+/// 批量正文响应的条目容器（文档未逐字段声明，容错识别）。
+enum BatchContainer<'a> {
+    List(&'a Vec<Value>),
+    Map(&'a serde_json::Map<String, Value>),
+}
+
+/// 在批量响应里找条目容器。**待联调**：docs/API.md 只声明
+/// `GET /api/v1/chapters/batch?item_ids=<逗号分隔>`，
+/// 响应容器形状未逐字段声明，故按上游常见形状容错：
+/// `data` 是数组、`data` 是以 item_id 为键的 map、
+/// `data.<容器名>` 是数组或 map（chapters/chapter_list/
+/// list/item_data_list/contents）、或顶层同名容器/顶层
+/// 数组。map 形态要求至少一个键是合法 id，避免把单章
+/// `data:{title,content}` 误认成 map。联调确认真实形状
+/// 后收紧（docs/sync-protocol.md 未验证项）。
+fn batch_container(value: &Value) -> Option<BatchContainer<'_>> {
+    const CONTAINERS: &[&str] = &[
+        "chapters",
+        "chapter_list",
+        "list",
+        "item_data_list",
+        "contents",
+        "data",
+    ];
+    let roots = [value.get("data"), Some(value)];
+    for root in roots.into_iter().flatten() {
+        if let Some(arr) = root.as_array() {
+            return Some(BatchContainer::List(arr));
+        }
+        let Some(obj) = root.as_object() else {
+            continue;
+        };
+        for name in CONTAINERS {
+            match obj.get(*name) {
+                Some(Value::Array(arr)) => return Some(BatchContainer::List(arr)),
+                Some(Value::Object(map)) if map.keys().any(|k| valid_id(k)) => {
+                    return Some(BatchContainer::Map(map));
+                }
+                _ => {}
+            }
+        }
+        if obj.keys().any(|k| valid_id(k)) {
+            return Some(BatchContainer::Map(obj));
+        }
+    }
+    None
+}
+
+/// 从批量响应的一条条目里提取 (item_id, 标题, 段落)。
+/// 条目形状容错（待联调）：`{item_id,title,content}`、
+/// 嵌套 `{chapter_data|chapter|data:{...}}`、map 值是
+/// 正文字符串本身；id/标题/正文字段名与单章解析同口径
+/// （content/text/chapter_content，字符串/数字双形态 id）。
+/// 条目自带非零 `code`、正文缺失或切段后为空都算「这章
+/// 没拿到」返回 None，由调用方回退单拉，不拖垮整批。
+fn batch_entry(entry: &Value, key_id: Option<&str>) -> Option<(String, String, Vec<String>)> {
+    if let Some(raw) = entry.as_str() {
+        let item_id = key_id.filter(|id| valid_id(id))?;
+        let paragraphs = html_to_paragraphs(raw);
+        if paragraphs.is_empty() {
+            return None;
+        }
+        return Some((String::from(item_id), String::new(), paragraphs));
+    }
+    let inner = ["chapter_data", "chapter", "data"]
+        .iter()
+        .find_map(|name| entry.get(name).filter(|v| v.is_object()))
+        .unwrap_or(entry);
+    // 条目级业务码非零 = 这章失败（缺章语义），不是整批失败。
+    for obj in [inner, entry] {
+        if let Some(code) = obj.get("code").and_then(Value::as_i64) {
+            if code != 0 {
+                return None;
+            }
+        }
+    }
+    let item_id = field_string(inner, &["item_id", "chapter_id", "id"])
+        .or_else(|| field_string(entry, &["item_id", "chapter_id", "id"]))
+        .or_else(|| key_id.map(String::from))?;
+    if !valid_id(&item_id) {
+        return None;
+    }
+    let raw = field_string(inner, &["content", "text", "chapter_content"])
+        .or_else(|| field_string(entry, &["content", "text", "chapter_content"]))?;
+    let paragraphs = html_to_paragraphs(&raw);
+    if paragraphs.is_empty() {
+        return None;
+    }
+    let title = field_string(inner, &["title", "chapter_title", "name"])
+        .or_else(|| field_string(entry, &["title", "chapter_title", "name"]))
+        .unwrap_or_default();
+    Some((item_id, title, paragraphs))
+}
+
+/// 解析批量正文响应。返回**成功提取到的章节子集**，按
+/// 请求 `item_ids` 的顺序排列（响应顺序不作数）、每个 id
+/// 至多一章（重复条目保留首次）、未请求的章忽略。
+/// 请求了却没返回/提取失败的章不在结果里——那是「缺章」
+/// 不是整批错误，调用方对缺章回退单拉（见 flow 模块）。
+/// 只有 HTTP 错误、顶层业务 code 非零、或容器形状完全
+/// 不可识别时才返回 Err（整批失败）。
+pub fn parse_chapters_batch(
+    status: u16,
+    body: &[u8],
+    book_id: &str,
+    item_ids: &[&str],
+) -> Result<Vec<ChapterContent>, SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    let container = batch_container(&value)
+        .ok_or_else(|| SyncError::Malformed(String::from("chapters batch: container missing")))?;
+    let mut found: alloc::collections::BTreeMap<String, ChapterContent> =
+        alloc::collections::BTreeMap::new();
+    let mut consider = |entry: &Value, key_id: Option<&str>| {
+        if let Some((item_id, title, paragraphs)) = batch_entry(entry, key_id) {
+            // 只留请求过的章（顺带给内存封顶：响应里塞再多
+            // 无关条目也不进结果），重复 id 保留首次。
+            if item_ids.contains(&item_id.as_str()) && !found.contains_key(&item_id) {
+                found.insert(
+                    item_id.clone(),
+                    ChapterContent {
+                        book_id: String::from(book_id),
+                        item_id,
+                        title,
+                        paragraphs,
+                    },
+                );
+            }
+        }
+    };
+    match container {
+        BatchContainer::List(entries) => {
+            for entry in entries {
+                consider(entry, None);
+            }
+        }
+        BatchContainer::Map(map) => {
+            for (key, entry) in map {
+                consider(entry, Some(key));
+            }
+        }
+    }
+    let mut chapters = Vec::new();
+    for item_id in item_ids {
+        if let Some(content) = found.remove(*item_id) {
+            chapters.push(content);
+        }
+    }
+    Ok(chapters)
+}
+
 /// 解析进度回传响应：包装 `{code:0, action, upstream_status,
 /// payload}`，payload 是上游 JSON；payload.code != 0 或
 /// payload 为 null+error 都算失败，不能只看 HTTP 200。
@@ -1230,6 +1420,134 @@ mod tests {
             Err(SyncError::Business { code: 110, .. })
         ));
         assert_eq!(parse_search(401, b"{}"), Err(SyncError::Unauthorized));
+    }
+
+    #[test]
+    fn chapters_batch_request_shape_and_limits() {
+        let req = config()
+            .chapters_batch_request(&["9001", "9002", "9003"])
+            .unwrap();
+        assert_eq!(req.method, HttpMethod::Get);
+        assert!(!req.account);
+        assert!(req.body.is_none());
+        // docs/API.md 形状：item_ids 逗号分隔，不带 book_id。
+        assert_eq!(
+            req.url,
+            "http://192.168.1.10:18921/api/v1/chapters/batch?item_ids=9001,9002,9003"
+        );
+        assert!(req
+            .headers
+            .contains(&("Authorization".into(), "Bearer fqtest".into())));
+        // 空批/超批大小/不合法 id 本地拒绝，不发请求。
+        assert_eq!(
+            config().chapters_batch_request(&[]),
+            Err(SyncError::InvalidBatch)
+        );
+        let full: Vec<String> = (0..CHAPTER_BATCH_SIZE)
+            .map(|i| format!("{}", 9001 + i))
+            .collect();
+        let full_refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        assert!(config().chapters_batch_request(&full_refs).is_ok());
+        let mut over = full_refs.clone();
+        over.push("9999");
+        assert_eq!(
+            config().chapters_batch_request(&over),
+            Err(SyncError::InvalidBatch)
+        );
+        assert_eq!(
+            config().chapters_batch_request(&["9001", "12a"]),
+            Err(SyncError::InvalidId)
+        );
+        assert_eq!(
+            config().chapters_batch_request(&["0"]),
+            Err(SyncError::InvalidId)
+        );
+    }
+
+    #[test]
+    fn parse_chapters_batch_array_shape_requested_order() {
+        // data 数组形态（待联调容错之一）：响应乱序、混入
+        // 未请求章与重复条目，结果按请求顺序、去重、只留
+        // 请求过的；缺的 9003 不在结果里（缺章语义）。
+        let body = r#"{"code":0,"data":[
+            {"item_id":"9002","title":"第二章","content":"<p>乙</p>"},
+            {"item_id":"7777","title":"没请求的","content":"<p>丙</p>"},
+            {"item_id":9001,"chapter_title":"第一章","text":"<p>甲</p>"},
+            {"item_id":"9002","title":"重复","content":"<p>重复内容</p>"}
+        ]}"#
+        .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001", "9002", "9003"]).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].item_id, "9001");
+        assert_eq!(chapters[0].book_id, "111");
+        assert_eq!(chapters[0].paragraphs, vec!["甲"]);
+        assert_eq!(chapters[1].item_id, "9002");
+        assert_eq!(chapters[1].title, "第二章");
+        assert_eq!(chapters[1].paragraphs, vec!["乙"]);
+    }
+
+    #[test]
+    fn parse_chapters_batch_map_and_nested_shapes() {
+        // data 以 item_id 为键的 map：值可以是对象、嵌套
+        // chapter_data、或正文字符串本身。
+        let body = r#"{"code":0,"data":{
+            "9001":{"title":"第一章","content":"<p>甲</p>"},
+            "9002":{"chapter_data":{"title":"第二章","chapter_content":"<p>乙</p>"}},
+            "9003":"<p>丙</p><p>丁</p>"
+        }}"#
+        .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001", "9002", "9003"]).unwrap();
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[1].title, "第二章");
+        assert_eq!(chapters[2].title, "");
+        assert_eq!(chapters[2].paragraphs, vec!["丙", "丁"]);
+
+        // data.<容器名> 数组形态。
+        let body = r#"{"code":0,"data":{"chapters":[
+            {"chapter_id":"9001","content":"正文一"}
+        ]}}"#
+            .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001"]).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].paragraphs, vec!["正文一"]);
+    }
+
+    #[test]
+    fn parse_chapters_batch_missing_and_failed_entries() {
+        // 条目级非零 code / 空正文 = 缺章（不在结果里），
+        // 不是整批错误；容器可识别但一章都没提取到返回空。
+        let body = r#"{"code":0,"data":[
+            {"item_id":"9001","code":100103,"content":"<p>甲</p>"},
+            {"item_id":"9002","content":""},
+            {"item_id":"9003","content":"<p>丙</p>"}
+        ]}"#
+        .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001", "9002", "9003"]).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].item_id, "9003");
+
+        let empty = br#"{"code":0,"data":[]}"#;
+        assert_eq!(
+            parse_chapters_batch(200, empty, "111", &["9001"]),
+            Ok(Vec::new())
+        );
+        // 容器不可识别 / 顶层业务码 / HTTP 错误 = 整批失败。
+        assert!(matches!(
+            parse_chapters_batch(200, br#"{"code":0,"data":"nope"}"#, "111", &["9001"]),
+            Err(SyncError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_chapters_batch(200, br#"{"code":110,"message":"empty"}"#, "111", &["9001"]),
+            Err(SyncError::Business { code: 110, .. })
+        ));
+        assert_eq!(
+            parse_chapters_batch(401, b"{}", "111", &["9001"]),
+            Err(SyncError::Unauthorized)
+        );
+        assert_eq!(
+            parse_chapters_batch(500, b"{}", "111", &["9001"]),
+            Err(SyncError::Http { status: 500 })
+        );
     }
 
     #[test]

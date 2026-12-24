@@ -21,7 +21,9 @@
 //!   serde 响应解析、进度冲突策略（[`resolve_progress`]）、
 //!   离线缓存（[`OfflineCache`]）、手动同步状态机
 //!   （[`SyncFlow`]）、本地书架一键更新状态机
-//!   （[`UpdateFlow`]：逐本检测→逐章下载、失败保留可重试）。
+//!   （[`UpdateFlow`]：逐本检测→分批下载新章节
+//!   （每批 [`CHAPTER_BATCH_SIZE`] 章走 chapters/batch，
+//!   整批失败/缺章回退单章接口）、失败保留可重试）。
 //!   无网络、无时钟、无 async 运行时依赖，
 //!   host 上可用 mock 响应完整单测。
 //! - 固件层：用 esp-idf-svc 的**阻塞** HTTP 客户端逐个执行
@@ -42,8 +44,9 @@
 //! 路径、鉴权、信封形状以 fanqie-api-collection master 的
 //! `docs/API.md` 与 `docs/ACCOUNT-WRITE-API.md` 为准，清单见
 //! 本仓 `docs/sync-protocol.md`。其中 library 的 `payload`
-//! 内层（上游书架/进度行形状）文档未逐字段声明，解析层
-//! 因此做容错提取（多容器、多字段名、字符串/数字双形态），
+//! 内层（上游书架/进度行形状）与 chapters/batch 的响应
+//! 容器形状文档未逐字段声明，解析层因此做容错提取
+//! （多容器、多字段名、字符串/数字双形态），
 //! **未经真实服务联调验证**；联调后应收紧并更新文档。
 
 #![no_std]
@@ -59,11 +62,11 @@ mod flow;
 mod progress;
 
 pub use api::{
-    parse_chapter, parse_directory, parse_progress_list, parse_progress_update_ack, parse_search,
-    parse_shelf, token_keyboard, validate_search_query, validate_token, ChapterContent,
-    ChapterMeta, ConfigError, HttpMethod, HttpRequest, ProgressUpdate, SearchHit, ShelfBook,
-    SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS,
-    SEARCH_TAB_NOVEL,
+    parse_chapter, parse_chapters_batch, parse_directory, parse_progress_list,
+    parse_progress_update_ack, parse_search, parse_shelf, token_keyboard, validate_search_query,
+    validate_token, ChapterContent, ChapterMeta, ConfigError, HttpMethod, HttpRequest,
+    ProgressUpdate, SearchHit, ShelfBook, SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS,
+    CHAPTER_BATCH_SIZE, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS, SEARCH_TAB_NOVEL,
 };
 pub use cache::{CachedChapter, OfflineCache, DEFAULT_CHAPTER_CACHE_BYTES};
 pub use flow::{
