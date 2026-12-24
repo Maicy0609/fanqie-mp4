@@ -17,10 +17,12 @@
 //! esp_lcd_new_panel_io_i2c 的 bus handle 配套；不要混用旧版
 //! i2c_driver_install（legacy 驱动的 port 号不是 bus handle）。
 //!
-//! TODO(构建后对表): io_config 手填值与组件头文件
-//! ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX 宏展开逐项核对
-//! （dev_addr / control_phase_bytes / lcd_cmd_bits /
-//! disable_control_phase），宏是 C 预处理器展开，bindgen 翻不了。
+//! io_config 手填值已对表组件头文件
+//! ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX(400000) 宏展开：
+//! dev_addr=0x3B、control_phase_bytes=1、dc_bit_offset=0、
+//! lcd_cmd_bits=8、disable_control_phase=1、scl_speed_hz=400000；
+//! 宏未设 lcd_param_bits（保持 0），i2c 配置也没有
+//! trans_queue_depth 字段（那是 SPI panel IO 的字段）。
 
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -50,15 +52,18 @@ pub struct Touch<'d> {
     tp: sys::esp_lcd_touch_handle_t,
     /// INT 引脚驱动，持有它中断才有效。引脚类型由调用方传入
     /// （peripherals.pins.gpio3），用 AnyInputPin 擦除具体类型。
-    _int_pin: PinDriver<'d, esp_idf_svc::hal::gpio::AnyInputPin, esp_idf_svc::hal::gpio::Input>,
+    /// esp-idf-hal 0.48 的 PinDriver 只有生命周期 + MODE 两个
+    /// 泛型参数，具体引脚类型在构造时就被擦除了。
+    _int_pin: PinDriver<'d, esp_idf_svc::hal::gpio::Input>,
     last_seen_edges: u32,
 }
 
 impl<'d> Touch<'d> {
-    pub fn new(int_pin: esp_idf_svc::hal::gpio::AnyInputPin) -> Result<Self> {
+    pub fn new(int_pin: esp_idf_svc::hal::gpio::AnyInputPin<'d>) -> Result<Self> {
         // --- INT：输入 + 内部上拉 + 下降沿中断计数 ---
-        let mut pin = PinDriver::input(int_pin)?;
-        pin.set_pull(Pull::Up)?;
+        // esp-idf-hal 0.48：上拉在 PinDriver::input 构造时传入，
+        // set_pull 已是私有方法。
+        let mut pin = PinDriver::input(int_pin, Pull::Up)?;
         pin.set_interrupt_type(InterruptType::NegEdge)?;
         // SAFETY: 回调只做原子计数，无捕获、无阻塞，ISR 安全。
         unsafe {
@@ -75,7 +80,11 @@ impl<'d> Touch<'d> {
             bus_config.i2c_port = -1; // 自动选空闲 port
             bus_config.sda_io_num = board::TOUCH_SDA;
             bus_config.scl_io_num = board::TOUCH_SCL;
-            bus_config.clk_source = sys::i2c_clock_source_t_I2C_CLK_SRC_DEFAULT;
+            // clk_source 在 C 里是匿名 union 成员（__bindgen_anon_1）；
+            // i2c_clock_source_t 是 soc_periph_i2c_clk_src_t 的别名，
+            // 枚举值带原类型名前缀。
+            bus_config.__bindgen_anon_1.clk_source =
+                sys::soc_periph_i2c_clk_src_t_I2C_CLK_SRC_DEFAULT;
             bus_config.glitch_ignore_cnt = 7;
             bus_config.flags.set_enable_internal_pullup(1);
 
@@ -83,19 +92,21 @@ impl<'d> Touch<'d> {
             check(sys::i2c_new_master_bus(&bus_config, &mut bus))?;
 
             // --- Panel IO（等价 ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX
-            //     展开，TODO 与组件头文件对表）---
+            //     展开，已对表组件头，见模块头）---
+            // lcd_param_bits 宏未设、保持 zeroed 的 0，不要顺手填 8。
             let mut io_config: sys::esp_lcd_panel_io_i2c_config_t = core::mem::zeroed();
             io_config.dev_addr = board::TOUCH_I2C_ADDR as u32;
             io_config.control_phase_bytes = 1;
             io_config.dc_bit_offset = 0;
             io_config.lcd_cmd_bits = 8;
-            io_config.lcd_param_bits = 8;
             io_config.scl_speed_hz = I2C_FREQ_HZ;
-            io_config.trans_queue_depth = 1;
             io_config.flags.set_disable_control_phase(1);
 
             let mut io: sys::esp_lcd_panel_io_handle_t = ptr::null_mut();
-            check(sys::esp_lcd_new_panel_io_i2c(bus, &io_config, &mut io))?;
+            // esp_lcd_new_panel_io_i2c 在 C 里是 _Generic 宏（按 bus
+            // 类型分发 v1/v2），bindgen 生成不了；新版 I2C master
+            // bus handle 对应 _v2，legacy port 号才用 _v1。
+            check(sys::esp_lcd_new_panel_io_i2c_v2(bus, &io_config, &mut io))?;
 
             // --- Touch 驱动：INT/RST 都不交给驱动（见模块头）---
             let mut tp_config: sys::esp_lcd_touch_config_t = core::mem::zeroed();
@@ -168,6 +179,8 @@ impl<'d> Touch<'d> {
 
     /// INT 当前电平是否为高（入睡前检查：低电平会立即唤醒，
     /// 方案书 §5.3 分支 A 第 3 条）。
+    // 睡眠默认关闭（main SLEEP_ENABLED=false），暂无调用方。
+    #[allow(dead_code)]
     pub fn int_is_high(&self) -> bool {
         unsafe { sys::gpio_get_level(board::TOUCH_INT) == 1 }
     }

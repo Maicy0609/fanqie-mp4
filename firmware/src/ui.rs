@@ -18,6 +18,7 @@
 //! - 列表行高 **56px 起**（LIST_ROW_H）；
 //! - 按钮之间留足间距（BUTTON_GAP），相邻热区不贴边，
 //!   宁可一屏少放两行，不做小按钮。
+//!
 //! 新增任何可点元素先对照这三条，不达标不许进 UI。
 //!
 //! ## 中文文本（特别小心，细则在 reader-core 实现，这里定口径）
@@ -194,6 +195,9 @@ pub enum EbookPage {
     Toc,
     /// 设置（PIN 设置、唤醒目标、亮度等）。
     Settings,
+    /// Wi-Fi 列表/输密码/连接状态（子屏由 reader-core
+    /// WifiFlow 状态决定，几何在 reader-core wifi/keyboard）。
+    Wifi,
 }
 
 // ---- 锁屏 PIN ----
@@ -286,3 +290,153 @@ pub const COLOR_INK: u16 = 0x2104;
 pub const COLOR_BORDER: u16 = 0xD6BA;
 /// 强调色（选中/按钮底，低饱和陶土色，米白风不抢眼）。
 pub const COLOR_ACCENT: u16 = 0xC2A6;
+
+// ---- 设置页行（Wi-Fi 入口 / 扫描时长档位 / 同步服务器）----
+//
+// 设置页完整列表（PIN/深睡唤醒/亮度/字号…）随完整 UI 一起做，
+// 这里先把 Wi-Fi 相关三行定下来：行高 LIST_ROW_H 整行可点，
+// 几何与命中供 main 占位屏使用，绘制（文字）待字库接入。
+// 扫描时长档位表与步进纯逻辑在 reader-core settings
+// （WIFI_SCAN_TIMEOUT_OPTIONS_SECS，默认 30 秒），这里只定行。
+
+/// 设置行起始 y（状态栏下方留边距）。
+pub const SETTINGS_ROW_Y0: u16 = STATUS_BAR_H + 16;
+/// 设置行步距（行高 56 + 间距 8，间距满足 ≥6 硬指标）。
+pub const SETTINGS_ROW_STRIDE: u16 = LIST_ROW_H + 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRow {
+    /// Wi-Fi 网络：显示未连接/已连接 SSID，点进 Wi-Fi 屏。
+    /// 进屏不自动扫描（省电，手动点「扫描」才扫）。
+    Wifi,
+    /// Wi-Fi 扫描时长：单次扫描上限档位，左半行减小、
+    /// 右半行增大（占位交互，完整 UI 做步进按钮后替换）。
+    WifiScanTimeout,
+    /// 同步服务器：显示当前地址，点进英文键盘输入。
+    SyncServer,
+}
+
+/// 设置页 Wi-Fi 相关行（顺序即显示顺序）。
+pub const SETTINGS_ROWS: [SettingsRow; 3] = [
+    SettingsRow::Wifi,
+    SettingsRow::WifiScanTimeout,
+    SettingsRow::SyncServer,
+];
+
+impl SettingsRow {
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsRow::Wifi => "Wi-Fi 网络",
+            SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
+            SettingsRow::SyncServer => "同步服务器",
+        }
+    }
+}
+
+/// 第 `index` 行区域（整宽留 PAGE_MARGIN 边距）。
+pub fn settings_row_rect(index: usize) -> (u16, u16, u16, u16) {
+    (
+        PAGE_MARGIN,
+        SETTINGS_ROW_Y0 + index as u16 * SETTINGS_ROW_STRIDE,
+        board::LCD_WIDTH - 2 * PAGE_MARGIN,
+        LIST_ROW_H,
+    )
+}
+
+/// 设置页命中测试：点中哪一行。行间间距不命中（防误触）。
+pub fn settings_row_at(x: u16, y: u16) -> Option<SettingsRow> {
+    SETTINGS_ROWS.iter().enumerate().find_map(|(index, row)| {
+        let (rx, ry, rw, rh) = settings_row_rect(index);
+        (x >= rx && x < rx + rw && y >= ry && y < ry + rh).then_some(*row)
+    })
+}
+
+// ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----
+//
+// Wi-Fi 屏子状态由 WifiFlow 决定：Idle/Scanning=列表屏，
+// EnteringPassword=键盘屏，Connecting/Connected/Failed=
+// 连接状态屏。按钮/行/键盘几何全部来自 reader-core
+// （wifi_*_rect / keyboard_area），保证画的和点的是同一套。
+
+use reader_core::keyboard::{
+    input_box_rect, keyboard_area, keyboard_key_at, reveal_button_rect, TextInput, TextKey,
+};
+use reader_core::wifi::{
+    wifi_back_button_rect, wifi_row_at, wifi_scan_button_rect, wifi_server_button_rect,
+    wifi_status_button_rect, WifiFlow, WifiState,
+};
+
+/// Wi-Fi 屏一次点按的语义，main 按此调 WifiService。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiTap {
+    /// 扫描按钮（Idle=开始扫描，Scanning=取消扫描）。
+    ScanButton,
+    /// 点选第几条网络（已算滚动偏移）。
+    Network(usize),
+    /// 列表屏「返回」（回设置页）。
+    Back,
+    /// 列表屏「服务器地址」。
+    ServerAddress,
+    /// 连接状态屏第几个纵向按钮（语义随状态，见
+    /// `wifi_status_button_count` 注释，main 分发）。
+    StatusButton(usize),
+    /// 键盘按键（含输入框右侧显示/隐藏按钮）。
+    Key(TextKey),
+}
+
+/// 连接状态屏按钮数：Connecting 只有「取消连接」；
+/// Connected 为「同步服务器/断开连接/返回列表」；
+/// Failed 为「重试连接/修改密码/返回列表」（docs/ui.md）。
+pub fn wifi_status_button_count(state: WifiState) -> usize {
+    match state {
+        WifiState::Connecting => 1,
+        WifiState::Connected | WifiState::Failed => 3,
+        WifiState::Idle | WifiState::Scanning | WifiState::EnteringPassword => 0,
+    }
+}
+
+/// 键盘屏命中：先查输入框右侧显示/隐藏按钮（密码模式才有），
+/// 再查键盘网格。密码键盘与服务器地址键盘共用。
+pub fn keyboard_tap_at(keyboard: &TextInput, x: u16, y: u16) -> Option<TextKey> {
+    if keyboard.masked() && reveal_button_rect().contains(x, y) {
+        return Some(TextKey::ToggleReveal);
+    }
+    // 输入框本体不可点（纯显示），点中不算按键。
+    if input_box_rect().contains(x, y) {
+        return None;
+    }
+    let keys = keyboard.layout(keyboard_area());
+    keyboard_key_at(&keys, x, y)
+}
+
+/// Wi-Fi 屏命中测试（按 WifiFlow 当前状态分发）。
+pub fn wifi_tap_at(flow: &WifiFlow, x: u16, y: u16) -> Option<WifiTap> {
+    match flow.state() {
+        WifiState::Idle | WifiState::Scanning => {
+            if wifi_scan_button_rect().contains(x, y) {
+                Some(WifiTap::ScanButton)
+            } else if let Some(index) =
+                wifi_row_at(x, y, flow.scroll_offset(), flow.networks().len())
+            {
+                // 扫描中点列表行不选网络（列表是上次的旧结果，
+                // 状态机 select_network 也会拒绝，这里先拦下
+                // 避免无反馈点按）。
+                (flow.state() == WifiState::Idle).then_some(WifiTap::Network(index))
+            } else if wifi_back_button_rect().contains(x, y) {
+                Some(WifiTap::Back)
+            } else if wifi_server_button_rect().contains(x, y) {
+                Some(WifiTap::ServerAddress)
+            } else {
+                None
+            }
+        }
+        WifiState::EnteringPassword => flow
+            .keyboard()
+            .and_then(|keyboard| keyboard_tap_at(keyboard, x, y))
+            .map(WifiTap::Key),
+        WifiState::Connecting | WifiState::Connected | WifiState::Failed => (0
+            ..wifi_status_button_count(flow.state()))
+            .find(|&index| wifi_status_button_rect(index).contains(x, y))
+            .map(WifiTap::StatusButton),
+    }
+}

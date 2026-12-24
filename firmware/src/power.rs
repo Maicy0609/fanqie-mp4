@@ -51,6 +51,8 @@ pub const BRANCH_B_POLL_MS: u64 = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeBranch {
     /// INT 脉冲可唤醒 light/deep sleep。
+    // 骨架阶段 main 写死分支 B，INT 实测后切 A；变体先保留。
+    #[allow(dead_code)]
     AIntWake,
     /// INT 不可用：定时轮询 + 外接按键唤醒深睡。
     /// external_button_gpio 必须是 RTC GPIO（0~21）且非 strapping
@@ -185,9 +187,9 @@ pub fn enter_deep_sleep(branch: WakeBranch) -> Result<core::convert::Infallible>
         WakeBranch::BTimerPoll {
             external_button_gpio: Some(gpio),
         } => {
-            if gpio < 0 || gpio > board::RTC_GPIO_MAX {
+            if !(0..=board::RTC_GPIO_MAX).contains(&gpio) {
                 log::error!("external wake button GPIO{gpio} is not an RTC GPIO");
-                return Err(sys::EspError::from(sys::ESP_ERR_INVALID_ARG));
+                return Err(sys::EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>());
             }
             1u64 << gpio
         }
@@ -197,14 +199,16 @@ pub fn enter_deep_sleep(branch: WakeBranch) -> Result<core::convert::Infallible>
             // 无唤醒源的深睡等于关机（只能拔线/RESET 恢复）。
             // 明确拒绝，避免误入后以为固件死了。
             log::error!("deep sleep refused: branch B without external wake button");
-            return Err(sys::EspError::from(sys::ESP_ERR_INVALID_STATE));
+            return Err(sys::EspError::from_infallible::<
+                { sys::ESP_ERR_INVALID_STATE },
+            >());
         }
     };
 
     // 硬约束：深睡不用 BOOT 唤醒（按住唤醒可能进下载模式）。
     if mask & (1u64 << board::BOOT_BUTTON) != 0 {
         log::error!("deep sleep refused: BOOT wakeup is forbidden");
-        return Err(sys::EspError::from(sys::ESP_ERR_INVALID_ARG));
+        return Err(sys::EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>());
     }
 
     unsafe {
@@ -259,6 +263,6 @@ fn wake_cause() -> WakeCause {
                 WakeCause::ExternalButton
             }
         }
-        other => WakeCause::Other(other as u32),
+        other => WakeCause::Other(other),
     }
 }

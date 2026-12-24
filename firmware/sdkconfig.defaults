@@ -25,8 +25,11 @@ CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 # --- Flash 16MB + 自定义分区表 ---
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# 自定义分区表 partitions.csv 不在这里声明：esp-idf-sys 官方说明
+# 不要在 sdkconfig.defaults 定义 CONFIG_PARTITION_TABLE_CUSTOM*，
+# 构建不需要它，烧录时 espflash --partition-table partitions.csv
+# （见 .cargo/config.toml runner）。在此声明会让 IDF 在 esp-idf-sys
+# 的 out 目录找 partitions.csv 而构建失败（2026-12-24 实测）。
 # TODO(上板核对): Flash SPI 模式/速度未在方案书中核实，先用 IDF 默认，
 # 不要凭经验改 QIO/80MHz；到货看模块丝印或厂家 demo 的 sdkconfig 再定。
 

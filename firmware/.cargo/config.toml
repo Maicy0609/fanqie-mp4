@@ -21,4 +21,6 @@ build-std = ["std", "panic_abort"]
 
 [env]
 MCU = "esp32s3"
-ESP_IDF_VERSION = "v5.5.5"
+# 与 Cargo.toml esp_idf_version 保持一致（v5.5.5 与 esp-idf-sys
+# 0.39.0 的 libc flock 检查不兼容，2026-12-24 实测，降 v5.3.4）。
+ESP_IDF_VERSION = "tag:v5.4.3"

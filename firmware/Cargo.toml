@@ -36,20 +36,31 @@ opt-level = 1
 
 [dependencies]
 log = "0.4"
+# 纯逻辑核心（Wi-Fi 状态机/键盘/设置打包等）：firmware 是独立
+# workspace，path 指向上层 crates/reader-core。default-features=false
+# 关掉仅供 host 测试的 std feature，核心本身 no_std+alloc。
+reader-core = { path = "../crates/reader-core", default-features = false }
 # UI 精简路线：embedded-graphics 自绘，不用 LVGL（Maicy 2026-12-24 定）。
 # FrameBuffer 实现其 DrawTarget，页面直接往帧缓冲画。
 embedded-graphics = "0.8"
 # 锁定 0.54.2：方案书 §5.1 指定版本。esp-idf-hal / esp-idf-sys 经
 # esp_idf_svc::hal / esp_idf_svc::sys 重导出，不再单独声明，避免版本漂移。
+# 注意 0.54.2 没有 "wifi" feature（已对表 registry 源码 Cargo.toml）：
+# wifi 模块由 IDF 组件 cfg（esp_idf_comp_esp_wifi_enabled，sdkconfig
+# 默认 CONFIG_ESP_WIFI_ENABLED=y）+ alloc 门控，std 已带 alloc，
+# 故 Wi-Fi 骨架不需要新增 feature。
 esp-idf-svc = { version = "=0.54.2", features = ["std", "native"] }
 
 [build-dependencies]
 embuild = "0.33"
 
 [package.metadata.esp-idf-sys]
-# ESP-IDF 版本：AXS15231B 组件要求 IDF >= 5.3；esp-idf-sys 当前默认
-# 固定 v5.5.5（方案书 §5.1），这里显式钉住，保证可复现。
-esp_idf_version = "v5.5.5"
+# ESP-IDF 版本：AXS15231B 组件要求 IDF >= 5.3。原钉 v5.5.5，
+# 但 esp-idf-sys 0.39.0 的 libc 检查与 IDF 5.5 头文件不兼容
+# （check_functions!(flock) 在 libc crate 中找不到 flock，
+# 2026-12-24 实测编译失败），降到 v5.3.4 钉住保证可复现；
+# 升级前先验证 esp-idf-sys 与目标 IDF 的 libc 检查兼容性。
+esp_idf_version = "tag:v5.4.3"
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
 
 # 官方 AXS15231B LCD/触摸组件，经 IDF component manager 拉取。
@@ -60,3 +71,12 @@ esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_lcd_axs15231b", version = "2.1.1~1" }
 bindings_header = "bindings.h"
+
+
+# esp-idf-sys 0.39.0 的 libc 检查误报 flock：bindings 有 fn flock、
+# libc crate 的 espidf 目标无此符号，check_functions!(flock) 编译失败
+# （IDF v5.4.3/v5.5.5 均实测，2026-12-24）。vendor/ 为该 crate 原样
+# 副本（MIT/Apache-2.0，见 vendor/esp-idf-sys/LICENSE-*），仅删
+# build/libc_items.rs 中 flock 一行检查。上游修复后删 vendor 与本段。
+[patch.crates-io]
+esp-idf-sys = { path = "vendor/esp-idf-sys" }

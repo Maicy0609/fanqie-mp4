@@ -14,15 +14,23 @@
 //! 调试时板子「睡死」分不清是真睡还是崩了。
 
 mod backlight;
+// board/ui/settings 含骨架阶段先定下来的引脚表、几何常量与
+// 设置存取 API，调用方（完整 UI/状态机）尚未接入，dead_code
+// 警告是预期状态；逐项 allow 太吵，模块级放行并在此说明。
+// 接入调用方后应去掉对应 allow，让真死代码重新被警告。
+#[allow(dead_code)]
 mod board;
 mod bookmark;
 mod display;
 mod power;
+#[allow(dead_code)]
 mod settings;
 mod storage;
 mod touch;
+#[allow(dead_code)]
 mod ui;
 mod util;
+mod wifi;
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +39,21 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 
 use backlight::{Backlight, DEFAULT_PERCENT};
 use power::{IdleTracker, ReaderAction, WakeBranch};
+use reader_core::wifi::WifiState;
+
+/// 骨架阶段的屏状态：阅读占位页 / 设置占位页 / Wi-Fi 屏 /
+/// 服务器地址键盘。完整导航状态机（锁屏→主屏→电子书）在
+/// reader-core nav，接入时替换这里，不要在此长出第二套导航。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Reading,
+    Settings,
+    Wifi,
+    /// 服务器地址键盘；`return_to_wifi` 决定关键盘后回哪屏。
+    ServerKeyboard {
+        return_to_wifi: bool,
+    },
+}
 
 /// 睡眠开关：INT 实测（方案书 §7 第 3 项）决定分支后再打开，
 /// 并把 WAKE_BRANCH 改成实测结论。
@@ -68,10 +91,11 @@ fn main() {
     let mut current = bookmark::load();
 
     // --- 设置：PIN hash / 唤醒目标 / 锁屏冷却状态（settings 模块）---
-    // 骨架阶段只读出打日志；锁屏→主屏→电子书状态机纯逻辑在
-    // reader-core，接入时启动页由 wake_target + 是否深睡唤醒决定
-    // （默认回阅读页）。冷却状态必须在显示锁屏前读完，重启不能绕过。
-    let _settings = settings::load();
+    // 锁屏→主屏→电子书状态机纯逻辑在 reader-core，接入时启动页
+    // 由 wake_target + 是否深睡唤醒决定（默认回阅读页）。冷却状态
+    // 必须在显示锁屏前读完，重启不能绕过。packed 里现阶段用
+    // Wi-Fi 扫描时长（默认 30 秒）。
+    let mut device_settings = settings::load();
 
     // --- TF 卡：失败降级无书模式，不阻塞开机 ---
     let _sdcard = match storage::SdCard::mount() {
@@ -84,14 +108,28 @@ fn main() {
 
     let peripherals = Peripherals::take().expect("peripherals already taken");
 
+    // --- Wi-Fi 服务：只建状态机+读 NVS 凭据，射频懒初始化、
+    // 不自动扫描（省电口径，见 wifi 模块头）。系统事件循环
+    // 在这里 take 一次，clone 给 wifi 服务订阅断开事件。
+    let mut wifi_service = match esp_idf_svc::eventloop::EspSystemEventLoop::take() {
+        Ok(sysloop) => Some(wifi::WifiService::new(
+            peripherals.modem,
+            sysloop,
+            device_settings.packed.wifi_scan_timeout_secs,
+        )),
+        Err(e) => {
+            log::error!("system event loop take failed: {e:?} (wifi disabled)");
+            None
+        }
+    };
+
     // BOOT 键（GPIO0，低有效）：骨架里作下一页键。
     // 注意它同时是 strapping/下载模式脚，只在运行期读电平，
     // 不要拿它做深睡唤醒（power 模块已硬拒绝）。
-    let mut boot_button =
-        PinDriver::input(peripherals.pins.gpio0).expect("BOOT button pin init failed");
-    boot_button
-        .set_pull(Pull::Up)
-        .expect("BOOT button pull-up failed");
+    // esp-idf-hal 0.48：上拉在 PinDriver::input 构造时传入，
+    // set_pull 已是私有方法，不能再单独调。
+    let boot_button =
+        PinDriver::input(peripherals.pins.gpio0, Pull::Up).expect("BOOT button pin init failed");
 
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
     let mut display = match display::Display::new() {
@@ -141,36 +179,97 @@ fn main() {
     let start = Instant::now();
     let mut idle = IdleTracker::new(0);
     let mut boot_was_low = false;
+    let mut screen = Screen::Reading;
+    let mut last_tick = Instant::now();
+    let mut last_redraw = Instant::now();
 
     loop {
         let now_secs = start.elapsed().as_secs();
         let mut page_turn: Option<i32> = None;
 
+        // Wi-Fi 状态机 tick：扫描超时判定 + 射频事件轮询。
+        // delta 用真实流逝时间（触摸等待抬起会阻塞主循环，
+        // 扫描上限不能因此被拉长）。
+        let delta_ms = last_tick.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        last_tick = Instant::now();
+        if let Some(service) = wifi_service.as_mut() {
+            service.tick(delta_ms);
+        }
+        // 非阅读屏周期重绘占位色块（扫描已用秒数/连接状态
+        // 变化靠它刷新；完整 UI 后改为状态变化才重绘）。
+        if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
+            render_screen(&mut display, screen, wifi_service.as_ref());
+            last_redraw = Instant::now();
+        }
+
         // 触摸：INT 边沿到达或轮询兜底（分支 B 靠轮询）。
-        // 阅读热区左右各占屏宽 1/3，中间呼出菜单（ui::classify_reading_tap）。
+        // 阅读屏热区左右各占屏宽 1/3，中间进设置占位页；
+        // 设置/Wi-Fi/键盘屏按 ui 模块命中分发。
         if let Some(t) = touch.as_mut() {
             let edge = t.int_edge_pending();
             match t.poll() {
                 Ok(Some(point)) => {
                     log::info!(
-                        "touch x={} y={} strength={} (int_edges={})",
+                        "touch x={} y={} strength={} (int_edges={}) screen={screen:?}",
                         point.x,
                         point.y,
                         point.strength,
                         t.int_edge_count()
                     );
-                    page_turn = match ui::classify_reading_tap(point.x) {
-                        ui::TapZone::PrevPage => Some(-1),
-                        ui::TapZone::NextPage => Some(1),
-                        ui::TapZone::Menu => {
-                            // TODO: 菜单页（目录/数字跳章/亮度），
-                            // 骨架阶段只打日志。目录页数字输入法
-                            // 纯逻辑在 reader-core，键盘几何见 ui 模块。
-                            log::info!("menu zone tapped (menu page not implemented yet)");
-                            idle.note_activity(now_secs);
-                            None
+                    idle.note_activity(now_secs);
+                    match screen {
+                        Screen::Reading => {
+                            page_turn = match ui::classify_reading_tap(point.x) {
+                                ui::TapZone::PrevPage => Some(-1),
+                                ui::TapZone::NextPage => Some(1),
+                                ui::TapZone::Menu => {
+                                    // TODO: 菜单页（目录/数字跳章/亮度）；
+                                    // 骨架阶段中间热区进设置占位页，
+                                    // Wi-Fi 入口在设置里。
+                                    screen = Screen::Settings;
+                                    render_screen(&mut display, screen, wifi_service.as_ref());
+                                    last_redraw = Instant::now();
+                                    None
+                                }
+                            };
                         }
-                    };
+                        Screen::Settings => {
+                            screen = handle_settings_tap(
+                                point.x,
+                                point.y,
+                                &mut device_settings,
+                                wifi_service.as_mut(),
+                            );
+                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Wifi => {
+                            screen = handle_wifi_tap(point.x, point.y, wifi_service.as_mut());
+                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            last_redraw = Instant::now();
+                        }
+                        Screen::ServerKeyboard { return_to_wifi } => {
+                            if let Some(service) = wifi_service.as_mut() {
+                                if let Some(keyboard) = service.server_keyboard() {
+                                    if let Some(key) =
+                                        ui::keyboard_tap_at(keyboard, point.x, point.y)
+                                    {
+                                        if service.press_server_key(key) {
+                                            screen = if return_to_wifi {
+                                                Screen::Wifi
+                                            } else {
+                                                Screen::Settings
+                                            };
+                                        } else if let Some(notice) = service.server_notice() {
+                                            log::info!("server keyboard: {notice}");
+                                        }
+                                    }
+                                }
+                            }
+                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            last_redraw = Instant::now();
+                        }
+                    }
                     // 等手指抬起再处理下一次，避免一次按压连翻多页。
                     // TODO: 正式版做手势识别（点按/滑动）替代这里的阻塞等待。
                     while matches!(t.poll(), Ok(Some(_))) {
@@ -186,9 +285,10 @@ fn main() {
             }
         }
 
-        // BOOT 键下降沿 = 下一页。
+        // BOOT 键下降沿 = 阅读屏下一页（其它屏不响应，
+        // 避免设置/Wi-Fi 屏误触翻页改书签）。
         let boot_low = boot_button.is_low();
-        if boot_low && !boot_was_low {
+        if boot_low && !boot_was_low && screen == Screen::Reading {
             page_turn = Some(1);
         }
         boot_was_low = boot_low;
@@ -251,4 +351,137 @@ fn main() {
 
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// 按当前屏渲染占位色块并整帧刷新。完整 UI（字库/文字）
+/// 接入后替换，见 display 模块各 render_*_placeholder 的 TODO。
+fn render_screen(
+    display: &mut Option<display::Display>,
+    screen: Screen,
+    wifi_service: Option<&wifi::WifiService>,
+) {
+    let Some(display) = display.as_mut() else {
+        return;
+    };
+    match screen {
+        Screen::Reading => display.render_placeholder(),
+        Screen::Settings => display.render_settings_placeholder(),
+        Screen::Wifi => match wifi_service {
+            Some(service) => display.render_wifi_placeholder(service.flow()),
+            None => display.render_settings_placeholder(),
+        },
+        Screen::ServerKeyboard { .. } => match wifi_service.and_then(|s| s.server_keyboard()) {
+            Some(keyboard) => display.render_keyboard_placeholder(keyboard),
+            None => display.render_settings_placeholder(),
+        },
+    }
+    if let Err(e) = display.flush_full_frame() {
+        log::error!("frame flush failed: {e:?}");
+    }
+}
+
+/// 设置占位屏点按：Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
+/// 扫描时长行左半减小/右半增大档位并落盘，服务器行进
+/// 键盘，行外区域回阅读屏。返回下一屏。
+fn handle_settings_tap(
+    x: u16,
+    y: u16,
+    device_settings: &mut settings::Settings,
+    wifi_service: Option<&mut wifi::WifiService>,
+) -> Screen {
+    match ui::settings_row_at(x, y) {
+        Some(ui::SettingsRow::Wifi) => {
+            if let Some(service) = wifi_service {
+                log::info!(
+                    "settings: open wifi screen (state={:?} connected={:?}, no auto scan)",
+                    service.flow().state(),
+                    service.flow().connected_ssid()
+                );
+                Screen::Wifi
+            } else {
+                log::warn!("settings: wifi unavailable (event loop init failed)");
+                Screen::Settings
+            }
+        }
+        Some(ui::SettingsRow::WifiScanTimeout) => {
+            let current = device_settings.packed.wifi_scan_timeout_secs;
+            let next = if x < board::LCD_WIDTH / 2 {
+                reader_core::prev_wifi_scan_timeout_secs(current)
+            } else {
+                reader_core::next_wifi_scan_timeout_secs(current)
+            };
+            if next != current {
+                device_settings.packed.wifi_scan_timeout_secs = next;
+                match settings::save_packed(&device_settings.packed) {
+                    Ok(()) => log::info!("settings: wifi scan timeout {current}s -> {next}s"),
+                    Err(e) => log::error!("settings: save scan timeout failed: {e:?}"),
+                }
+                if let Some(service) = wifi_service {
+                    service.set_scan_timeout_secs(next);
+                }
+            }
+            Screen::Settings
+        }
+        Some(ui::SettingsRow::SyncServer) => {
+            if let Some(service) = wifi_service {
+                log::info!(
+                    "settings: open server keyboard (current={})",
+                    service.server_address().unwrap_or("-")
+                );
+                service.open_server_keyboard();
+                Screen::ServerKeyboard {
+                    return_to_wifi: false,
+                }
+            } else {
+                Screen::Settings
+            }
+        }
+        None => Screen::Reading,
+    }
+}
+
+/// Wi-Fi 屏点按分发（命中几何在 ui::wifi_tap_at）。
+/// 返回下一屏：列表「返回」回设置，其余留在 Wi-Fi 屏；
+/// 「服务器地址」进键盘屏。
+fn handle_wifi_tap(x: u16, y: u16, wifi_service: Option<&mut wifi::WifiService>) -> Screen {
+    let Some(service) = wifi_service else {
+        return Screen::Settings;
+    };
+    let Some(tap) = ui::wifi_tap_at(service.flow(), x, y) else {
+        return Screen::Wifi;
+    };
+    match tap {
+        ui::WifiTap::ScanButton => match service.flow().state() {
+            WifiState::Scanning => service.cancel_scan(),
+            _ => service.start_scan(),
+        },
+        ui::WifiTap::Network(index) => service.select_network(index),
+        ui::WifiTap::Back => return Screen::Settings,
+        ui::WifiTap::ServerAddress => {
+            service.open_server_keyboard();
+            return Screen::ServerKeyboard {
+                return_to_wifi: true,
+            };
+        }
+        ui::WifiTap::Key(key) => service.press_password_key(key),
+        ui::WifiTap::StatusButton(index) => {
+            // 按钮语义随状态（docs/ui.md 连接状态屏）。
+            match (service.flow().state(), index) {
+                (WifiState::Connecting, 0) => service.cancel_connect(),
+                (WifiState::Connected, 0) => {
+                    service.open_server_keyboard();
+                    return Screen::ServerKeyboard {
+                        return_to_wifi: true,
+                    };
+                }
+                (WifiState::Connected, 1) => service.disconnect(),
+                (WifiState::Connected, 2) => service.back_to_list(),
+                (WifiState::Failed, 0) => service.retry_connect(),
+                (WifiState::Failed, 1) => service.edit_password(),
+                (WifiState::Failed, 2) => service.back_to_list(),
+                _ => {}
+            }
+        }
+    }
+    Screen::Wifi
 }

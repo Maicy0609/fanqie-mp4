@@ -602,8 +602,6 @@ dependencies = [
 [[package]]
 name = "esp-idf-sys"
 version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc72d57cd60c8734ecd3096fde21c27bd18387db7918763fc8c7ef68667ecf03"
 dependencies = [
  "anyhow",
  "build-time",
@@ -629,6 +627,7 @@ dependencies = [
  "embuild",
  "esp-idf-svc",
  "log",
+ "reader-core",
 ]
 
 [[package]]
@@ -1075,6 +1074,10 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "reader-core"
+version = "0.1.0"
 
 [[package]]
 name = "regex"

@@ -13,6 +13,16 @@
 //! | `wake_tgt` | u8 | 深睡唤醒目标：0=回阅读页（默认）1=回锁屏 |
 //! | `pin_lock` | u64 | 错误计数（高 16 位）+ 冷却截止累计通电秒（低 48 位）|
 //! | `pwr_secs` | u64 | 累计通电秒数（冷却计时的时间基准）|
+//! | `settings` | u64 | reader-core `Settings` 打包（背光/字号/Wi-Fi 扫描时长等）|
+//! | `wifi_cred` | blob | Wi-Fi 凭据明文（wifi 模块，理由见其模块头）|
+//! | `sync_srv` | blob | 同步服务器地址（wifi 模块）|
+//!
+//! `settings` 打包与上面几个独立 key 并存是过渡状态：打包里
+//! 的 pin_enabled/wake_target 目前**不是**真相源（PIN 是否
+//! 设置看 pin_hash、唤醒目标看 wake_tgt），打包现阶段只承载
+//! Wi-Fi 扫描时长（`wifi_scan_timeout_secs`，默认 30 秒），
+//! 背光/字号档位接入 UI 时再逐步迁入，迁移时做版本处理，
+//! 不要两边同时写同一个语义。
 //!
 //! ## PIN 口径（Maicy 定）
 //!
@@ -54,6 +64,8 @@ pub const KEY_PIN_HASH: &CStr = c"pin_hash";
 pub const KEY_WAKE_TARGET: &CStr = c"wake_tgt";
 pub const KEY_PIN_LOCK: &CStr = c"pin_lock";
 pub const KEY_POWERED_SECS: &CStr = c"pwr_secs";
+/// reader-core Settings 打包（见模块头过渡说明）。
+pub const KEY_SETTINGS_PACK: &CStr = c"settings";
 
 /// 深睡唤醒回哪一页（设置项，默认回阅读页）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +120,10 @@ pub struct Settings {
     pub wake_target: WakeTarget,
     pub pin_lock: PinLockState,
     pub powered_secs_total: u64,
+    /// reader-core 打包设置。现阶段只用其中的
+    /// `wifi_scan_timeout_secs`（Wi-Fi 单次扫描上限，默认
+    /// 30 秒）；其余字段的真相源仍是上面的独立 key，见模块头。
+    pub packed: reader_core::Settings,
 }
 
 /// 读全部设置。任何一项缺失/失败都用默认值兜底，不阻塞开机；
@@ -134,15 +150,32 @@ pub fn load() -> Settings {
         Ok(None) => {}
         Err(e) => log::warn!("settings pwr_secs load failed: {e:?}"),
     }
+    // 打包设置：无记录/版本不认识都回退默认（含扫描时长
+    // 30 秒），不阻塞开机。旧数据扫描时长段为 0 时 reader-core
+    // 解包自动回退默认，见其 settings 模块。
+    match get_u64(KEY_SETTINGS_PACK) {
+        Ok(Some(raw)) => {
+            s.packed = reader_core::Settings::unpack(raw).unwrap_or_default();
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("settings pack load failed: {e:?} (using defaults)"),
+    }
     log::info!(
-        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_until={} powered_secs={}",
+        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_until={} powered_secs={} wifi_scan_timeout={}s",
         s.pin_hash.is_some(),
         s.wake_target,
         s.pin_lock.fail_count,
         s.pin_lock.cooldown_until_powered_secs,
-        s.powered_secs_total
+        s.powered_secs_total,
+        s.packed.wifi_scan_timeout_secs
     );
     s
+}
+
+/// 保存 reader-core 打包设置（设置页改扫描时长档位后调用）。
+/// 打包在 reader-core 完成（档位钳制也在那边），固件只落盘。
+pub fn save_packed(packed: &reader_core::Settings) -> Result<()> {
+    set_u64(KEY_SETTINGS_PACK, packed.pack())
 }
 
 pub fn save_pin_hash(hash: u64) -> Result<()> {

@@ -7,6 +7,7 @@
 //!      只有 RC_FAST 还在跑，PWM 才能维持；
 //!   2. 通道 sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE —— 睡眠时
 //!      LEDC 电源域不关电（代价是多出的睡眠电流计入实测，§5.3）。
+//!
 //! 所以这里直接走 esp-idf-sys FFI 手填结构体。
 //!
 //! TODO(上板验证): RC_FAST_CLK 实际频率与 10kHz/9bit 组合能否精确
@@ -44,7 +45,10 @@ impl Backlight {
             timer.timer_num = sys::ledc_timer_t_LEDC_TIMER_0;
             timer.freq_hz = PWM_FREQ_HZ;
             // 关键：RC_FAST_CLK，light sleep 中 PWM 不停。
-            timer.clk_cfg = sys::ledc_clk_cfg_t_LEDC_USE_RC_FAST_CLK;
+            // 命名对表 bindings：ledc_clk_cfg_t 是
+            // soc_periph_ledc_clk_src_legacy_t 的别名，枚举值带的是
+            // 原类型名前缀，不是别名前缀。
+            timer.clk_cfg = sys::soc_periph_ledc_clk_src_legacy_t_LEDC_USE_RC_FAST_CLK;
             check(sys::ledc_timer_config(&timer))?;
 
             let mut channel: sys::ledc_channel_config_t = core::mem::zeroed();
