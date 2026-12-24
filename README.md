@@ -123,3 +123,7 @@ espflash flash --monitor target/xtensa-esp32s3-espidf/release/<bin>
 4. 电池组不休眠验证（睡眠电流两档各 ≥2 小时）
 5. 各状态电流实测 → 重算续航；6. 电池组满放 Wh
 7. KEY 误触；8. 书签掉电；9. 充电/边充边放；10. 上电峰值
+
+## 许可证
+
+GPL-3.0，见 [LICENSE](LICENSE)。
