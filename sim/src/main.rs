@@ -4,8 +4,12 @@
 //! hold them: the reading page (default), the catalog chapter-jump
 //! screen with its numeric keypad (`--screen catalog`), the lock
 //! screen (`--screen lock`, PIN keypad; `--locked-cooldown` renders
-//! the greyed-out cooldown state) and the home app grid
-//! (`--screen home`). Two modes:
+//! the greyed-out cooldown state), the home app grid
+//! (`--screen home`), the Wi-Fi list/status screens
+//! (`--screen wifi [--wifi-state list|scanning|connecting|connected|failed]`)
+//! and the English keyboard (`--screen keyboard`, page/shift/reveal
+//! variants via `--keyboard-*`). Wi-Fi/keyboard state and geometry
+//! come from reader-core, shared with the firmware. Two modes:
 //!   * offscreen (default): render one page to a PNG file — works headless,
 //!     used for CI/sandbox verification;
 //!   * window (`--features window` + `--window`): interactive minifb window,
@@ -34,6 +38,25 @@ enum Screen {
     Catalog,
     Lock,
     Home,
+    Wifi,
+    Keyboard,
+}
+
+/// Wi-Fi 屏状态变体（离屏渲染对照用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WifiSampleState {
+    List,
+    Scanning,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// 键盘屏输入目标：Wi-Fi 密码 / 同步服务器地址（同一键盘）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardTarget {
+    Password,
+    Server,
 }
 
 struct Args {
@@ -44,6 +67,11 @@ struct Args {
     font_index: Option<u32>,
     window: bool,
     locked_cooldown: bool,
+    wifi_state: WifiSampleState,
+    keyboard_page: reader_core::keyboard::KeyboardPage,
+    keyboard_shift: reader_core::keyboard::ShiftState,
+    keyboard_reveal: bool,
+    keyboard_target: KeyboardTarget,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -55,6 +83,11 @@ fn parse_args() -> Result<Args, String> {
         font_index: None,
         window: false,
         locked_cooldown: false,
+        wifi_state: WifiSampleState::List,
+        keyboard_page: reader_core::keyboard::KeyboardPage::Letters,
+        keyboard_shift: reader_core::keyboard::ShiftState::Off,
+        keyboard_reveal: false,
+        keyboard_target: KeyboardTarget::Password,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -67,15 +100,18 @@ fn parse_args() -> Result<Args, String> {
             "--screen" => {
                 let v = iter
                     .next()
-                    .ok_or("--screen needs reading|catalog|lock|home")?;
+                    .ok_or("--screen needs reading|catalog|lock|home|wifi|keyboard")?;
                 args.screen = match v.as_str() {
                     "reading" => Screen::Reading,
                     "catalog" | "jump" => Screen::Catalog,
                     "lock" => Screen::Lock,
                     "home" => Screen::Home,
+                    "wifi" => Screen::Wifi,
+                    "keyboard" => Screen::Keyboard,
                     other => {
                         return Err(format!(
-                            "invalid --screen value: {other} (reading|catalog|lock|home)"
+                            "invalid --screen value: {other} \
+                             (reading|catalog|lock|home|wifi|keyboard)"
                         ))
                     }
                 };
@@ -105,18 +141,90 @@ fn parse_args() -> Result<Args, String> {
             // Placeholder cooldown state for --screen lock: greyed
             // keypad + remaining-time countdown (docs/ui.md 锁屏冷却).
             "--locked-cooldown" => args.locked_cooldown = true,
+            "--wifi-state" => {
+                let v = iter
+                    .next()
+                    .ok_or("--wifi-state needs list|scanning|connecting|connected|failed")?;
+                args.wifi_state = match v.as_str() {
+                    "list" => WifiSampleState::List,
+                    "scanning" => WifiSampleState::Scanning,
+                    "connecting" => WifiSampleState::Connecting,
+                    "connected" => WifiSampleState::Connected,
+                    "failed" => WifiSampleState::Failed,
+                    other => {
+                        return Err(format!(
+                            "invalid --wifi-state value: {other} \
+                             (list|scanning|connecting|connected|failed)"
+                        ))
+                    }
+                };
+            }
+            "--keyboard-page" => {
+                use reader_core::keyboard::KeyboardPage;
+                let v = iter
+                    .next()
+                    .ok_or("--keyboard-page needs letters|symbols|more")?;
+                args.keyboard_page = match v.as_str() {
+                    "letters" => KeyboardPage::Letters,
+                    "symbols" => KeyboardPage::Symbols,
+                    "more" => KeyboardPage::MoreSymbols,
+                    other => {
+                        return Err(format!(
+                            "invalid --keyboard-page value: {other} (letters|symbols|more)"
+                        ))
+                    }
+                };
+            }
+            "--keyboard-shift" => {
+                use reader_core::keyboard::ShiftState;
+                let v = iter
+                    .next()
+                    .ok_or("--keyboard-shift needs off|once|locked")?;
+                args.keyboard_shift = match v.as_str() {
+                    "off" => ShiftState::Off,
+                    "once" => ShiftState::Once,
+                    "locked" => ShiftState::Locked,
+                    other => {
+                        return Err(format!(
+                            "invalid --keyboard-shift value: {other} (off|once|locked)"
+                        ))
+                    }
+                };
+            }
+            "--keyboard-reveal" => args.keyboard_reveal = true,
+            "--keyboard-target" => {
+                let v = iter
+                    .next()
+                    .ok_or("--keyboard-target needs password|server")?;
+                args.keyboard_target = match v.as_str() {
+                    "password" => KeyboardTarget::Password,
+                    "server" => KeyboardTarget::Server,
+                    other => {
+                        return Err(format!(
+                            "invalid --keyboard-target value: {other} (password|server)"
+                        ))
+                    }
+                };
+            }
             "-h" | "--help" => {
                 println!(
                     "fanqie-sim — 320x480 reader simulator\n\n\
-                     USAGE:\n  fanqie-sim [--screen reading|catalog|lock|home] [--png <path>] [--page <n>]\n  \
+                     USAGE:\n  fanqie-sim [--screen reading|catalog|lock|home|wifi|keyboard] [--png <path>] [--page <n>]\n  \
                      fanqie-sim [--font <path>] [--font-index <n>] [--locked-cooldown]\n  \
+                     fanqie-sim [--wifi-state list|scanning|connecting|connected|failed]\n  \
+                     fanqie-sim [--keyboard-page letters|symbols|more] [--keyboard-shift off|once|locked]\n  \
+                     fanqie-sim [--keyboard-reveal] [--keyboard-target password|server]\n  \
                      fanqie-sim --window   (requires building with --features window)\n\n\
                      Default: render reading page 1 to ./sim-page.png (offscreen,\n\
                      headless-safe). --screen catalog renders the chapter-jump\n\
                      numeric-keypad screen to ./sim-catalog.png; --screen lock the\n\
                      PIN lock screen to ./sim-lock.png (add --locked-cooldown for\n\
                      the greyed keypad + countdown state, ./sim-lock-cooldown.png);\n\
-                     --screen home the app grid to ./sim-home.png."
+                     --screen home the app grid to ./sim-home.png; --screen wifi\n\
+                     the Wi-Fi list to ./sim-wifi.png (--wifi-state picks the\n\
+                     scanning/connecting/connected/failed variants); --screen\n\
+                     keyboard the English keyboard to ./sim-keyboard.png\n\
+                     (--keyboard-* picks page/shift/reveal/target variants)."
                 );
                 std::process::exit(0);
             }
@@ -162,6 +270,21 @@ fn main() -> ExitCode {
             Screen::Lock if args.locked_cooldown => "sim-lock-cooldown.png",
             Screen::Lock => "sim-lock.png",
             Screen::Home => "sim-home.png",
+            Screen::Wifi => match args.wifi_state {
+                WifiSampleState::List => "sim-wifi.png",
+                WifiSampleState::Scanning => "sim-wifi-scanning.png",
+                WifiSampleState::Connecting => "sim-wifi-connecting.png",
+                WifiSampleState::Connected => "sim-wifi-connected.png",
+                WifiSampleState::Failed => "sim-wifi-failed.png",
+            },
+            Screen::Keyboard => match (args.keyboard_target, args.keyboard_page) {
+                (KeyboardTarget::Server, _) => "sim-keyboard-server.png",
+                (_, reader_core::keyboard::KeyboardPage::Symbols) => "sim-keyboard-symbols.png",
+                (_, reader_core::keyboard::KeyboardPage::MoreSymbols) => {
+                    "sim-keyboard-more-symbols.png"
+                }
+                _ => "sim-keyboard.png",
+            },
         })
     });
     let mut fb = Framebuffer::new(fb::PAPER);
@@ -210,6 +333,64 @@ fn main() -> ExitCode {
         Screen::Home => {
             render::render_home(&mut fb, &renderer);
             "home screen (app grid)".to_string()
+        }
+        Screen::Wifi => {
+            // 状态全部由 reader-core 状态机驱动（sample 构造），
+            // sim 只按状态选列表屏/状态屏绘制。
+            let flow = match args.wifi_state {
+                WifiSampleState::List => sample::wifi_flow_list(),
+                WifiSampleState::Scanning => sample::wifi_flow_scanning(),
+                WifiSampleState::Connecting => sample::wifi_flow_connecting(),
+                WifiSampleState::Connected => sample::wifi_flow_connected(),
+                WifiSampleState::Failed => sample::wifi_flow_failed(),
+            };
+            match args.wifi_state {
+                WifiSampleState::List | WifiSampleState::Scanning => {
+                    render::render_wifi_list(&mut fb, &renderer, &flow);
+                }
+                _ => render::render_wifi_status(&mut fb, &renderer, &flow),
+            }
+            format!("wifi screen ({:?})", flow.state())
+        }
+        Screen::Keyboard => {
+            let (mut input, title, label, placeholder) = match args.keyboard_target {
+                KeyboardTarget::Password => (
+                    // 走 Wi-Fi 流程选网络后的键盘，与固件路径一致。
+                    sample::wifi_flow_password()
+                        .keyboard()
+                        .expect("password flow has keyboard")
+                        .clone(),
+                    "Wi-Fi 密码",
+                    "网络：Maicy-Home",
+                    "输入密码",
+                ),
+                KeyboardTarget::Server => (
+                    sample::keyboard_server_input(),
+                    "同步服务器",
+                    "服务器地址",
+                    "如 http://192.168.1.10:18921",
+                ),
+            };
+            sample::adjust_keyboard_sample(
+                &mut input,
+                args.keyboard_page,
+                args.keyboard_shift,
+                args.keyboard_reveal,
+            );
+            render::render_keyboard_screen(
+                &mut fb,
+                &renderer,
+                title,
+                label,
+                placeholder,
+                &input,
+                None,
+            );
+            format!(
+                "keyboard screen (page {:?}, shift {:?})",
+                input.page(),
+                input.shift()
+            )
         }
     };
     match png::save(&fb, &png_path) {

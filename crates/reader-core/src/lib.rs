@@ -31,7 +31,15 @@
 //!   Ebook/Placeholder navigation state machine.
 //! - [`settings`] — device settings packed into one `u64` (PIN
 //!   enabled, deep-sleep [`settings::WakeTarget`], backlight/font
-//!   levels, …) with reserved bits for future options.
+//!   levels, Wi-Fi scan timeout, …) with reserved bits for future
+//!   options.
+//! - [`keyboard`] — English full keyboard （大小写 Shift 单次/Caps
+//!   锁定、数字排常驻、常用/更多符号页、密码掩码切换） shared by
+//!   Wi-Fi password and sync-server address entry, with the shared
+//!   key geometry for sim/firmware drawing.
+//! - [`wifi`] — Wi-Fi connection flow （手动扫描、扫完关射频、
+//!   选 SSID、输密码、连接中/成功/失败重试） as pure logic that
+//!   emits actions for the firmware radio layer.
 //!
 //! Network sync against the self-hosted `fanqie-api-collection` service is
 //! deliberately *not* in this crate.
@@ -56,12 +64,14 @@ pub mod book;
 pub mod bookmark;
 pub mod encoding;
 pub mod glyph;
+pub mod keyboard;
 pub mod layout;
 pub mod nav;
 pub mod num_input;
 pub mod pin;
 pub mod settings;
 pub mod state;
+pub mod wifi;
 
 pub use book::{parse_book, Book, Chapter};
 pub use bookmark::Bookmark;
@@ -69,6 +79,12 @@ pub use encoding::{
     decode_txt, DecodedTxt, EncodingHint, GbkDecoder, NoGbkDecoder, TranscodeError,
 };
 pub use glyph::{apply_missing_glyph_fallback, FallbackResult, GlyphSet, MissingGlyphPolicy};
+pub use keyboard::{
+    input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,
+    keyboard_key_at, keyboard_min_height, layout_keyboard, reveal_button_rect, KeyKind,
+    KeyboardKeyRect, KeyboardPage, ShiftState, TextInput, TextInputConfig, TextInputOutcome,
+    TextInvalidReason, TextKey,
+};
 pub use layout::{paginate, LayoutConfig, Line, Page};
 pub use nav::{
     app_at, app_entry, layout_app_grid, AppEntry, AppId, IconId, Nav, NavConfig, NavEvent,
@@ -78,5 +94,14 @@ pub use num_input::{layout_keypad, Key, KeypadLayout, NumInput, NumInputOutcome,
 pub use pin::{
     LockoutState, PinCredential, PinGate, PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage,
 };
-pub use settings::{Settings, WakeTarget};
+pub use settings::{
+    next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
+    Settings, WakeTarget,
+};
 pub use state::{Action, Event, ReadingState, State, StateConfig};
+pub use wifi::{
+    server_address_keyboard, validate_password, validate_server_address, wifi_back_button_rect,
+    wifi_row_at, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,
+    wifi_status_button_rect, PasswordError, ServerAddressError, WifiAction, WifiCredentials,
+    WifiFailReason, WifiFlow, WifiNetwork, WifiSecurity, WifiState,
+};

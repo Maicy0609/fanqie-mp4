@@ -25,6 +25,11 @@
     - 主屏：2x2 应用方格，每格 136x136px、间距/边距 16px；第一格电子书，
       其余占位格（2048 等）点进「敬请期待」占位页
     - 深睡唤醒目标可设置：回阅读页（默认）/ 回锁屏
+    - Wi-Fi：不自动扫描、手动扫一次、扫完关射频；单次扫描上限默认 30 秒
+      （设置可改）；列表行高 56px；凭据明文存 NVS（连接需原始口令）
+    - 英文键盘：五排键高 52px、字母键宽 29px（320 宽 10 列取舍，见 ui.md）、
+      水平间隙 2px；Shift 单次/Caps 锁定、数字排常驻、常用/更多符号页、
+      密码掩码可切明文；同步服务器地址复用同一键盘
   规范全文见 docs/ui.md。
 -->
 <style>
@@ -240,6 +245,76 @@
   .app-sub.soon { color: #b54a32; }
   .home-hint { text-align: center; font-size: 13px; color: #8a8374; margin-top: 28px; }
 
+
+  /* ===== Wi-Fi 列表：扫描按钮 56 + 行高 56 + 底部按钮 56 ===== */
+  .wifi-scan {
+    height: 56px; margin: 8px 8px 0; border-radius: 8px;
+    background: #b54a32; color: #fffdf7; font-size: 17px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wifi-row {
+    height: 56px; display: flex; align-items: center; gap: 8px;
+    padding: 0 14px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+  }
+  .wifi-row .ssid { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wifi-row .tag { font-size: 12px; color: #b54a32; }
+  .wifi-row .sec { font-size: 12px; color: #8a8374; }
+  .wifi-bars { display: flex; align-items: flex-end; gap: 2px; }
+  .wifi-bars i { width: 5px; background: #ddd5c2; display: block; }
+  .wifi-bars i.on { background: #1c1a17; }
+  .wifi-bottom { display: flex; gap: 8px; margin: 8px 8px 0; }
+  .wifi-bottom .btn {
+    flex: 1; height: 56px; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fffdf7; font-size: 16px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wifi-hint { text-align: center; font-size: 12px; color: #8a8374; margin-top: 10px; }
+
+  /* ===== 英文键盘：五排键高 52px、字母键宽 29px、水平间隙 2px =====
+     几何与 reader-core keyboard::layout_keyboard 一致（半键位比例） */
+  .kb-label { margin: 8px 8px 0; font-size: 15px; height: 24px; }
+  .kb-input {
+    height: 56px; margin: 0 8px; padding: 0 6px 0 14px;
+    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    display: flex; align-items: center; font-size: 19px;
+  }
+  .kb-input .dots { flex: 1; letter-spacing: 2px; }
+  .kb-input .cursor { color: #b54a32; font-weight: 700; }
+  .kb-reveal {
+    width: 72px; height: 48px; flex: 0 0 72px; border-radius: 8px;
+    border: 1px solid #d8cfba; background: #efe8d8; font-size: 15px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .kb-hint {
+    margin: 6px 8px 0; height: 22px; font-size: 13px; color: #8a8374;
+    display: flex; justify-content: space-between;
+  }
+  .kb-error { margin: 0 8px; height: 22px; font-size: 14px; color: #b54a32; }
+  .kb-wrap { margin: 20px 6px 0; display: flex; flex-direction: column; gap: 4px; }
+  .kb-row { display: flex; gap: 2px; }
+  .kb-key {
+    height: 52px; border: 1px solid #d8cfba; border-radius: 6px;
+    background: #fffdf7; font-size: 20px;
+    display: flex; align-items: center; justify-content: center;
+    min-width: 0; overflow: hidden; white-space: nowrap;
+  }
+  .kb-key.fn { background: #efe8d8; font-size: 16px; }
+  .kb-key.fn.small { font-size: 13px; }
+  .kb-key.confirm { background: #b54a32; border-color: #b54a32; color: #fffdf7; font-size: 16px; }
+
+  /* ===== Wi-Fi 连接状态：大字状态 + 纵向大按钮 56px ===== */
+  .wifi-status-head { text-align: center; font-size: 30px; font-weight: 700; margin-top: 64px; }
+  .wifi-status-head.fail { color: #b54a32; }
+  .wifi-status-ssid { text-align: center; font-size: 18px; margin-top: 14px; }
+  .wifi-status-detail { text-align: center; font-size: 14px; color: #8a8374; margin-top: 12px; }
+  .wifi-status-btns { margin: 56px 8px 0; display: flex; flex-direction: column; gap: 8px; }
+  .wifi-status-btns .btn {
+    height: 56px; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fffdf7; font-size: 16px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wifi-status-btns .btn.primary { background: #b54a32; border-color: #b54a32; color: #fffdf7; }
+
   /* ===== 状态流转说明 ===== */
   section.flow {
     max-width: 1420px; margin: 36px auto 0; background: #f7f3ea;
@@ -279,6 +354,8 @@
     <span>阅读 <b>16px · 约19字×21行</b></span>
     <span>主屏方块 <b>136×136px</b> · 间距 16px</span>
     <span>锁屏 PIN <b>四位</b> · 默认无密码跳过</span>
+    <span>英文键盘 <b>键高52px · 字母键宽29px</b></span>
+    <span>Wi-Fi <b>手动扫描 · 扫完关射频 · 上限30秒</b></span>
     <span>输错冷却 <b>错3次起 1→5→10 分钟</b></span>
     <span>缺字回退 <b>□</b></span>
   </div>
@@ -461,29 +538,123 @@
       <div class="body">
         <div class="setting-row"><span class="label">字号</span><span class="value">16px</span>
           <div class="step-btn">−</div><div class="step-btn">＋</div></div>
-        <div class="setting-row"><span class="label">背光亮度</span><span class="value">30%</span>
+<div class="setting-row"><span class="label">背光亮度</span><span class="value">30%</span>
           <div class="step-btn">−</div><div class="step-btn">＋</div></div>
-        <div class="setting-row"><span class="label">睡眠超时</span><span class="value">5 分钟</span>
-          <div class="wide-btn">更改</div></div>
-        <div class="setting-row"><span class="label">锁屏 PIN</span><span class="value">未设置</span>
+<div class="setting-row"><span class="label">锁屏 PIN</span><span class="value">未设置</span>
           <div class="wide-btn">设置</div></div>
-        <div class="setting-row"><span class="label">深睡唤醒</span><span class="value">回阅读页</span>
+<div class="setting-row"><span class="label">深睡唤醒</span><span class="value">回阅读页</span>
           <div class="wide-btn">更改</div></div>
-        <div class="setting-row"><span class="label">Wi-Fi 同步书架</span><span class="value">未连接</span>
-          <div class="wide-btn">同步</div></div>
-        <div class="setting-row"><span class="label">关于本机</span><span class="value">v0.1 骨架</span>
+<div class="setting-row"><span class="label">Wi-Fi 网络</span><span class="value">Maicy-Home</span>
+          <div class="wide-btn">更改</div></div>
+<div class="setting-row"><span class="label">Wi-Fi 扫描时长</span><span class="value">30 秒</span>
+          <div class="step-btn">−</div><div class="step-btn">＋</div></div>
+<div class="setting-row"><span class="label">同步服务器</span><span class="value">192.168.1.10</span>
+          <div class="wide-btn">更改</div></div>
+<div class="setting-row"><span class="label">睡眠超时</span><span class="value">5 分钟</span>
+          <div class="wide-btn">更改</div></div>
+<div class="setting-row"><span class="label">关于本机</span><span class="value">v0.1 骨架</span>
           <div class="wide-btn">查看</div></div>
-        <div class="setting-row"><span class="label">行距</span><span class="value">标准</span>
+<div class="setting-row"><span class="label">行距</span><span class="value">标准</span>
           <div class="wide-btn">更改</div></div>
-      </div>
+</div>
       <nav class="bottomnav">
         <a href="#">主屏</a><a href="#">书架</a><a href="#">目录</a><a href="#">阅读</a><a class="active" href="#">设置</a>
       </nav>
     </div>
-    <figcaption><b>设置</b>：大按钮列表，行高 56px（列表可滚动，图示 7 行）；行内步进按钮 56×48px、宽按钮高 48px。
+    <figcaption><b>设置</b>：大按钮列表，行高 56px（列表可滚动，图示前 7 行）；行内步进按钮 56×48px、宽按钮高 48px。
     <b>锁屏 PIN</b> 默认未设置（锁屏跳过），设置/更改需输两次确认、
-    关闭需输当前 PIN；<b>深睡唤醒</b>二选一：回阅读页（默认）/ 回锁屏。
+    关闭需输当前 PIN；<b>深睡唤醒</b>二选一：回阅读页（默认）/ 回锁屏；
+    <b>Wi-Fi 网络 / 扫描时长 / 同步服务器</b>三行进 Wi-Fi 流程
+    （扫描时长默认 30 秒步进调整，持久化在 settings）。
     其余为占位项，数值与档位待固件定版。</figcaption>
+  </figure>
+
+  <!-- ============ 7. Wi-Fi 列表 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">Wi-Fi</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="wifi-scan">重新扫描</div>
+        <div class="wifi-row"><span class="ssid">Maicy-Home</span><span class="tag">已保存</span><span class="sec">WPA2</span><span class="wifi-bars"><i class="on" style="height:6px"></i><i class="on" style="height:10px"></i><i class="on" style="height:14px"></i><i class="on" style="height:18px"></i></span></div><div class="wifi-row"><span class="ssid">ChinaNet-5G</span><span class="sec">WPA2/3</span><span class="wifi-bars"><i class="on" style="height:6px"></i><i class="on" style="height:10px"></i><i class="on" style="height:14px"></i><i class="" style="height:18px"></i></span></div><div class="wifi-row"><span class="ssid">CoffeeShop</span><span class="sec">开放</span><span class="wifi-bars"><i class="on" style="height:6px"></i><i class="on" style="height:10px"></i><i class="" style="height:14px"></i><i class="" style="height:18px"></i></span></div><div class="wifi-row"><span class="ssid">TP-LINK_8A2F</span><span class="sec">WPA2</span><span class="wifi-bars"><i class="on" style="height:6px"></i><i class="" style="height:10px"></i><i class="" style="height:14px"></i><i class="" style="height:18px"></i></span></div><div class="wifi-row"><span class="ssid">邻居的路由器</span><span class="sec">WPA3</span><span class="wifi-bars"><i class="on" style="height:6px"></i><i class="" style="height:10px"></i><i class="" style="height:14px"></i><i class="" style="height:18px"></i></span></div>
+        <div class="wifi-bottom"><div class="btn">返回</div><div class="btn">服务器地址</div></div>
+        <div class="wifi-hint">共 6 个网络 · 可滚动 · 射频关</div>
+      </div>
+    </div>
+    <figcaption><b>Wi-Fi 列表</b>：<b>不自动扫描</b>，手动点「扫描」扫一次，
+    扫完立刻关射频省电；单次扫描上限默认 <b>30 秒</b>（设置可改
+    10~120 秒档位），扫描中按钮变「取消扫描（已用 / 上限秒）」可取消，
+    超时停扫保留上次列表。网络行高 <b>56px</b>、一屏 5 行可滚动，
+    整行可点；已保存/已连接有标签，右侧加密方式 + 信号格。
+    点加密网络进英文键盘输密码，开放网络直接连接；底部进同步
+    服务器地址输入。凭据<b>明文存 NVS</b>（连接需原始口令，
+    与 PIN 只存 hash 相反，见 ui.md）。</figcaption>
+  </figure>
+
+  <!-- ============ 8. 英文键盘（密码） ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">Wi-Fi 密码</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="kb-label">网络：Maicy-Home</div>
+        <div class="kb-input"><span class="dots">•••••••••<span class="cursor">|</span></span><div class="kb-reveal">显示</div></div>
+        <div class="kb-hint"><span>Shift 点一次大写，连点两次锁定</span><span>9 / 63</span></div>
+        <div class="kb-error"></div>
+        <div class="kb-wrap"><div class="kb-row"><div class="kb-key " style="flex:2">1</div><div class="kb-key " style="flex:2">2</div><div class="kb-key " style="flex:2">3</div><div class="kb-key " style="flex:2">4</div><div class="kb-key " style="flex:2">5</div><div class="kb-key " style="flex:2">6</div><div class="kb-key " style="flex:2">7</div><div class="kb-key " style="flex:2">8</div><div class="kb-key " style="flex:2">9</div><div class="kb-key " style="flex:2">0</div></div><div class="kb-row"><div class="kb-key " style="flex:2">q</div><div class="kb-key " style="flex:2">w</div><div class="kb-key " style="flex:2">e</div><div class="kb-key " style="flex:2">r</div><div class="kb-key " style="flex:2">t</div><div class="kb-key " style="flex:2">y</div><div class="kb-key " style="flex:2">u</div><div class="kb-key " style="flex:2">i</div><div class="kb-key " style="flex:2">o</div><div class="kb-key " style="flex:2">p</div></div><div class="kb-row"><div class="kb-key " style="flex:2">a</div><div class="kb-key " style="flex:2">s</div><div class="kb-key " style="flex:2">d</div><div class="kb-key " style="flex:2">f</div><div class="kb-key " style="flex:2">g</div><div class="kb-key " style="flex:2">h</div><div class="kb-key " style="flex:2">j</div><div class="kb-key " style="flex:2">k</div><div class="kb-key " style="flex:2">l</div></div><div class="kb-row"><div class="kb-key fn small" style="flex:3">Shift</div><div class="kb-key " style="flex:2">z</div><div class="kb-key " style="flex:2">x</div><div class="kb-key " style="flex:2">c</div><div class="kb-key " style="flex:2">v</div><div class="kb-key " style="flex:2">b</div><div class="kb-key " style="flex:2">n</div><div class="kb-key " style="flex:2">m</div><div class="kb-key fn" style="flex:3">退格</div></div><div class="kb-row"><div class="kb-key fn" style="flex:4">符号</div><div class="kb-key fn" style="flex:3">取消</div><div class="kb-key fn" style="flex:6">空格</div><div class="kb-key " style="flex:2">.</div><div class="kb-key confirm" style="flex:5">确认</div></div></div>
+      </div>
+    </div>
+    <figcaption><b>英文键盘 · Wi-Fi 密码</b>：五排键高 <b>52px</b>，
+    字母键宽 <b>29px</b>——320px 宽排 10 列（边距各 6px、间隙 2px）
+    的取舍：减列分页找字母更慢、间隙拉到 6px 键宽只剩 25px，
+    故接受窄键、用键高补偿，2px 间隙是死区防误触（见 ui.md）。
+    数字排常驻，<b>Shift 单次大写 / 连点 Caps 锁定</b>，底行
+    符号/取消/空格/句点/确认。密码圆点掩码，右侧 72×48px
+    「显示」切明文；已保存密码预填也是掩码。同步服务器地址
+    复用同一键盘（明文显示）。</figcaption>
+  </figure>
+
+  <!-- ============ 8b. 英文键盘（常用符号页） ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">Wi-Fi 密码</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="kb-label">网络：Maicy-Home</div>
+        <div class="kb-input"><span class="dots">•••••••••<span class="cursor">|</span></span><div class="kb-reveal">显示</div></div>
+        <div class="kb-hint"><span>常用符号 · 「更多」页有其余符号</span><span>9 / 63</span></div>
+        <div class="kb-error"></div>
+        <div class="kb-wrap"><div class="kb-row"><div class="kb-key " style="flex:2">1</div><div class="kb-key " style="flex:2">2</div><div class="kb-key " style="flex:2">3</div><div class="kb-key " style="flex:2">4</div><div class="kb-key " style="flex:2">5</div><div class="kb-key " style="flex:2">6</div><div class="kb-key " style="flex:2">7</div><div class="kb-key " style="flex:2">8</div><div class="kb-key " style="flex:2">9</div><div class="kb-key " style="flex:2">0</div></div><div class="kb-row"><div class="kb-key " style="flex:2">!</div><div class="kb-key " style="flex:2">@</div><div class="kb-key " style="flex:2">#</div><div class="kb-key " style="flex:2">$</div><div class="kb-key " style="flex:2">%</div><div class="kb-key " style="flex:2">^</div><div class="kb-key " style="flex:2">&amp;</div><div class="kb-key " style="flex:2">*</div><div class="kb-key " style="flex:2">(</div><div class="kb-key " style="flex:2">)</div></div><div class="kb-row"><div class="kb-key " style="flex:2">_</div><div class="kb-key " style="flex:2">+</div><div class="kb-key " style="flex:2">-</div><div class="kb-key " style="flex:2">=</div><div class="kb-key " style="flex:2">[</div><div class="kb-key " style="flex:2">]</div><div class="kb-key " style="flex:2">{</div><div class="kb-key " style="flex:2">}</div><div class="kb-key " style="flex:2">;</div><div class="kb-key " style="flex:2">:</div></div><div class="kb-row"><div class="kb-key fn" style="flex:3">更多</div><div class="kb-key " style="flex:2">,</div><div class="kb-key " style="flex:2">.</div><div class="kb-key " style="flex:2">&lt;</div><div class="kb-key " style="flex:2">&gt;</div><div class="kb-key " style="flex:2">?</div><div class="kb-key " style="flex:2">/</div><div class="kb-key " style="flex:2">&#x27;</div><div class="kb-key fn" style="flex:3">退格</div></div><div class="kb-row"><div class="kb-key fn" style="flex:4">ABC</div><div class="kb-key fn" style="flex:3">取消</div><div class="kb-key fn" style="flex:6">空格</div><div class="kb-key " style="flex:2">.</div><div class="kb-key confirm" style="flex:5">确认</div></div></div>
+      </div>
+    </div>
+    <figcaption><b>英文键盘 · 常用符号页</b>：底行「符号」切入，
+    Wi-Fi 密码常见符号 <code>!@#$%^&amp;*()_+-=[]{};:, .&lt;&gt;?/'</code>
+    全部直接可点；Shift 位置换「更多」，进更多符号页
+    （双引号、反斜杠、竖线、反引号、波浪号 + <code>192.168.</code> /
+    <code>.com</code> / <code>://</code> / <code>http://</code> 快捷串），
+    两页覆盖全部 ASCII 标点；底行「ABC」回字母页，确认/取消
+    位置三页不变。数字排三页常驻，不为数字来回切页。</figcaption>
+  </figure>
+
+  <!-- ============ 9. Wi-Fi 连接失败 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">Wi-Fi</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="wifi-status-head fail">连接失败</div>
+        <div class="wifi-status-ssid">Maicy-Home</div>
+        <div class="wifi-status-detail">密码错误，请检查后重试<br>射频关</div>
+        <div class="wifi-status-btns">
+          <div class="btn primary">重试连接</div>
+          <div class="btn">修改密码</div>
+          <div class="btn">返回列表</div>
+        </div>
+      </div>
+    </div>
+    <figcaption><b>Wi-Fi 连接状态</b>（图示失败态）：连接中 / 已连接 /
+    连接失败共用版式——大字状态 + SSID + 说明 + 高 56px 纵向
+    大按钮。失败可<b>重试连接</b>（原凭据）、<b>修改密码</b>
+    （回键盘并预填刚才输入，只改错位）或返回列表；失败后射频
+    关闭省电。已连接态按钮为同步服务器 / 断开连接 / 返回列表
+    （回列表不断开）；连接中可取消连接。只在连接成功后才把
+    凭据存 NVS，错密码不覆盖旧的对的。</figcaption>
   </figure>
 </main>
 <section class="flow">
@@ -499,6 +670,13 @@
   </div>
   <table>
     <tr><th>起点</th><th>事件</th><th>去向 / 说明</th></tr>
+    <tr><td>设置</td><td>点「Wi-Fi 网络」</td><td>Wi-Fi 列表屏；不自动扫描，手动点「扫描」扫一次
+      （上限默认 30 秒、设置可改），扫完/取消/超时都关射频；扫描中可取消</td></tr>
+    <tr><td>Wi-Fi 列表</td><td>点加密网络 / 开放网络</td><td>加密：英文键盘输密码（已保存预填掩码，
+      格式校验不合格留键盘报错）；开放：直接连接。连接中可取消，
+      失败可重试/改密码（预填）/回列表，成功才存凭据（明文 NVS）</td></tr>
+    <tr><td>Wi-Fi 列表</td><td>点「服务器地址」</td><td>英文键盘输同步服务器地址（明文，
+      同一键盘），校验后存 NVS</td></tr>
     <tr><td>开机</td><td>未设置 PIN（默认）</td><td>跳过锁屏，直达主屏</td></tr>
     <tr><td>开机</td><td>已设置 PIN</td><td>锁屏；输满四位自动校验（或点确认），输对进主屏</td></tr>
     <tr><td>锁屏</td><td>输错</td><td>圆点抖动 + 清空 + 红字提示；前两次不锁定，连续错 3 次起冷却

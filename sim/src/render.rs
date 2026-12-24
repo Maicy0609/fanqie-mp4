@@ -23,15 +23,25 @@
 //! 304px text width = ~19 full-width chars/line, 21 lines/page
 //! (30 top + 21*19 body + 48 bottom = 477 of 480px).
 //!
-//! TODO(reader-core integration): pagination, chapter data and the
-//! numeric-input state machine belong to crates/reader-core (built in
-//! parallel). This module only *draws* placeholder data and exposes
-//! hit-test geometry; it must not assume reader-core's API.
+//! 英文键盘与 Wi-Fi 屏直接使用 crates/reader-core 的状态机与几何
+//! （`reader_core::keyboard` / `reader_core::wifi`），sim 只负责把
+//! 状态画出来，与固件共用同一套布局/命中。分页、章节数据与数字
+//! 输入仍是占位绘制（TODO(reader-core integration)）。
 
 use crate::fb::{
     rgb, Color, Framebuffer, ACCENT, BORDER, HEIGHT, HIGHLIGHT, INK, MUTED, NAV_BG, PAPER, RULE,
     SURFACE, WIDTH,
 };
+use reader_core::keyboard::{
+    input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,
+    reveal_button_rect, KeyKind, KeyboardPage, ShiftState, TextInput,
+};
+use reader_core::num_input::Rect as CoreRect;
+use reader_core::wifi::{
+    wifi_back_button_rect, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,
+    wifi_status_button_rect, WifiFlow, WifiState, WIFI_VISIBLE_ROWS,
+};
+
 use crate::font::TextRenderer;
 use crate::layout::Page;
 
@@ -762,6 +772,501 @@ fn draw_centered_at(
     );
 }
 
+// ---- Wi-Fi / 英文键盘屏（reader-core 逻辑与几何） -------------------
+//
+// 状态机与全部几何来自 reader_core::wifi / reader_core::keyboard，
+// sim 只绘制：列表行高 56px、扫描/底部按钮高 56px、键盘键高 52px
+// （字母键宽 29px，320 宽下 10 列的取舍见 docs/ui.md「英文键盘」）。
+// 扫描策略在状态机里：不自动扫描、手动扫一次、扫完关射频、
+// 单次上限默认 30 秒（设置可改）、扫描中可取消。绘制时把射频
+// 开/关写在屏上，方便离屏图自查省电状态对不对。
+
+/// 截断文本到最大像素宽，超出加省略号。SSID/地址都可能超长，
+/// 宁可截断显示也不能画出屏外或压住右侧标签。
+fn truncate_text(renderer: &TextRenderer, text: &str, px: f32, max_w: f32) -> String {
+    if renderer.text_width(text, px) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}…");
+        if renderer.text_width(&candidate, px) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// 取文本尾部能放下的部分（输入框显示：光标在末尾，
+/// 长密码/地址要看得见刚输入的尾巴，而不是开头）。
+fn tail_text(renderer: &TextRenderer, text: &str, px: f32, max_w: f32) -> String {
+    if renderer.text_width(text, px) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for start in 0..chars.len() {
+        let tail: String = chars[start..].iter().collect();
+        if renderer.text_width(&tail, px) <= max_w {
+            return tail;
+        }
+    }
+    String::new()
+}
+
+/// 大按钮：primary 用强调色（主操作），否则浅底。高度由调用方
+/// 几何保证 ≥48px，这里只管画。
+fn draw_big_button(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    rect: CoreRect,
+    label: &str,
+    primary: bool,
+) {
+    let (bg, fg) = if primary {
+        (ACCENT, SURFACE)
+    } else {
+        (SURFACE, INK)
+    };
+    fb.fill_rect(
+        rect.x as i32,
+        rect.y as i32,
+        rect.w as i32,
+        rect.h as i32,
+        bg,
+    );
+    fb.stroke_rect(
+        rect.x as i32,
+        rect.y as i32,
+        rect.w as i32,
+        rect.h as i32,
+        if primary { ACCENT } else { BORDER },
+    );
+    let px = 16.0;
+    let w = renderer.text_width(label, px);
+    renderer.draw_text(
+        fb,
+        label,
+        rect.x as f32 + (rect.w as f32 - w) / 2.0,
+        rect.y as f32 + rect.h as f32 / 2.0 + px * 0.36,
+        px,
+        fg,
+    );
+}
+
+/// 信号格：4 根竖条，亮起的根数 = reader-core 算的 signal_bars。
+fn draw_signal_bars(fb: &mut Framebuffer, right_x: i32, center_y: i32, bars: u8) {
+    let bar_w = 5;
+    let gap = 2;
+    let heights = [6, 10, 14, 18];
+    let total_w = 4 * bar_w + 3 * gap;
+    let mut x = right_x - total_w;
+    for (i, h) in heights.iter().enumerate() {
+        let color = if (i as u8) < bars { INK } else { RULE };
+        fb.fill_rect(x, center_y + 9 - h, bar_w, *h, color);
+        x += bar_w + gap;
+    }
+}
+
+/// Wi-Fi 列表屏：扫描按钮（扫描中变取消+进度）+ 网络列表
+/// （行高 56px，一屏 5 行）+ 底部返回/服务器地址按钮。
+/// 状态来自 reader-core 状态机，sim 不自创状态。
+pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &WifiFlow) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "Wi-Fi");
+
+    // 扫描按钮：同一个按钮承担扫描/取消，标签与进度随状态变；
+    // 有提示（超时/已取消/未找到）时按钮内第二行显示提示。
+    let scan = wifi_scan_button_rect();
+    let scanning = flow.state() == WifiState::Scanning;
+    let label = if scanning {
+        format!(
+            "取消扫描（{} / {} 秒）",
+            flow.scan_elapsed_ms() / 1000,
+            flow.scan_timeout_secs()
+        )
+    } else if flow.networks().is_empty() {
+        "扫描 Wi-Fi".to_string()
+    } else {
+        "重新扫描".to_string()
+    };
+    fb.fill_rect(
+        scan.x as i32,
+        scan.y as i32,
+        scan.w as i32,
+        scan.h as i32,
+        if scanning { HIGHLIGHT } else { ACCENT },
+    );
+    fb.stroke_rect(
+        scan.x as i32,
+        scan.y as i32,
+        scan.w as i32,
+        scan.h as i32,
+        ACCENT,
+    );
+    let label_color = if scanning { ACCENT } else { SURFACE };
+    let notice = flow.notice();
+    let label_baseline = if notice.is_some() && !scanning {
+        scan.y as f32 + 25.0
+    } else {
+        scan.y as f32 + 36.0
+    };
+    let w = renderer.text_width(&label, 17.0);
+    renderer.draw_text(
+        fb,
+        &label,
+        scan.x as f32 + (scan.w as f32 - w) / 2.0,
+        label_baseline,
+        17.0,
+        label_color,
+    );
+    if let Some(notice) = notice.filter(|_| !scanning) {
+        let text = truncate_text(renderer, notice, 12.0, scan.w as f32 - 24.0);
+        let w = renderer.text_width(&text, 12.0);
+        renderer.draw_text(
+            fb,
+            &text,
+            scan.x as f32 + (scan.w as f32 - w) / 2.0,
+            scan.y as f32 + 46.0,
+            12.0,
+            SURFACE,
+        );
+    }
+
+    if flow.networks().is_empty() {
+        // 空列表不留白屏：说明为什么空、下一步做什么。
+        let main = if scanning {
+            "正在扫描…"
+        } else {
+            "尚未扫描"
+        };
+        draw_centered(fb, renderer, main, 210.0, 18.0, INK);
+        draw_centered(fb, renderer, "点上方按钮手动扫描一次", 242.0, 14.0, MUTED);
+        draw_centered(
+            fb,
+            renderer,
+            "不自动扫描，扫完关射频省电",
+            268.0,
+            14.0,
+            MUTED,
+        );
+    } else {
+        for visible in 0..WIFI_VISIBLE_ROWS {
+            let index = flow.scroll_offset() + visible;
+            let Some(network) = flow.networks().get(index) else {
+                break;
+            };
+            let row = wifi_row_rect(visible);
+            let connected = flow.is_connected(&network.ssid);
+            if connected {
+                fb.fill_rect(0, row.y as i32, WIDTH as i32, row.h as i32, HIGHLIGHT);
+            }
+            let baseline = row.y as f32 + 35.0;
+            let ssid_color = if scanning { MUTED } else { INK };
+            let ssid = truncate_text(renderer, &network.ssid, 16.0, 168.0);
+            renderer.draw_text(fb, &ssid, MARGIN + 6.0, baseline, 16.0, ssid_color);
+            // 右侧：已连接/已保存标签 + 加密方式 + 信号格。
+            let mut right = WIDTH as i32 - 14;
+            draw_signal_bars(fb, right, row.y as i32 + 28, network.signal_bars());
+            right -= 38;
+            let security = network.security.label();
+            let sw = renderer.text_width(security, 12.0);
+            renderer.draw_text(fb, security, right as f32 - sw, baseline, 12.0, MUTED);
+            right -= sw as i32 + 8;
+            let tag = if connected {
+                Some("已连接")
+            } else if flow.is_saved(&network.ssid) {
+                Some("已保存")
+            } else {
+                None
+            };
+            if let Some(tag) = tag {
+                let tw = renderer.text_width(tag, 12.0);
+                renderer.draw_text(fb, tag, right as f32 - tw, baseline, 12.0, ACCENT);
+            }
+            fb.hline(0, row.bottom() as i32 - 1, WIDTH as i32, RULE);
+        }
+    }
+
+    draw_big_button(fb, renderer, wifi_back_button_rect(), "返回", false);
+    draw_big_button(fb, renderer, wifi_server_button_rect(), "服务器地址", false);
+
+    // 底部小字：网络总数/滚动提示 + 射频状态（省电自查）。
+    let total = flow.networks().len();
+    let radio = if flow.radio_on() { "开" } else { "关" };
+    let hint = if total > WIFI_VISIBLE_ROWS {
+        format!("共 {total} 个网络 · 可滚动 · 射频{radio}")
+    } else if total > 0 {
+        format!("点选网络连接 · 射频{radio}")
+    } else {
+        format!("射频{radio} · 单次扫描上限 {} 秒", flow.scan_timeout_secs())
+    };
+    draw_centered(fb, renderer, &hint, 468.0, 12.0, MUTED);
+}
+
+/// 英文键盘屏：标题/标签 + 输入框（密码掩码+显示切换）+
+/// 提示/错误行 + reader-core 布局的键盘。Wi-Fi 密码与同步
+/// 服务器地址共用此屏，只换标题、标签与输入法实例。
+pub fn render_keyboard_screen(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    title: &str,
+    label: &str,
+    placeholder: &str,
+    input: &TextInput,
+    error: Option<&str>,
+) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, title);
+
+    let label_rect = input_label_rect();
+    let label = truncate_text(renderer, label, 15.0, label_rect.w as f32);
+    renderer.draw_text(
+        fb,
+        &label,
+        label_rect.x as f32,
+        label_rect.y as f32 + 17.0,
+        15.0,
+        INK,
+    );
+
+    // 输入框：显示文本尾部（光标在末尾）；密码模式右侧留
+    // 显示/隐藏按钮，文本宽度相应收窄。
+    let box_rect = input_box_rect();
+    fb.fill_rect(
+        box_rect.x as i32,
+        box_rect.y as i32,
+        box_rect.w as i32,
+        box_rect.h as i32,
+        SURFACE,
+    );
+    fb.stroke_rect(
+        box_rect.x as i32,
+        box_rect.y as i32,
+        box_rect.w as i32,
+        box_rect.h as i32,
+        BORDER,
+    );
+    let text_max_w = if input.masked() {
+        (reveal_button_rect().x - box_rect.x - 28) as f32
+    } else {
+        box_rect.w as f32 - 28.0
+    };
+    let baseline = box_rect.y as f32 + 37.0;
+    if input.is_empty() {
+        renderer.draw_text(
+            fb,
+            placeholder,
+            box_rect.x as f32 + 14.0,
+            baseline,
+            16.0,
+            MUTED,
+        );
+    } else {
+        let shown = tail_text(renderer, &input.display_text(), 19.0, text_max_w);
+        renderer.draw_text(fb, &shown, box_rect.x as f32 + 14.0, baseline, 19.0, INK);
+        // 光标：文本尾后一根竖线，让人知道输入位置在末尾。
+        let cursor_x = box_rect.x as f32 + 16.0 + renderer.text_width(&shown, 19.0);
+        if cursor_x < box_rect.x as f32 + text_max_w + 14.0 {
+            fb.fill_rect(cursor_x as i32, box_rect.y as i32 + 14, 2, 28, ACCENT);
+        }
+    }
+    if input.masked() {
+        let reveal = reveal_button_rect();
+        fb.fill_rect(
+            reveal.x as i32,
+            reveal.y as i32,
+            reveal.w as i32,
+            reveal.h as i32,
+            NAV_BG,
+        );
+        fb.stroke_rect(
+            reveal.x as i32,
+            reveal.y as i32,
+            reveal.w as i32,
+            reveal.h as i32,
+            BORDER,
+        );
+        let text = if input.reveal() { "隐藏" } else { "显示" };
+        let w = renderer.text_width(text, 15.0);
+        renderer.draw_text(
+            fb,
+            text,
+            reveal.x as f32 + (reveal.w as f32 - w) / 2.0,
+            reveal.y as f32 + 31.0,
+            15.0,
+            INK,
+        );
+    }
+
+    // 提示行随页/Shift 变；错误行单独一行红字，不与提示抢位置。
+    let hint_rect = input_hint_rect();
+    let hint = match (input.page(), input.shift()) {
+        (KeyboardPage::Letters, ShiftState::Locked) => "大写锁定中 · 再点 Shift 取消",
+        (KeyboardPage::Letters, ShiftState::Once) => "下一个字母大写 · 连点 Shift 锁定",
+        (KeyboardPage::Letters, ShiftState::Off) => "Shift 点一次大写，连点两次锁定",
+        (KeyboardPage::Symbols, _) => "常用符号 · 「更多」页有其余符号",
+        (KeyboardPage::MoreSymbols, _) => "更多符号 · 快捷串整串插入",
+    };
+    renderer.draw_text(
+        fb,
+        hint,
+        hint_rect.x as f32,
+        hint_rect.y as f32 + 16.0,
+        13.0,
+        MUTED,
+    );
+    // 字数计数右对齐：接近上限时用户心里有数，不会打到一半
+    // 才发现按键没反应（超限忽略）。
+    let count = format!("{} / {}", input.len_chars(), input.config().max_chars);
+    let cw = renderer.text_width(&count, 12.0);
+    renderer.draw_text(
+        fb,
+        &count,
+        hint_rect.right() as f32 - cw,
+        hint_rect.y as f32 + 16.0,
+        12.0,
+        MUTED,
+    );
+    if let Some(error) = error {
+        let error_rect = input_error_rect();
+        let text = truncate_text(renderer, error, 14.0, error_rect.w as f32);
+        renderer.draw_text(
+            fb,
+            &text,
+            error_rect.x as f32,
+            error_rect.y as f32 + 16.0,
+            14.0,
+            ACCENT,
+        );
+    }
+
+    // 键盘本体：几何与标签全部来自 reader-core。
+    for key in input.layout(keyboard_area()) {
+        let (bg, fg, border) = match key.kind {
+            KeyKind::Normal => (SURFACE, INK, BORDER),
+            KeyKind::Function => (NAV_BG, INK, BORDER),
+            KeyKind::ActiveFunction => (HIGHLIGHT, ACCENT, ACCENT),
+            KeyKind::Confirm => (ACCENT, SURFACE, ACCENT),
+        };
+        fb.fill_rect(
+            key.rect.x as i32,
+            key.rect.y as i32,
+            key.rect.w as i32,
+            key.rect.h as i32,
+            bg,
+        );
+        fb.stroke_rect(
+            key.rect.x as i32,
+            key.rect.y as i32,
+            key.rect.w as i32,
+            key.rect.h as i32,
+            border,
+        );
+        // 字号按标签长度收：单字符大字，Shift/快捷串小字，
+        // 保证标签不溢出键宽（29px 键只放单字符）。
+        let label_chars = key.label.chars().count();
+        let px = match label_chars {
+            1 => 20.0,
+            2 => 16.0,
+            3..=4 => 14.0,
+            _ => 12.5,
+        };
+        let w = renderer.text_width(&key.label, px);
+        renderer.draw_text(
+            fb,
+            &key.label,
+            key.rect.x as f32 + (key.rect.w as f32 - w) / 2.0,
+            key.rect.y as f32 + key.rect.h as f32 / 2.0 + px * 0.36,
+            px,
+            fg,
+        );
+        // Shift 状态标记：单次 = 右上角圆点，锁定 = 底部横条，
+        // 与提示行文字互相印证，不只靠颜色区分。
+        if key.label == "Shift" {
+            match input.shift() {
+                ShiftState::Once => fill_circle(
+                    fb,
+                    key.rect.right() as i32 - 7,
+                    key.rect.y as i32 + 7,
+                    3,
+                    ACCENT,
+                ),
+                ShiftState::Locked => fb.fill_rect(
+                    key.rect.x as i32 + 6,
+                    key.rect.bottom() as i32 - 6,
+                    key.rect.w as i32 - 12,
+                    3,
+                    ACCENT,
+                ),
+                ShiftState::Off => {}
+            }
+        }
+    }
+}
+
+/// Wi-Fi 连接状态屏：连接中/已连接/连接失败共用版式，
+/// 大字状态 + SSID + 说明 + 纵向大按钮（行高 56px）。
+pub fn render_wifi_status(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &WifiFlow) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "Wi-Fi");
+
+    let (headline, detail, buttons): (&str, String, &[(&str, bool)]) = match flow.state() {
+        WifiState::Connecting => (
+            "连接中…",
+            "正在连接，请稍候".to_string(),
+            &[("取消连接", false)],
+        ),
+        WifiState::Connected => (
+            "已连接",
+            "密码已保存，下次点选确认即可".to_string(),
+            &[
+                ("同步服务器", true),
+                ("断开连接", false),
+                ("返回列表", false),
+            ],
+        ),
+        WifiState::Failed => (
+            "连接失败",
+            flow.fail_reason()
+                .map(|reason| reason.message().to_string())
+                .unwrap_or_else(|| "请重试".to_string()),
+            &[("重试连接", true), ("修改密码", false), ("返回列表", false)],
+        ),
+        // 列表/扫描/输密码状态不走本屏，误调用时画列表兜底。
+        _ => {
+            render_wifi_list(fb, renderer, flow);
+            return;
+        }
+    };
+
+    let headline_color = if flow.state() == WifiState::Failed {
+        ACCENT
+    } else {
+        INK
+    };
+    draw_centered(fb, renderer, headline, 128.0, 30.0, headline_color);
+    if let Some(ssid) = flow.connected_ssid().or_else(|| flow.selected_ssid()) {
+        let ssid = truncate_text(renderer, ssid, 18.0, 288.0);
+        draw_centered(fb, renderer, &ssid, 168.0, 18.0, INK);
+    }
+    let detail = truncate_text(renderer, &detail, 14.0, 288.0);
+    draw_centered(fb, renderer, &detail, 200.0, 14.0, MUTED);
+    let radio = if flow.radio_on() { "开" } else { "关" };
+    draw_centered(fb, renderer, &format!("射频{radio}"), 228.0, 12.0, MUTED);
+
+    for (index, (label, primary)) in buttons.iter().enumerate() {
+        draw_big_button(
+            fb,
+            renderer,
+            wifi_status_button_rect(index),
+            label,
+            *primary,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +1363,94 @@ mod tests {
         assert_eq!(cooldown_secs(4), 300);
         assert_eq!(cooldown_secs(5), 600);
         assert_eq!(cooldown_secs(99), 600);
+    }
+
+    #[test]
+    fn wifi_and_keyboard_geometry_from_reader_core_meets_minimums() {
+        // 几何单一出处在 reader-core：键高 >=48、列表行高 >=56，
+        // sim 绘制与固件命中共用同一套数。
+        let input = TextInput::password("");
+        for page in [
+            KeyboardPage::Letters,
+            KeyboardPage::Symbols,
+            KeyboardPage::MoreSymbols,
+        ] {
+            let mut input = input.clone();
+            match page {
+                KeyboardPage::Letters => {}
+                KeyboardPage::Symbols => {
+                    input.press(reader_core::keyboard::TextKey::ToggleSymbols);
+                }
+                KeyboardPage::MoreSymbols => {
+                    input.press(reader_core::keyboard::TextKey::ToggleSymbols);
+                    input.press(reader_core::keyboard::TextKey::ToggleMoreSymbols);
+                }
+            }
+            for key in input.layout(keyboard_area()) {
+                assert!(i32::from(key.rect.h) >= MIN_TAP_H, "{} 键太矮", key.label);
+                assert!(key.rect.right() <= WIDTH as u16);
+                assert!(key.rect.bottom() <= HEIGHT as u16);
+            }
+        }
+        for visible in 0..WIFI_VISIBLE_ROWS {
+            assert!(wifi_row_rect(visible).h >= LIST_ROW_H as u16);
+        }
+        assert!(wifi_scan_button_rect().h >= MIN_TAP_H as u16);
+    }
+
+    #[test]
+    fn wifi_and_keyboard_screens_render_without_panic() {
+        // 用占位字体渲染各状态：不 panic 且确实画了内容
+        // （有非纸面像素），离屏 PNG 自查的最低保障。
+        let renderer = TextRenderer::PlaceholderBoxes;
+        let mut fb = Framebuffer::new(PAPER);
+        let flow = crate::sample::wifi_flow_list();
+        render_wifi_list(&mut fb, &renderer, &flow);
+        assert!(fb.pixels.iter().any(|&px| px != PAPER));
+
+        let mut fb = Framebuffer::new(PAPER);
+        render_wifi_list(&mut fb, &renderer, &crate::sample::wifi_flow_scanning());
+        assert!(fb.pixels.iter().any(|&px| px != PAPER));
+
+        for flow in [
+            crate::sample::wifi_flow_connecting(),
+            crate::sample::wifi_flow_connected(),
+            crate::sample::wifi_flow_failed(),
+        ] {
+            let mut fb = Framebuffer::new(PAPER);
+            render_wifi_status(&mut fb, &renderer, &flow);
+            assert!(fb.pixels.iter().any(|&px| px != PAPER));
+        }
+
+        let input = crate::sample::wifi_flow_password()
+            .keyboard()
+            .expect("password flow has keyboard")
+            .clone();
+        let mut fb = Framebuffer::new(PAPER);
+        render_keyboard_screen(
+            &mut fb,
+            &renderer,
+            "Wi-Fi 密码",
+            "网络：Maicy-Home",
+            "输入密码",
+            &input,
+            None,
+        );
+        assert!(fb.pixels.iter().any(|&px| px != PAPER));
+    }
+
+    #[test]
+    fn truncate_and_tail_keep_text_inside_box() {
+        let renderer = TextRenderer::PlaceholderBoxes;
+        // 占位字体 ASCII 宽 = 0.55*px，16px 时每字 8.8px。
+        let truncated = truncate_text(&renderer, "abcdefghijklmnopqrstuvwxyz", 16.0, 88.0);
+        assert!(renderer.text_width(&truncated, 16.0) <= 88.0);
+        assert!(truncated.ends_with('…'));
+        let tail = tail_text(&renderer, "abcdefghijklmnopqrstuvwxyz", 16.0, 88.0);
+        assert!(renderer.text_width(&tail, 16.0) <= 88.0);
+        assert!(tail.ends_with('z'), "输入框显示尾部：{tail}");
+        assert_eq!(truncate_text(&renderer, "abc", 16.0, 88.0), "abc");
+        assert_eq!(tail_text(&renderer, "abc", 16.0, 88.0), "abc");
     }
 
     #[test]

@@ -16,11 +16,11 @@ window = ["dep:minifb"]
 ab_glyph = "0.2"
 minifb = { version = "0.28", optional = true }
 
-# TODO(reader-core integration): once crates/reader-core lands, depend on it
-# for real pagination / chapter detection / bookmark state instead of the
-# placeholder layout in src/layout.rs. Kept commented out so sim builds
-# standalone while reader-core is developed in parallel.
-# reader-core = { path = "../crates/reader-core" }
+# reader-core 纯逻辑：英文键盘/Wi-Fi 流程的状态机与几何已接入，
+# sim 与固件共用同一套（画的和点的必须是同一个键）。
+# TODO(reader-core integration): 分页/章节识别/书签仍是 sim 占位实现
+# （src/layout.rs），后续再切到 reader-core。
+reader-core = { path = "../crates/reader-core" }
 
 [profile.release]
 opt-level = 2

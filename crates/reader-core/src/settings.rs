@@ -18,11 +18,11 @@
 //! # Bit layout (version 1)
 //!
 //! ```text
-//!  63        60 59 58 57 56        53 52        49 48              0
-//! ┌────────────┬──┬──┬──┬────────────┬────────────┬─────────────────┐
-//! │ version(4) │PIN│WK│HL│ backlight  │ font size  │    reserved     │
-//! │            │EN │  │  │  level (4) │  level (4) │      (49)       │
-//! └────────────┴──┴──┴──┴────────────┴────────────┴─────────────────┘
+//!  63        60 59 58 57 56        53 52        49 48      41 40     0
+//! ┌────────────┬──┬──┬──┬────────────┬────────────┬──────────┬────────┐
+//! │ version(4) │PIN│WK│HL│ backlight  │ font size  │ Wi-Fi    │reserved│
+//! │            │EN │  │  │  level (4) │  level (4) │ scan (8) │  (41)  │
+//! └────────────┴──┴──┴──┴────────────┴────────────┴──────────┴────────┘
 //! ```
 //!
 //! - **version** (63..=60): currently 1; `0` never produced, so raw
@@ -41,7 +41,12 @@
 //!   see [`Settings::backlight_percent`].
 //! - **font size level** (52..=49): `0..=`[`MAX_FONT_SIZE_LEVEL`],
 //!   see [`Settings::font_px`].
-//! - **reserved** (48..=0): written as 0, ignored on unpack, for
+//! - **Wi-Fi scan timeout** (48..=41): single-scan time cap in
+//!   seconds, see [`Settings::wifi_scan_timeout_secs`]. This field
+//!   was carved out of the reserved bits, so values packed before it
+//!   existed carry `0` here and unpack as the default (30s) — old
+//!   NVS data keeps working without a version bump.
+//! - **reserved** (40..=0): written as 0, ignored on unpack, for
 //!   future settings (theme, sleep-timeout档位， …) within version 1.
 //!
 //! Levels are *clamped* to their maxima on pack and unpack rather
@@ -66,6 +71,50 @@ pub const MAX_FONT_SIZE_LEVEL: u8 = 3;
 pub const FONT_SIZE_PX: [u16; MAX_FONT_SIZE_LEVEL as usize + 1] = [14, 16, 18, 20];
 /// Default font size level (16px).
 pub const DEFAULT_FONT_SIZE_LEVEL: u8 = 1;
+
+/// Wi-Fi 单次扫描时长上限默认值（秒）。扫描开着射频最耗电，
+/// 默认 30 秒足够扫完一轮信道，又不至于忘记关时一直烧电；
+/// 用户可在设置里改（见 [`WIFI_SCAN_TIMEOUT_OPTIONS_SECS`]）。
+pub const DEFAULT_WIFI_SCAN_TIMEOUT_SECS: u16 = 30;
+/// 扫描时长下限（秒）：太短扫不全信道，列表会漏网络。
+pub const MIN_WIFI_SCAN_TIMEOUT_SECS: u16 = 5;
+/// 扫描时长上限（秒）：再长没有收益，只多耗电。
+pub const MAX_WIFI_SCAN_TIMEOUT_SECS: u16 = 120;
+/// 设置页里扫描时长的可选档位（秒），步进按钮在档位间移动，
+/// 避免用户逐秒调一个本来就不需要精确的值。
+pub const WIFI_SCAN_TIMEOUT_OPTIONS_SECS: [u16; 7] = [10, 15, 30, 45, 60, 90, 120];
+
+/// 把任意扫描时长归一到合法范围：`0` 表示旧数据/未设置，
+/// 回退默认 30 秒；其余钳制到 5..=120 秒。
+pub fn normalize_wifi_scan_timeout_secs(secs: u16) -> u16 {
+    if secs == 0 {
+        DEFAULT_WIFI_SCAN_TIMEOUT_SECS
+    } else {
+        secs.clamp(MIN_WIFI_SCAN_TIMEOUT_SECS, MAX_WIFI_SCAN_TIMEOUT_SECS)
+    }
+}
+
+/// 设置页步进：下一个更大的扫描时长档位（已在最大档则停住）。
+/// 当前值不在档位表里时跳到比它大的第一档。
+pub fn next_wifi_scan_timeout_secs(current: u16) -> u16 {
+    let current = normalize_wifi_scan_timeout_secs(current);
+    WIFI_SCAN_TIMEOUT_OPTIONS_SECS
+        .iter()
+        .copied()
+        .find(|&option| option > current)
+        .unwrap_or(MAX_WIFI_SCAN_TIMEOUT_SECS)
+}
+
+/// 设置页步进：下一个更小的扫描时长档位（已在最小档则停住）。
+pub fn prev_wifi_scan_timeout_secs(current: u16) -> u16 {
+    let current = normalize_wifi_scan_timeout_secs(current);
+    WIFI_SCAN_TIMEOUT_OPTIONS_SECS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&option| option < current)
+        .unwrap_or(WIFI_SCAN_TIMEOUT_OPTIONS_SECS[0])
+}
 
 /// Where deep-sleep wake lands.
 ///
@@ -107,6 +156,10 @@ pub struct Settings {
     pub backlight_level: u8,
     /// `0..=`[`MAX_FONT_SIZE_LEVEL`], clamped on pack/unpack.
     pub font_size_level: u8,
+    /// Wi-Fi 单次扫描时长上限（秒），默认 30，归一规则见
+    /// [`normalize_wifi_scan_timeout_secs`]。只在用户手动点
+    /// 「扫描」时生效一次，不自动扫描（省电，见 `wifi` 模块）。
+    pub wifi_scan_timeout_secs: u16,
 }
 
 impl Default for Settings {
@@ -117,6 +170,7 @@ impl Default for Settings {
             home_back_locks: false,
             backlight_level: DEFAULT_BACKLIGHT_LEVEL,
             font_size_level: DEFAULT_FONT_SIZE_LEVEL,
+            wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
         }
     }
 }
@@ -130,6 +184,7 @@ impl Settings {
         Self {
             backlight_level: self.backlight_level.min(MAX_BACKLIGHT_LEVEL),
             font_size_level: self.font_size_level.min(MAX_FONT_SIZE_LEVEL),
+            wifi_scan_timeout_secs: normalize_wifi_scan_timeout_secs(self.wifi_scan_timeout_secs),
             ..*self
         }
     }
@@ -154,6 +209,7 @@ impl Settings {
             | (u64::from(s.home_back_locks) << 57)
             | (u64::from(s.backlight_level) << 53)
             | (u64::from(s.font_size_level) << 49)
+            | (u64::from(s.wifi_scan_timeout_secs) << 41)
     }
 
     /// Unpack a raw NVS value. `None` for `0` (nothing stored) and
@@ -176,6 +232,8 @@ impl Settings {
                 home_back_locks: raw & (1 << 57) != 0,
                 backlight_level: ((raw >> 53) & 0xF) as u8,
                 font_size_level: ((raw >> 49) & 0xF) as u8,
+                // 旧数据此段为 0，normalized 会回退默认 30 秒。
+                wifi_scan_timeout_secs: ((raw >> 41) & 0xFF) as u16,
             }
             .normalized(),
         )
@@ -211,6 +269,7 @@ mod tests {
                                 home_back_locks,
                                 backlight_level,
                                 font_size_level,
+                                wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
                             };
                             assert_eq!(Settings::unpack(s.pack()), Some(s), "{s:?}");
                         }
@@ -228,6 +287,7 @@ mod tests {
             home_back_locks: true,
             backlight_level: 4,
             font_size_level: 3,
+            wifi_scan_timeout_secs: 45,
         };
         let raw = s.pack();
         assert_eq!(raw >> 60, 1, "version");
@@ -236,12 +296,13 @@ mod tests {
         assert_ne!(raw & (1 << 57), 0, "home_back_locks");
         assert_eq!((raw >> 53) & 0xF, 4, "backlight level");
         assert_eq!((raw >> 49) & 0xF, 3, "font size level");
-        assert_eq!(raw & ((1u64 << 49) - 1), 0, "reserved written as 0");
+        assert_eq!((raw >> 41) & 0xFF, 45, "wifi scan timeout");
+        assert_eq!(raw & ((1u64 << 41) - 1), 0, "reserved written as 0");
         // Default value, computed by hand:
-        // 1<<60 | backlight 2<<53 | font 1<<49.
+        // 1<<60 | backlight 2<<53 | font 1<<49 | scan timeout 30<<41.
         assert_eq!(
             Settings::default().pack(),
-            (1u64 << 60) | (2u64 << 53) | (1u64 << 49)
+            (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41)
         );
     }
 
@@ -263,9 +324,10 @@ mod tests {
             home_back_locks: false,
             backlight_level: MAX_BACKLIGHT_LEVEL,
             font_size_level: MAX_FONT_SIZE_LEVEL,
+            wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
         }
         .pack()
-            | ((1u64 << 49) - 1) // all reserved bits set
+            | ((1u64 << 41) - 1) // all reserved bits set
             | (0xFu64 << 53) // backlight level 15
             | (0xFu64 << 49); // font level 15
         let s = Settings::unpack(raw).expect("version 1");
@@ -283,6 +345,64 @@ mod tests {
         assert_eq!(Settings::unpack(wild.pack()), Some(wild.normalized()));
         assert_eq!(wild.backlight_percent(), 100);
         assert_eq!(wild.font_px(), 20);
+    }
+
+    #[test]
+    fn wifi_scan_timeout_defaults_and_round_trips() {
+        assert_eq!(
+            Settings::default().wifi_scan_timeout_secs,
+            DEFAULT_WIFI_SCAN_TIMEOUT_SECS
+        );
+        assert_eq!(DEFAULT_WIFI_SCAN_TIMEOUT_SECS, 30);
+        for secs in WIFI_SCAN_TIMEOUT_OPTIONS_SECS {
+            let s = Settings {
+                wifi_scan_timeout_secs: secs,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::unpack(s.pack()), Some(s), "{secs}s");
+        }
+    }
+
+    #[test]
+    fn wifi_scan_timeout_old_data_and_clamping() {
+        // 扫描时长字段出现之前打包的值：该段为 0，解包回退默认，
+        // 其余设置不受影响（不用升版本号）。
+        let old_raw = (1u64 << 60) | (2u64 << 53) | (1u64 << 49);
+        let s = Settings::unpack(old_raw).expect("version 1");
+        assert_eq!(s.wifi_scan_timeout_secs, 30);
+        assert_eq!(s.backlight_level, 2);
+        // 归一：0 回退默认，过小/过大钳制。
+        assert_eq!(normalize_wifi_scan_timeout_secs(0), 30);
+        assert_eq!(
+            normalize_wifi_scan_timeout_secs(1),
+            MIN_WIFI_SCAN_TIMEOUT_SECS
+        );
+        assert_eq!(
+            normalize_wifi_scan_timeout_secs(999),
+            MAX_WIFI_SCAN_TIMEOUT_SECS
+        );
+        assert_eq!(normalize_wifi_scan_timeout_secs(45), 45);
+        // 损坏值 255 秒解包钳到上限，不丢整包设置。
+        let raw = Settings::default().pack() | (0xFFu64 << 41);
+        let s = Settings::unpack(raw).expect("version 1");
+        assert_eq!(s.wifi_scan_timeout_secs, MAX_WIFI_SCAN_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn wifi_scan_timeout_stepping_walks_options() {
+        assert_eq!(next_wifi_scan_timeout_secs(30), 45);
+        assert_eq!(prev_wifi_scan_timeout_secs(30), 15);
+        assert_eq!(next_wifi_scan_timeout_secs(120), 120);
+        assert_eq!(prev_wifi_scan_timeout_secs(10), 10);
+        // 不在档位表里的值跳到相邻档位。
+        assert_eq!(next_wifi_scan_timeout_secs(20), 30);
+        assert_eq!(prev_wifi_scan_timeout_secs(20), 15);
+        // 从默认出发步进到顶再回来，档位单调。
+        let mut secs = WIFI_SCAN_TIMEOUT_OPTIONS_SECS[0];
+        for &expected in &WIFI_SCAN_TIMEOUT_OPTIONS_SECS[1..] {
+            secs = next_wifi_scan_timeout_secs(secs);
+            assert_eq!(secs, expected);
+        }
     }
 
     #[test]

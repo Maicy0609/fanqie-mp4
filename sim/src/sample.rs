@@ -34,3 +34,132 @@ pub const PARAGRAPHS: &[&str] = &[
     "　　第二天清晨，天刚蒙蒙亮，驿站的伙计就来敲门：“客官，雨停了，山道上的雾也散了，正是赶路的好时候。”林晚舟应了一声，背起行囊，走出门去。东边的山脊上，一线金光正慢慢漫开来。",
     "　　他回头看了一眼驿站的招牌，风把旗子吹得猎猎作响。掌柜的站在门口，远远地拱了拱手。林晚舟点点头，转身踏上被雨水洗净的山道，脚步不快，却一步比一步稳。",
 ];
+
+/// Wi-Fi/键盘屏的占位状态：全部用 reader-core 状态机真实驱动
+/// （扫描 -> 结果 -> 选网络 -> 输密码 -> 连接），sim 渲染的
+/// 状态与固件运行时一致，不是手画假状态。网络名均为虚构。
+use reader_core::keyboard::{KeyboardPage, ShiftState, TextInput, TextKey};
+use reader_core::wifi::{WifiCredentials, WifiFailReason, WifiFlow, WifiNetwork, WifiSecurity};
+
+fn sample_network(ssid: &str, rssi_dbm: i16, security: WifiSecurity, channel: u8) -> WifiNetwork {
+    WifiNetwork {
+        ssid: ssid.to_string(),
+        rssi_dbm,
+        security,
+        channel,
+    }
+}
+
+/// 已保存凭据的样本：列表里 Maicy-Home 标「已保存」。
+fn sample_saved() -> WifiCredentials {
+    WifiCredentials {
+        ssid: "Maicy-Home".to_string(),
+        password: "sample-password".to_string(),
+        security: WifiSecurity::Wpa2,
+    }
+}
+
+fn sample_scan_results() -> Vec<WifiNetwork> {
+    vec![
+        sample_network("Maicy-Home", -42, WifiSecurity::Wpa2, 6),
+        sample_network("ChinaNet-5G", -58, WifiSecurity::Wpa2Wpa3, 36),
+        sample_network("CoffeeShop", -66, WifiSecurity::Open, 1),
+        sample_network("TP-LINK_8A2F", -71, WifiSecurity::Wpa2, 11),
+        sample_network("邻居的路由器", -78, WifiSecurity::Wpa3, 44),
+        sample_network("xfinitywifi", -85, WifiSecurity::Open, 6),
+    ]
+}
+
+/// 列表屏样本：手动扫描一次拿到 6 个网络（可见 5 行，可滚动），
+/// 扫完射频已关。
+pub fn wifi_flow_list() -> WifiFlow {
+    let mut flow = WifiFlow::new(30, Some(sample_saved()));
+    flow.start_scan();
+    flow.on_scan_results(sample_scan_results());
+    flow
+}
+
+/// 扫描中样本：已扫 7 秒，上限 30 秒，按钮显示取消+进度。
+pub fn wifi_flow_scanning() -> WifiFlow {
+    let mut flow = WifiFlow::new(30, Some(sample_saved()));
+    flow.start_scan();
+    flow.tick(7_000);
+    flow
+}
+
+/// 输密码样本：选中 Maicy-Home，已输入一段密码（掩码显示）。
+/// 返回流程与键盘，渲染层取键盘绘制。
+pub fn wifi_flow_password() -> WifiFlow {
+    let mut flow = wifi_flow_list();
+    flow.select_network(0);
+    // 清掉预填的已保存密码，换成演示输入，圆点数更直观。
+    // 全程走 press_key，与固件喂键路径一致。
+    let prefilled = flow.keyboard().map(|k| k.len_chars()).unwrap_or(0);
+    for _ in 0..prefilled {
+        flow.press_key(TextKey::Backspace);
+    }
+    for c in "Hello2026".chars() {
+        flow.press_key(TextKey::Char(c));
+    }
+    flow
+}
+
+/// 键盘屏样本输入：同步服务器地址（明文，同一键盘）。
+pub fn keyboard_server_input() -> TextInput {
+    TextInput::server_address("http://192.168.1.10:18921")
+}
+
+/// 按命令行变体调整键盘样本：切页、Shift 状态、明文显示。
+pub fn adjust_keyboard_sample(
+    input: &mut TextInput,
+    page: KeyboardPage,
+    shift: ShiftState,
+    reveal: bool,
+) {
+    match page {
+        KeyboardPage::Letters => {}
+        KeyboardPage::Symbols => {
+            input.press(TextKey::ToggleSymbols);
+        }
+        KeyboardPage::MoreSymbols => {
+            input.press(TextKey::ToggleSymbols);
+            input.press(TextKey::ToggleMoreSymbols);
+        }
+    }
+    // Shift 只在字母页有意义（切符号页状态机会复位）。
+    match shift {
+        ShiftState::Off => {}
+        ShiftState::Once => {
+            input.press(TextKey::Shift);
+        }
+        ShiftState::Locked => {
+            input.press(TextKey::Shift);
+            input.press(TextKey::Shift);
+        }
+    }
+    if reveal && input.masked() {
+        input.press(TextKey::ToggleReveal);
+    }
+}
+
+/// 连接中样本。
+pub fn wifi_flow_connecting() -> WifiFlow {
+    let mut flow = wifi_flow_list();
+    flow.select_network(0);
+    flow.press_key(TextKey::Confirm);
+    flow
+}
+
+/// 已连接样本。
+pub fn wifi_flow_connected() -> WifiFlow {
+    let mut flow = wifi_flow_connecting();
+    flow.on_connect_result(Ok(()));
+    flow
+}
+
+/// 连接失败样本（密码错误，可重试/改密码）。
+pub fn wifi_flow_failed() -> WifiFlow {
+    let mut flow = wifi_flow_connecting();
+    flow.on_connect_result(Err(WifiFailReason::WrongPassword));
+    flow
+}
