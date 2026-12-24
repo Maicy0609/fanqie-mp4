@@ -100,6 +100,7 @@ dependencies = [
  "ab_glyph",
  "minifb",
  "reader-core",
+ "sync-client",
 ]
 
 [[package]]
@@ -543,6 +544,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync-client"
+version = "0.1.0"
+dependencies = [
+ "reader-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

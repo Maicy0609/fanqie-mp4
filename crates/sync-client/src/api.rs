@@ -1,0 +1,959 @@
+//! 请求构造与响应解析：只对 fanqie-api-collection 的 API
+//! 文档契约（见 `docs/sync-protocol.md` 接口清单），实现
+//! 全部设备端新写，不移植服务端代码。
+//!
+//! 契约要点（文档口径，勿凭印象改）：
+//! - 鉴权一律 `Authorization: Bearer <token>`；`?token=` 只
+//!   对 `/src/*` 生效，本客户端不用。
+//! - 业务错误常是 HTTP 200 + body `code != 0`，必须看 body。
+//! - account 路由只接受 JSON body 且 query 必须为空，未知
+//!   字段会被拒绝——所以请求体只放文档声明的字段。
+//! - library / progress-update 的 `cookie` 可省略：服务端
+//!   用管理页已保存的 Cookie 自动填入。设备端因此**不持有
+//!   番茄 Cookie**，请求体里永远不出现 cookie 字段。
+//! - 账号写默认关闭（服务端 `--account-write` 才开），关时
+//!   403；账号操作服务端真串行且两次至少间隔 1 秒，超限
+//!   429——客户端串行发请求并遵守 [`ACCOUNT_PACING_MS`]。
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use reader_core::keyboard::{TextInput, TextInputConfig};
+use serde::Serialize;
+use serde_json::Value;
+
+/// 账号操作最小间隔（毫秒）。服务端要求两次账号操作开始
+/// 至少间隔 1 秒、超限 429；客户端在相邻 account 请求之间
+/// 至少等这么久（固件层执行等待，本层只声明数值）。
+pub const ACCOUNT_PACING_MS: u32 = 1_000;
+
+/// Bearer token 最大字符数（英文键盘输入上限）。服务端
+/// token 由用户自设，128 足够；超限多半是粘错了整串内容。
+pub const MAX_TOKEN_CHARS: usize = 128;
+
+/// id 合法性上限：文档要求 id 纯数字、为正、≤19 位。
+const MAX_ID_DIGITS: usize = 19;
+/// 进度 `index`（章序号）上限：文档本地校验 ≤10000。
+const MAX_PROGRESS_INDEX: u32 = 10_000;
+
+/// HTTP 方法（本客户端只用 GET/POST）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+/// 一个待固件阻塞执行的 HTTP 请求。headers 已含鉴权头；
+/// **不要把 headers 打进日志**（含 Bearer token）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    /// 是否 account 路由（pacing 与串行口径适用）。
+    pub account: bool,
+}
+
+/// 同步服务配置：地址 + Bearer token。
+///
+/// `Debug` 手写脱敏：token 绝不进日志/报错。
+#[derive(Clone, PartialEq, Eq)]
+pub struct SyncConfig {
+    base_url: String,
+    token: String,
+}
+
+impl core::fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// 配置校验失败原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigError {
+    /// 地址为空。
+    EmptyAddress,
+    /// 地址含空白或控制字符。
+    AddressHasSpace,
+    /// 地址 scheme 不是 http/https。
+    UnsupportedScheme,
+    /// token 为空。
+    EmptyToken,
+    /// token 含空白/控制字符（多半粘进了换行或整段文本）。
+    TokenHasSpace,
+    /// token 超过 [`MAX_TOKEN_CHARS`]。
+    TokenTooLong,
+}
+
+impl ConfigError {
+    /// 给用户看的中文提示（同步屏/键盘屏错误行）。
+    pub fn message(&self) -> &'static str {
+        match self {
+            ConfigError::EmptyAddress => "请输入服务器地址",
+            ConfigError::AddressHasSpace => "服务器地址不能含空格",
+            ConfigError::UnsupportedScheme => "地址只支持 http:// 或 https://",
+            ConfigError::EmptyToken => "请输入同步 Token",
+            ConfigError::TokenHasSpace => "Token 不能含空格",
+            ConfigError::TokenTooLong => "Token 太长，请检查",
+        }
+    }
+}
+
+/// token 单独校验失败原因（键盘确认时用，与地址分开提示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenError {
+    Empty,
+    HasSpace,
+    TooLong,
+}
+
+impl TokenError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            TokenError::Empty => "请输入同步 Token",
+            TokenError::HasSpace => "Token 不能含空格",
+            TokenError::TooLong => "Token 太长，请检查",
+        }
+    }
+}
+
+/// 校验并归一 token：去首尾空白，内部不许空白/控制字符。
+pub fn validate_token(input: &str) -> Result<String, TokenError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(TokenError::Empty);
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(TokenError::HasSpace);
+    }
+    if trimmed.chars().count() > MAX_TOKEN_CHARS {
+        return Err(TokenError::TooLong);
+    }
+    Ok(String::from(trimmed))
+}
+
+/// Token 输入键盘：复用 reader-core 英文键盘，掩码显示
+/// （与 Wi-Fi 密码同口径，可切换明文核对）。
+pub fn token_keyboard(current: Option<&str>) -> TextInput {
+    TextInput::with_initial(
+        TextInputConfig {
+            max_chars: MAX_TOKEN_CHARS,
+            masked: true,
+            allow_empty: false,
+        },
+        current.unwrap_or(""),
+    )
+}
+
+/// 归一服务器地址：去首尾空白与尾斜杠；没写 scheme 时补
+/// `http://`（自托管默认监听 18921 明文 HTTP，局域网场景；
+/// 用户显式写 https:// 则尊重）。只接受 http/https。
+fn normalize_base_url(input: &str) -> Result<String, ConfigError> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(ConfigError::EmptyAddress);
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ConfigError::AddressHasSpace);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        if rest.is_empty() {
+            return Err(ConfigError::EmptyAddress);
+        }
+        Ok(String::from(trimmed))
+    } else if trimmed.contains("://") {
+        Err(ConfigError::UnsupportedScheme)
+    } else {
+        Ok(format!("http://{trimmed}"))
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_DIGITS
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.bytes().any(|b| b != b'0')
+}
+
+impl SyncConfig {
+    /// 从用户输入的地址与 token 建配置（校验+归一）。
+    pub fn new(address: &str, token: &str) -> Result<Self, ConfigError> {
+        let base_url = normalize_base_url(address)?;
+        let token = validate_token(token).map_err(|e| match e {
+            TokenError::Empty => ConfigError::EmptyToken,
+            TokenError::HasSpace => ConfigError::TokenHasSpace,
+            TokenError::TooLong => ConfigError::TokenTooLong,
+        })?;
+        Ok(Self { base_url, token })
+    }
+
+    /// 归一后的 base URL（无尾斜杠，带 scheme）。
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn request(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<Vec<u8>>,
+        account: bool,
+    ) -> HttpRequest {
+        let mut headers = vec![(
+            String::from("Authorization"),
+            format!("Bearer {}", self.token),
+        )];
+        if body.is_some() {
+            headers.push((
+                String::from("Content-Type"),
+                String::from("application/json"),
+            ));
+        }
+        HttpRequest {
+            method,
+            url: format!("{}{}", self.base_url, path),
+            headers,
+            body,
+            account,
+        }
+    }
+
+    /// 读账号书架：`POST /api/v1/account/fanqie/library`
+    /// body `{"resource":"shelf_list"}`（cookie 省略，服务端
+    /// 用已保存 Cookie；账号只读采集默认开启）。
+    pub fn shelf_request(&self) -> HttpRequest {
+        self.library_request("shelf_list")
+    }
+
+    /// 读阅读进度列表：同 library，`resource=progress_list`。
+    pub fn progress_list_request(&self) -> HttpRequest {
+        self.library_request("progress_list")
+    }
+
+    fn library_request(&self, resource: &str) -> HttpRequest {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            resource: &'a str,
+        }
+        let body = serde_json::to_vec(&Body { resource }).unwrap_or_default();
+        self.request(
+            HttpMethod::Post,
+            "/api/v1/account/fanqie/library",
+            Some(body),
+            true,
+        )
+    }
+
+    /// 章节目录：`GET /api/v1/books/{book_id}/directory`，
+    /// 响应 `data.item_data_list[]`。
+    pub fn directory_request(&self, book_id: &str) -> Result<HttpRequest, SyncError> {
+        if !valid_id(book_id) {
+            return Err(SyncError::InvalidId);
+        }
+        Ok(self.request(
+            HttpMethod::Get,
+            &format!("/api/v1/books/{book_id}/directory"),
+            None,
+            false,
+        ))
+    }
+
+    /// 单章正文：`GET /api/v1/chapters/{item_id}?book_id=..`
+    /// 带 book_id 时服务端空 body/非零 code 自动回退
+    /// chapters/full，客户端不自己重试换链。
+    pub fn chapter_request(&self, book_id: &str, item_id: &str) -> Result<HttpRequest, SyncError> {
+        if !valid_id(book_id) || !valid_id(item_id) {
+            return Err(SyncError::InvalidId);
+        }
+        Ok(self.request(
+            HttpMethod::Get,
+            &format!("/api/v1/chapters/{item_id}?book_id={book_id}"),
+            None,
+            false,
+        ))
+    }
+
+    /// 回传阅读进度：`POST /api/v1/account/fanqie/progress/update`
+    /// （账号写，服务端默认关闭须 `--account-write` 开启；
+    /// 时间戳服务端生成，客户端不传）。
+    pub fn progress_update_request(
+        &self,
+        update: &ProgressUpdate,
+    ) -> Result<HttpRequest, SyncError> {
+        if !valid_id(&update.book_id) || !valid_id(&update.item_id) {
+            return Err(SyncError::InvalidId);
+        }
+        if update.index > MAX_PROGRESS_INDEX {
+            return Err(SyncError::InvalidProgress);
+        }
+        #[derive(Serialize)]
+        struct Body<'a> {
+            book_id: &'a str,
+            item_id: &'a str,
+            index: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            read_progress: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            genre_type: Option<u64>,
+        }
+        let body = serde_json::to_vec(&Body {
+            book_id: &update.book_id,
+            item_id: &update.item_id,
+            index: update.index,
+            read_progress: update.read_progress,
+            genre_type: update.genre_type,
+        })
+        .unwrap_or_default();
+        Ok(self.request(
+            HttpMethod::Post,
+            "/api/v1/account/fanqie/progress/update",
+            Some(body),
+            true,
+        ))
+    }
+}
+
+/// 一次进度回传的参数。`read_progress`/`genre_type` 应透传
+/// 服务端进度行原值（文档实测：read_progress 是独立整数、
+/// 不是章序号；genre_type 随书）。本地新读的书没有原值时
+/// 传 None，由服务端取默认（read_progress=index、
+/// genre_type=1）——该默认与行内原值可能不符，属已知
+/// 口径，见 docs/sync-protocol.md。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressUpdate {
+    pub book_id: String,
+    pub item_id: String,
+    /// 章序号（目录中的位置）。
+    pub index: u32,
+    pub read_progress: Option<u64>,
+    pub genre_type: Option<u64>,
+}
+
+/// 同步错误。`message()` 是给用户看的中文短句；细节字段
+/// 只进日志，不含 token/cookie。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// 本地参数不合法（id 非纯数字等），未发出请求。
+    InvalidId,
+    /// 进度 index 超界，未发出请求。
+    InvalidProgress,
+    /// HTTP 401：token 不对。
+    Unauthorized,
+    /// HTTP 403：account 路由关闭或账号写未开启。
+    AccountDisabled,
+    /// HTTP 429：账号操作太密（pacing 没守住或服务端限速）。
+    RateLimited,
+    /// 其它 HTTP 状态。
+    Http { status: u16 },
+    /// HTTP 200 但 body 业务 code != 0（或包装结构带 error）。
+    Business { code: i64, message: String },
+    /// 响应不是预期 JSON 形状。
+    Malformed(String),
+    /// 传输层失败（固件喂入：连接/超时/DNS 等），文案已归类。
+    Transport(String),
+}
+
+impl SyncError {
+    pub fn message(&self) -> String {
+        match self {
+            SyncError::InvalidId => String::from("书籍编号不合法"),
+            SyncError::InvalidProgress => String::from("阅读进度超出范围"),
+            SyncError::Unauthorized => String::from("Token 不对，请检查同步 Token"),
+            SyncError::AccountDisabled => String::from("服务端未开启账号功能（或账号写未开启）"),
+            SyncError::RateLimited => String::from("同步太频繁，请稍后再试"),
+            SyncError::Http { status } => format!("服务器返回错误（HTTP {status}）"),
+            SyncError::Business { code, message } => {
+                if message.is_empty() {
+                    format!("服务器业务错误（code {code}）")
+                } else {
+                    format!("服务器业务错误：{message}（code {code}）")
+                }
+            }
+            SyncError::Malformed(_) => String::from("服务器响应格式不对"),
+            SyncError::Transport(msg) => msg.clone(),
+        }
+    }
+}
+
+/// 书架一本书（容错提取后的最小模型；标题/作者可能缺失）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ShelfBook {
+    pub book_id: String,
+    pub title: String,
+    pub author: String,
+}
+
+/// 目录一章。`index` 是目录中的位置（0 起）；进度回传的
+/// index 口径与服务端进度行是否同基数未经联调验证，
+/// 冲突判定优先比 item_id、index 只作相对远近（见
+/// progress 模块）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ChapterMeta {
+    pub item_id: String,
+    pub title: String,
+    pub index: u32,
+}
+
+/// 一章正文：已去 HTML 标签、按段落切分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ChapterContent {
+    pub book_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub paragraphs: Vec<String>,
+}
+
+impl ChapterContent {
+    /// 正文字符总数（缓存容量与进度估算用）。
+    pub fn char_count(&self) -> usize {
+        self.paragraphs.iter().map(|p| p.chars().count()).sum()
+    }
+}
+
+// ---- 响应解析 ----
+
+fn parse_body(status: u16, body: &[u8]) -> Result<Value, SyncError> {
+    match status {
+        200..=299 => {}
+        401 => return Err(SyncError::Unauthorized),
+        403 => return Err(SyncError::AccountDisabled),
+        429 => return Err(SyncError::RateLimited),
+        _ => return Err(SyncError::Http { status }),
+    }
+    serde_json::from_slice(body).map_err(|e| SyncError::Malformed(format!("json: {e}")))
+}
+
+/// 检查顶层业务 code（文档：业务错误常 200 + code != 0）。
+/// 无 code 字段时不判定（部分包装结构不带 code）。
+fn check_business_code(value: &Value) -> Result<(), SyncError> {
+    if let Some(code) = value.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            let message = value
+                .get("message")
+                .or_else(|| value.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            return Err(SyncError::Business { code, message });
+        }
+    }
+    Ok(())
+}
+
+/// library 包装结构：`{resource, device_id, upstream_status,
+/// payload}`，上游失败时 payload 为 null 并带 error——
+/// 文档明确要求客户端检查包装，不能只看 HTTP 状态。
+fn library_payload(status: u16, body: &[u8]) -> Result<Value, SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    match value.get("payload") {
+        Some(payload) if !payload.is_null() => {
+            check_business_code(payload)?;
+            Ok(payload.clone())
+        }
+        _ => {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("服务端未返回账号数据（Cookie 可能未保存或已失效）")
+                .to_string();
+            Err(SyncError::Business { code: -1, message })
+        }
+    }
+}
+
+/// 字符串或数字形态的 id/计数字段统一取字符串。
+fn field_string(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        match obj.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => return Some(s.clone()),
+            Some(Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 字符串或数字形态的整数字段。
+fn field_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        match obj.get(key) {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    return Some(v);
+                }
+            }
+            Some(Value::String(s)) => {
+                if let Ok(v) = s.trim().parse::<u64>() {
+                    return Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 在 payload 里找条目数组。library payload 内层是上游
+/// 形状、文档未逐字段声明，故按已知容器名容错查找：
+/// `data` 本身是数组，或 `data.<容器>[]`，或顶层容器。
+/// 联调确认真实形状后收紧（docs/sync-protocol.md 未验证项）。
+fn find_entries<'a>(payload: &'a Value, containers: &[&str]) -> Option<&'a Vec<Value>> {
+    if let Some(arr) = payload.as_array() {
+        return Some(arr);
+    }
+    if let Some(data) = payload.get("data") {
+        if let Some(arr) = data.as_array() {
+            return Some(arr);
+        }
+        for name in containers {
+            if let Some(arr) = data.get(name).and_then(Value::as_array) {
+                return Some(arr);
+            }
+        }
+    }
+    for name in containers {
+        if let Some(arr) = payload.get(name).and_then(Value::as_array) {
+            return Some(arr);
+        }
+    }
+    None
+}
+
+/// 解析书架响应（library shelf_list）。
+pub fn parse_shelf(status: u16, body: &[u8]) -> Result<Vec<ShelfBook>, SyncError> {
+    let payload = library_payload(status, body)?;
+    let entries = find_entries(
+        &payload,
+        &[
+            "book_shelf_info",
+            "shelf_list",
+            "books",
+            "book_list",
+            "list",
+            "data_list",
+        ],
+    )
+    .ok_or_else(|| SyncError::Malformed(String::from("shelf: entries not found")))?;
+    let mut books = Vec::new();
+    for entry in entries {
+        // 条目可能是 {book_id,..} 或嵌套 {book_data:{..}} /
+        // {book_info:{..}}，两种都认。
+        let inner = entry
+            .get("book_data")
+            .or_else(|| entry.get("book_info"))
+            .unwrap_or(entry);
+        let Some(book_id) = field_string(inner, &["book_id", "id"])
+            .or_else(|| field_string(entry, &["book_id", "id"]))
+        else {
+            continue;
+        };
+        if !valid_id(&book_id) {
+            continue;
+        }
+        books.push(ShelfBook {
+            title: field_string(inner, &["book_name", "title", "name"]).unwrap_or_default(),
+            author: field_string(inner, &["author", "author_name"]).unwrap_or_default(),
+            book_id,
+        });
+    }
+    Ok(books)
+}
+
+/// 解析阅读进度列表响应（library progress_list）。
+/// 进度行字段口径见 ACCOUNT-WRITE-API 实测记录：
+/// book_id/item_id/index/read_timestamp/genre_type 为字符串
+/// 数字、read_progress 为整数——解析层两种形态都收。
+pub fn parse_progress_list(
+    status: u16,
+    body: &[u8],
+) -> Result<Vec<crate::progress::RemoteProgress>, SyncError> {
+    let payload = library_payload(status, body)?;
+    let entries = find_entries(
+        &payload,
+        &["progress_list", "progress", "list", "data_list", "books"],
+    )
+    .ok_or_else(|| SyncError::Malformed(String::from("progress: entries not found")))?;
+    let mut rows = Vec::new();
+    for entry in entries {
+        let (Some(book_id), Some(item_id)) = (
+            field_string(entry, &["book_id"]),
+            field_string(entry, &["item_id", "chapter_id"]),
+        ) else {
+            continue;
+        };
+        if !valid_id(&book_id) || !valid_id(&item_id) {
+            continue;
+        }
+        rows.push(crate::progress::RemoteProgress {
+            book_id,
+            item_id,
+            index: field_u64(entry, &["index", "chapter_index"]).unwrap_or(0) as u32,
+            read_progress: field_u64(entry, &["read_progress"]),
+            genre_type: field_u64(entry, &["genre_type"]),
+            read_timestamp: field_u64(entry, &["read_timestamp", "timestamp"]).unwrap_or(0),
+        });
+    }
+    Ok(rows)
+}
+
+/// 解析目录响应：`data.item_data_list[]`（文档声明形状）。
+pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    let entries = value
+        .get("data")
+        .and_then(|d| d.get("item_data_list"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| SyncError::Malformed(String::from("directory: item_data_list missing")))?;
+    let mut chapters = Vec::new();
+    for (pos, entry) in entries.iter().enumerate() {
+        let Some(item_id) = field_string(entry, &["item_id", "id"]) else {
+            continue;
+        };
+        if !valid_id(&item_id) {
+            continue;
+        }
+        chapters.push(ChapterMeta {
+            item_id,
+            title: field_string(entry, &["title", "chapter_title", "name"]).unwrap_or_default(),
+            index: pos as u32,
+        });
+    }
+    Ok(chapters)
+}
+
+/// 解析单章正文响应。正文容器文档未逐字段声明，按上游
+/// 常见形状容错：`data.content` / `data.text` / 顶层
+/// `content`；内容可能是 HTML（`<p idx="N">` 段落）或
+/// 纯文本，统一切成段落。联调后收紧。
+pub fn parse_chapter(
+    status: u16,
+    body: &[u8],
+    book_id: &str,
+    item_id: &str,
+) -> Result<ChapterContent, SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    let data = value.get("data").unwrap_or(&value);
+    let raw = field_string(data, &["content", "text", "chapter_content"])
+        .or_else(|| field_string(&value, &["content", "text"]))
+        .ok_or_else(|| SyncError::Malformed(String::from("chapter: content missing")))?;
+    let title = field_string(data, &["title", "chapter_title", "name"]).unwrap_or_default();
+    let paragraphs = html_to_paragraphs(&raw);
+    if paragraphs.is_empty() {
+        return Err(SyncError::Malformed(String::from("chapter: empty content")));
+    }
+    Ok(ChapterContent {
+        book_id: String::from(book_id),
+        item_id: String::from(item_id),
+        title,
+        paragraphs,
+    })
+}
+
+/// 解析进度回传响应：包装 `{code:0, action, upstream_status,
+/// payload}`，payload 是上游 JSON；payload.code != 0 或
+/// payload 为 null+error 都算失败，不能只看 HTTP 200。
+pub fn parse_progress_update_ack(status: u16, body: &[u8]) -> Result<(), SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    match value.get("payload") {
+        Some(payload) if !payload.is_null() => check_business_code(payload),
+        _ => {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("进度回传未被服务端确认")
+                .to_string();
+            Err(SyncError::Business { code: -1, message })
+        }
+    }
+}
+
+/// HTML/纯文本正文 → 段落列表：`<p>`/`<br>` 切段、去其余
+/// 标签、解常见实体、去首尾空白、丢空段。手写小解析，
+/// 不引 HTML 库（设备端体积）；畸形标签不 panic。
+fn html_to_paragraphs(raw: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                // 收集标签名（字母/数字），判断是否切段。
+                let mut tag = String::new();
+                let mut closing = false;
+                for tc in chars.by_ref() {
+                    if tc == '>' {
+                        break;
+                    }
+                    if tc == '/' && tag.is_empty() {
+                        closing = true;
+                    } else if tc.is_ascii_alphanumeric() && tag.len() < 8 {
+                        tag.push(tc.to_ascii_lowercase());
+                    }
+                }
+                if (tag == "p" && closing) || tag == "br" {
+                    push_paragraph(&mut paragraphs, &mut current);
+                }
+            }
+            '&' => {
+                let mut entity = String::new();
+                for ec in chars.by_ref() {
+                    if ec == ';' || entity.len() > 8 {
+                        break;
+                    }
+                    entity.push(ec);
+                }
+                match entity.as_str() {
+                    "amp" => current.push('&'),
+                    "lt" => current.push('<'),
+                    "gt" => current.push('>'),
+                    "quot" => current.push('"'),
+                    "apos" | "#39" => current.push('\''),
+                    "nbsp" => current.push(' '),
+                    _ => {
+                        current.push('&');
+                        current.push_str(&entity);
+                        current.push(';');
+                    }
+                }
+            }
+            '\n' => push_paragraph(&mut paragraphs, &mut current),
+            _ => current.push(c),
+        }
+    }
+    push_paragraph(&mut paragraphs, &mut current);
+    paragraphs
+}
+
+fn push_paragraph(paragraphs: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        paragraphs.push(String::from(trimmed));
+    }
+    current.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> SyncConfig {
+        SyncConfig::new("192.168.1.10:18921", "fqtest").unwrap()
+    }
+
+    #[test]
+    fn config_normalizes_address_and_redacts_token() {
+        let cfg = config();
+        assert_eq!(cfg.base_url(), "http://192.168.1.10:18921");
+        let cfg2 = SyncConfig::new(" https://example.com:18921/ ", " tok ").unwrap();
+        assert_eq!(cfg2.base_url(), "https://example.com:18921");
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("fqtest"), "token leaked: {debug}");
+        assert_eq!(SyncConfig::new("", "x"), Err(ConfigError::EmptyAddress));
+        assert_eq!(
+            SyncConfig::new("ftp://host", "x"),
+            Err(ConfigError::UnsupportedScheme)
+        );
+        assert_eq!(
+            SyncConfig::new("host", "a b"),
+            Err(ConfigError::TokenHasSpace)
+        );
+    }
+
+    #[test]
+    fn shelf_request_matches_documented_contract() {
+        let req = config().shelf_request();
+        assert_eq!(req.method, HttpMethod::Post);
+        assert_eq!(
+            req.url,
+            "http://192.168.1.10:18921/api/v1/account/fanqie/library"
+        );
+        assert!(req.account);
+        assert!(req
+            .headers
+            .contains(&("Authorization".into(), "Bearer fqtest".into())));
+        let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        // cookie 必须省略（设备端不持有番茄凭证），未知字段
+        // 会被服务端拒绝，所以 body 只能有 resource。
+        assert_eq!(body, serde_json::json!({"resource": "shelf_list"}));
+    }
+
+    #[test]
+    fn progress_update_request_omits_unknown_fields() {
+        let req = config()
+            .progress_update_request(&ProgressUpdate {
+                book_id: "123".into(),
+                item_id: "456".into(),
+                index: 7,
+                read_progress: Some(42),
+                genre_type: Some(0),
+            })
+            .unwrap();
+        assert_eq!(
+            req.url,
+            "http://192.168.1.10:18921/api/v1/account/fanqie/progress/update"
+        );
+        let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "book_id": "123", "item_id": "456", "index": 7,
+                "read_progress": 42, "genre_type": 0
+            })
+        );
+        // 无原值时不传可选字段，让服务端取默认。
+        let req = config()
+            .progress_update_request(&ProgressUpdate {
+                book_id: "123".into(),
+                item_id: "456".into(),
+                index: 0,
+                read_progress: None,
+                genre_type: None,
+            })
+            .unwrap();
+        let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"book_id": "123", "item_id": "456", "index": 0})
+        );
+    }
+
+    #[test]
+    fn invalid_ids_never_become_requests() {
+        let cfg = config();
+        assert_eq!(cfg.directory_request("12a"), Err(SyncError::InvalidId));
+        assert_eq!(cfg.directory_request("0"), Err(SyncError::InvalidId));
+        assert_eq!(cfg.chapter_request("1", ""), Err(SyncError::InvalidId));
+        assert_eq!(
+            cfg.progress_update_request(&ProgressUpdate {
+                book_id: "1".into(),
+                item_id: "2".into(),
+                index: 10_001,
+                read_progress: None,
+                genre_type: None,
+            }),
+            Err(SyncError::InvalidProgress)
+        );
+    }
+
+    #[test]
+    fn parse_shelf_tolerates_containers_and_nesting() {
+        // 按文档包装结构构造的 mock（payload 内层未联调，
+        // 故测容错路径而不是假定单一形状）。
+        let body = r#"{"resource":"shelf_list","device_id":"d1","upstream_status":200,
+            "payload":{"code":0,"data":{"book_shelf_info":[
+                {"book_id":"111","book_name":"书一","author":"作者甲"},
+                {"book_data":{"book_id":222,"title":"书二"}},
+                {"book_id":"bad","book_name":"跳过"}
+            ]}}}"#
+            .as_bytes();
+        let books = parse_shelf(200, body).unwrap();
+        assert_eq!(books.len(), 2);
+        assert_eq!(books[0].title, "书一");
+        assert_eq!(books[1].book_id, "222");
+    }
+
+    #[test]
+    fn parse_shelf_surfaces_wrapper_error() {
+        let body = r#"{"resource":"shelf_list","device_id":"d1","upstream_status":0,
+            "payload":null,"error":"cookie expired"}"#
+            .as_bytes();
+        match parse_shelf(200, body) {
+            Err(SyncError::Business { message, .. }) => assert_eq!(message, "cookie expired"),
+            other => panic!("expected business error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_progress_list_mixed_string_and_number_fields() {
+        let body = r#"{"resource":"progress_list","device_id":"d1","upstream_status":200,
+            "payload":{"code":0,"data":[
+                {"book_id":"111","item_id":"9001","index":"12","read_progress":340,
+                 "read_timestamp":"1766000000","genre_type":"0"}
+            ]}}"#
+            .as_bytes();
+        let rows = parse_progress_list(200, body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].index, 12);
+        assert_eq!(rows[0].read_progress, Some(340));
+        assert_eq!(rows[0].genre_type, Some(0));
+        assert_eq!(rows[0].read_timestamp, 1_766_000_000);
+    }
+
+    #[test]
+    fn parse_directory_documented_shape() {
+        let body = r#"{"code":0,"data":{"item_data_list":[
+            {"item_id":"9001","title":"第一章","version":"3"},
+            {"item_id":"9002","title":"第二章","version":"3"}
+        ]}}"#
+            .as_bytes();
+        let chapters = parse_directory(200, body).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].index, 1);
+    }
+
+    #[test]
+    fn business_code_and_http_errors_are_distinct() {
+        let body = r#"{"code":110,"message":"empty"}"#.as_bytes();
+        assert!(matches!(
+            parse_directory(200, body),
+            Err(SyncError::Business { code: 110, .. })
+        ));
+        assert_eq!(parse_directory(401, b"{}"), Err(SyncError::Unauthorized));
+        assert_eq!(parse_directory(403, b"{}"), Err(SyncError::AccountDisabled));
+        assert_eq!(parse_directory(429, b"{}"), Err(SyncError::RateLimited));
+        assert_eq!(
+            parse_directory(500, b"{}"),
+            Err(SyncError::Http { status: 500 })
+        );
+    }
+
+    #[test]
+    fn parse_chapter_strips_html_into_paragraphs() {
+        let body = r#"{"code":0,"data":{"title":"第一章","content":"<p idx=\"0\">他说&amp;她笑。</p><p idx=\"1\">第二段<br>换行。</p>"}}"#.as_bytes();
+        let chapter = parse_chapter(200, body, "111", "9001").unwrap();
+        assert_eq!(chapter.title, "第一章");
+        assert_eq!(chapter.paragraphs, vec!["他说&她笑。", "第二段", "换行。"]);
+    }
+
+    #[test]
+    fn progress_ack_checks_payload_code() {
+        let ok =
+            r#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":0}}"#
+                .as_bytes();
+        assert_eq!(parse_progress_update_ack(200, ok), Ok(()));
+        let bad = r#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":100103,"message":"PARAM_INVALID"}}"#.as_bytes();
+        assert!(matches!(
+            parse_progress_update_ack(200, bad),
+            Err(SyncError::Business { code: 100103, .. })
+        ));
+        let null_payload =
+            r#"{"code":0,"action":"progress_update","upstream_status":0,"payload":null,"error":"down"}"#.as_bytes();
+        assert!(matches!(
+            parse_progress_update_ack(200, null_payload),
+            Err(SyncError::Business { .. })
+        ));
+    }
+
+    #[test]
+    fn token_keyboard_is_masked_and_validated() {
+        let kb = token_keyboard(Some("fqtest"));
+        assert!(kb.masked());
+        assert_eq!(validate_token(" abc "), Ok(String::from("abc")));
+        assert_eq!(validate_token("  "), Err(TokenError::Empty));
+        assert_eq!(validate_token("a\tb"), Err(TokenError::HasSpace));
+    }
+}

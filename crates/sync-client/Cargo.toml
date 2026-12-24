@@ -1,0 +1,25 @@
+[package]
+name = "sync-client"
+version = "0.1.0"
+edition = "2021"
+description = "Device-side sync client logic for the fanqie-mp4 reader: talks to a self-hosted fanqie-api-collection service (shelf / directory / chapter / reading progress). Pure logic, blocking transport supplied by firmware."
+license = "GPL-3.0-only"
+
+[features]
+default = ["std"]
+# Same convention as reader-core: `std` is only a host-testing convenience.
+# The crate itself is `#![no_std]` + `alloc`; firmware uses
+# default-features = false.
+std = []
+
+[dependencies]
+# Geometry (Rect) + English keyboard input are shared with the rest of the
+# device UI; reader-core itself stays zero-dependency, which is exactly why
+# the serde-using sync logic lives in this separate crate instead of there.
+reader-core = { path = "../reader-core", default-features = false }
+# No async runtime, no desktop HTTP stack: tokio/reqwest etc. do not build
+# for the esp-idf target. This crate only builds requests and parses
+# responses; the firmware executes them with the blocking esp-idf-svc
+# HTTP client. serde/serde_json in alloc mode are the only additions.
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

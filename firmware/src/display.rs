@@ -258,6 +258,9 @@ impl Display {
             let mut display = Self {
                 panel,
                 framebuffer: FrameBuffer::new()?,
+                // QEMU 无 TF：Fonts::load 读不到文件自然降级
+                // 内置兜底字库，真文字渲染与真机同路径。
+                fonts: crate::font::Fonts::load(),
             };
             display.set_display_on(true)?;
             log::info!(
@@ -484,13 +487,16 @@ impl Display {
         );
     }
 
-    /// 设置页真文字版：Wi-Fi 相关三行（行高 56px，几何在 ui 模块，
-    /// 与命中共用）。值由 main 传入（连接状态/扫描时长/服务器）。
+    /// 设置页真文字版：五行（Wi-Fi/扫描时长/同步服务器/
+    /// Token/手动同步，行高 56px，几何在 ui 模块，与命中共用）。
+    /// 值由 main 传入；Token 只显示已保存与否，不回显内容。
     pub fn render_settings(
         &mut self,
         wifi_label: &str,
         scan_timeout_secs: u16,
         server: Option<&str>,
+        token_saved: bool,
+        sync_label: &str,
     ) {
         self.framebuffer.fill(PAPER);
         self.draw_top_bar("设置");
@@ -498,6 +504,12 @@ impl Display {
             wifi_label.to_string(),
             format!("{scan_timeout_secs} 秒（左减右增）"),
             server.unwrap_or("未设置").to_string(),
+            if token_saved {
+                "已保存（点按修改）".to_string()
+            } else {
+                "未设置".to_string()
+            },
+            sync_label.to_string(),
         ];
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
@@ -899,6 +911,55 @@ impl Display {
                 }
             }
         }
+    }
+
+    /// 同步屏真文字版：状态大横幅（标题大字 + 说明小字，
+    /// 颜色随状态）+ 四个纵向大按钮，几何来自 sync-client
+    /// 与 ui::sync_tap_at 命中共用，版式与 sim render_sync
+    /// 一致。进屏不联网，点「开始同步」才联网（main 分发）。
+    pub fn render_sync(&mut self, state: &sync_client::SyncState) {
+        use sync_client::SyncState;
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("手动同步");
+        let banner = sync_client::sync_status_banner_rect();
+        let (bg, fg) = match state {
+            SyncState::Idle => (SURFACE, INK),
+            SyncState::Running { .. } | SyncState::Done(_) => (ACCENT, SURFACE),
+            SyncState::Failed { .. } => (INK, SURFACE),
+        };
+        self.framebuffer
+            .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
+        self.framebuffer.stroke_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            BORDER,
+        );
+        let (headline, detail) = match state {
+            SyncState::Idle => ("未同步", "点「开始同步」联网同步书架与进度".to_string()),
+            SyncState::Running { stage } => ("同步中…", format!("正在{}", stage.label())),
+            SyncState::Done(summary) => (
+                "同步完成",
+                format!(
+                    "书架 {} 本 · 采用服务端进度 {} 本 · 回传 {} 本",
+                    summary.shelf.len(),
+                    summary.adopted.len(),
+                    summary.pushed_book_ids.len()
+                ),
+            ),
+            SyncState::Failed { stage, message } => {
+                ("同步失败", format!("{}：{}", stage.label(), message))
+            }
+        };
+        self.draw_centered(headline, i32::from(banner.y) + 42, 24, fg);
+        let detail = self.truncate(&detail, 13, i32::from(banner.w) - 24);
+        self.draw_centered(&detail, i32::from(banner.y) + 72, 13, fg);
+        let labels = ["开始同步", "服务器地址", "同步 Token", "返回"];
+        for (index, label) in labels.iter().enumerate() {
+            self.draw_button(sync_client::sync_button_rect(index), label, index == 0);
+        }
+        self.draw_centered("不自动联网 · 失败不自动重试", 468, 12, MUTED);
     }
 
     // ---- 绘制小件（与 sim 同版式）----

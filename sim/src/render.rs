@@ -42,6 +42,8 @@ use reader_core::wifi::{
     wifi_status_button_rect, WifiFlow, WifiState, WIFI_VISIBLE_ROWS,
 };
 
+use sync_client::{sync_button_rect, sync_status_banner_rect, SyncFlow, SyncState};
+
 use crate::font::TextRenderer;
 use crate::layout::Page;
 
@@ -1324,6 +1326,85 @@ pub fn render_wifi_status(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &
     }
 }
 
+/// 手动同步屏：状态大横幅（一眼可见，不堆小字）+ 四个
+/// 纵向大按钮（开始同步/服务器地址/同步 Token/返回）。
+/// 状态与几何来自 sync-client，与固件共用；进屏不联网，
+/// 「开始同步」是唯一联网入口（docs/sync-protocol.md）。
+pub fn render_sync(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &SyncFlow) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "手动同步");
+
+    let banner = sync_status_banner_rect();
+    let (bg, fg) = match flow.state() {
+        SyncState::Idle => (SURFACE, INK),
+        SyncState::Running { .. } | SyncState::Done(_) => (ACCENT, SURFACE),
+        SyncState::Failed { .. } => (INK, SURFACE),
+    };
+    fb.fill_rect(
+        banner.x as i32,
+        banner.y as i32,
+        banner.w as i32,
+        banner.h as i32,
+        bg,
+    );
+    fb.stroke_rect(
+        banner.x as i32,
+        banner.y as i32,
+        banner.w as i32,
+        banner.h as i32,
+        BORDER,
+    );
+    // 横幅文案分两行：状态标题大字 + 说明小字，避免长句挤一行。
+    let (headline, detail) = match flow.state() {
+        SyncState::Idle => ("未同步", "点「开始同步」联网同步书架与进度".to_string()),
+        SyncState::Running { stage } => ("同步中…", format!("正在{}", stage.label())),
+        SyncState::Done(summary) => (
+            "同步完成",
+            format!(
+                "书架 {} 本 · 采用服务端进度 {} 本 · 回传 {} 本",
+                summary.shelf.len(),
+                summary.adopted.len(),
+                summary.pushed_book_ids.len()
+            ),
+        ),
+        SyncState::Failed { stage, message } => {
+            ("同步失败", format!("{}：{}", stage.label(), message))
+        }
+    };
+    let w = renderer.text_width(headline, 24.0);
+    renderer.draw_text(
+        fb,
+        headline,
+        banner.x as f32 + (banner.w as f32 - w) / 2.0,
+        banner.y as f32 + 42.0,
+        24.0,
+        fg,
+    );
+    let detail = truncate_text(renderer, &detail, 13.0, banner.w as f32 - 24.0);
+    let w = renderer.text_width(&detail, 13.0);
+    renderer.draw_text(
+        fb,
+        &detail,
+        banner.x as f32 + (banner.w as f32 - w) / 2.0,
+        banner.y as f32 + 72.0,
+        13.0,
+        fg,
+    );
+
+    let labels = ["开始同步", "服务器地址", "同步 Token", "返回"];
+    for (index, label) in labels.iter().enumerate() {
+        draw_big_button(fb, renderer, sync_button_rect(index), label, index == 0);
+    }
+    draw_centered(
+        fb,
+        renderer,
+        "不自动联网 · 失败不自动重试",
+        468.0,
+        12.0,
+        MUTED,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1494,6 +1575,29 @@ mod tests {
             None,
         );
         assert!(fb.pixels.iter().any(|&px| px != PAPER));
+    }
+
+    #[test]
+    fn sync_screen_geometry_and_states_render() {
+        // 几何单一出处在 sync-client：横幅与大按钮达下限、
+        // 不出屏；四种状态都真实渲染不 panic。
+        assert!(sync_status_banner_rect().h >= MIN_TAP_H as u16);
+        for index in 0..sync_client::SYNC_BUTTON_COUNT {
+            let rect = sync_button_rect(index);
+            assert!(rect.h >= LIST_ROW_H as u16, "sync button {index} too short");
+            assert!(rect.bottom() <= HEIGHT as u16);
+        }
+        let renderer = TextRenderer::PlaceholderBoxes;
+        for flow in [
+            crate::sample::sync_flow_idle(),
+            crate::sample::sync_flow_running(),
+            crate::sample::sync_flow_done(),
+            crate::sample::sync_flow_failed(),
+        ] {
+            let mut fb = Framebuffer::new(PAPER);
+            render_sync(&mut fb, &renderer, &flow);
+            assert!(fb.pixels.iter().any(|&px| px != PAPER));
+        }
     }
 
     #[test]

@@ -175,3 +175,65 @@ pub const SHELF_BOOKS: &[(&str, &str, &str)] = &[
     ("铜钱与旧剑", "掌柜的", "第3章 · 5%"),
     ("江南送信人", "林晚舟", "第88章 · 91%"),
 ];
+/// 同步屏样本：sync-client 状态机真实驱动，响应为按 API
+/// 文档构造的 mock（不连真实服务/账号）。地址/token 均为
+/// 演示值。
+use sync_client::{LocalProgress, SyncConfig, SyncFlow};
+
+const MOCK_SHELF: &[u8] = br#"{"resource":"shelf_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":{"book_shelf_info":[{"book_id":"111","book_name":"A"},{"book_id":"222","book_name":"B"}]}}}"#;
+const MOCK_PROGRESS: &[u8] = br#"{"resource":"progress_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":[{"book_id":"222","item_id":"8001","index":"5","read_progress":9,"read_timestamp":"100","genre_type":"0"}]}}"#;
+const MOCK_ACK: &[u8] =
+    br#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":0}}"#;
+
+fn sync_flow_base() -> SyncFlow {
+    SyncFlow::new(Some(
+        SyncConfig::new("192.168.1.10:18921", "fqtest").expect("sample config"),
+    ))
+}
+
+fn sync_local_dirty() -> Vec<LocalProgress> {
+    vec![LocalProgress {
+        book_id: "111".to_string(),
+        item_id: "9001".to_string(),
+        chapter_index: 3,
+        char_offset: 120,
+        updated_at_secs: 1,
+        dirty: true,
+        read_progress: None,
+        genre_type: None,
+    }]
+}
+
+/// 未同步样本（进屏不联网）。
+pub fn sync_flow_idle() -> SyncFlow {
+    sync_flow_base()
+}
+
+/// 同步中样本（已手动开始，正在拉进度）。
+pub fn sync_flow_running() -> SyncFlow {
+    let mut flow = sync_flow_base();
+    flow.start(sync_local_dirty());
+    flow.on_response(200, MOCK_SHELF);
+    flow
+}
+
+/// 同步完成样本（书架 2 本、采用 1 本、回传 1 本）。
+pub fn sync_flow_done() -> SyncFlow {
+    let mut flow = sync_flow_running();
+    flow.on_response(200, MOCK_PROGRESS);
+    flow.on_response(200, MOCK_ACK);
+    flow
+}
+
+/// 同步失败样本（token 不对，停住不自动重试）。
+pub fn sync_flow_failed() -> SyncFlow {
+    let mut flow = sync_flow_base();
+    flow.start(sync_local_dirty());
+    flow.on_response(401, b"{}");
+    flow
+}
+
+/// Token 键盘样本输入（掩码，同一英文键盘）。
+pub fn keyboard_token_input() -> TextInput {
+    sync_client::token_keyboard(Some("fqtest"))
+}

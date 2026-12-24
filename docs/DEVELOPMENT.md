@@ -40,11 +40,17 @@
 
 ### 3. 通过全部检查才提交
 
-本仓分三层，门禁按层跑全；改哪层至少跑哪层，跨层改动全跑：
+本仓分四层，门禁按层跑全；改哪层至少跑哪层，跨层改动全跑：
 
 ```bash
 # crates/reader-core（纯 Rust 逻辑，host 可测）
 cd crates/reader-core
+cargo fmt -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+
+# crates/sync-client（同步客户端纯逻辑，host 可测）
+cd crates/sync-client
 cargo fmt -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked

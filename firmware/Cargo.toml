@@ -46,6 +46,14 @@ log = "0.4"
 # workspace，path 指向上层 crates/reader-core。default-features=false
 # 关掉仅供 host 测试的 std feature，核心本身 no_std+alloc。
 reader-core = { path = "../crates/reader-core", default-features = false }
+# 同步客户端纯逻辑（请求构造/响应解析/冲突策略/手动同步
+# 状态机）：设备端重写、只对 fanqie-api-collection 的 API
+# 文档契约，不移植服务端代码（tokio 等桌面生态在 esp-idf
+# 目标上用不了）。HTTP 执行走下面 esp-idf-svc 阻塞客户端。
+sync-client = { path = "../crates/sync-client", default-features = false }
+# embedded-svc 的 http client trait（Client/Method），与
+# esp-idf-svc 0.54.2 钉的 0.29 同版，避免两份 trait。
+embedded-svc = { version = "0.29", default-features = false, features = ["alloc"] }
 # UI 精简路线：embedded-graphics 自绘，不用 LVGL（Maicy 2026-12-24 定）。
 # FrameBuffer 实现其 DrawTarget，页面直接往帧缓冲画。
 embedded-graphics = "0.8"
