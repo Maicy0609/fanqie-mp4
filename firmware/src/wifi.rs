@@ -70,7 +70,7 @@ use esp_idf_svc::wifi::{
 use reader_core::keyboard::{TextInput, TextInputOutcome, TextKey};
 use reader_core::wifi::{
     server_address_keyboard, validate_server_address, WifiAction, WifiCredentials, WifiFailReason,
-    WifiFlow, WifiNetwork, WifiSecurity,
+    WifiFlow, WifiNetwork, WifiSecurity, WifiState,
 };
 
 use crate::util::{check, Result};
@@ -278,6 +278,111 @@ impl WifiService {
                 false
             }
             TextInputOutcome::Ignored | TextInputOutcome::Invalid(_) => false,
+        }
+    }
+
+    /// 是否已连接（同步/搜索前置判断）。
+    pub fn is_connected(&self) -> bool {
+        self.flow.connected_ssid().is_some()
+    }
+
+    /// 用已保存凭据自动连接（搜索/一键更新入口用）：
+    /// 已连接直接返回 SSID；无已保存凭据返回错误文案，
+    /// 不扫描、不猜。阻塞轮询到连接成功/失败/超时，
+    /// `progress` 每约 500ms 回调一次供调用方刷屏
+    /// （阻塞期间主循环停住，进度只能靠回调画）。
+    ///
+    /// 实现说明：reader-core WifiFlow 没有「连已保存网络」
+    /// 入口（本轮不改 crates），这里用其公开 API 组合：
+    /// 合成一条已保存 SSID 的扫描结果喂状态机（不执行
+    /// StartScan 动作、不真扫描），点选它进密码键盘
+    /// （已保存密码自动预填），再喂 Confirm 进连接中。
+    /// 状态机全程是真状态，连接成功/失败、凭据保存、
+    /// 射频开关都走原路径。TODO(reader-core): 给
+    /// WifiFlow 加 connect_saved() 后删掉这段组合。
+    pub fn connect_saved_blocking(
+        &mut self,
+        progress: &mut dyn FnMut(&str),
+    ) -> core::result::Result<String, String> {
+        if let Some(ssid) = self.flow.connected_ssid() {
+            return Ok(String::from(ssid));
+        }
+        let Some(saved) = load_credentials() else {
+            return Err(String::from("未保存 Wi-Fi，请先在设置里连接一次"));
+        };
+        // 非列表状态先收敛回列表（失败态/已连接态/输密码中）。
+        match self.flow.state() {
+            WifiState::Idle => {}
+            WifiState::Scanning => self.cancel_scan(),
+            WifiState::EnteringPassword | WifiState::Failed | WifiState::Connected => {
+                self.back_to_list();
+            }
+            WifiState::Connecting => {}
+        }
+        if self.flow.state() != WifiState::Connecting {
+            // 合成扫描结果：只喂状态机，不执行 StartScan
+            // 动作（射频此时不开）；on_scan_results 产出的
+            // RadioOff 也不执行（射频本就没开）。
+            let _ = self.flow.start_scan();
+            let _ = self.flow.on_scan_results(vec![WifiNetwork {
+                ssid: saved.ssid.clone(),
+                rssi_dbm: -50,
+                security: saved.security,
+                channel: 0,
+            }]);
+            self.select_network(0);
+            if self.flow.state() == WifiState::EnteringPassword {
+                // 预填的是已保存密码，确认即连接。
+                self.press_password_key(TextKey::Confirm);
+            }
+        }
+        if self.flow.state() != WifiState::Connecting {
+            return Err(String::from(
+                "已保存 Wi-Fi 无法发起连接，请到设置里手动连接",
+            ));
+        }
+        log::info!("wifi: auto-connect saved ssid={}", saved.ssid);
+        let started = Instant::now();
+        let mut last_progress = Instant::now() - Duration::from_millis(500);
+        loop {
+            self.tick(50);
+            match self.flow.state() {
+                WifiState::Connected => {
+                    return Ok(String::from(
+                        self.flow.connected_ssid().unwrap_or(&saved.ssid),
+                    ));
+                }
+                WifiState::Failed => {
+                    let reason = self
+                        .flow
+                        .fail_reason()
+                        .map(|r| r.message())
+                        .unwrap_or("连接失败");
+                    return Err(format!("Wi-Fi 连接失败：{reason}"));
+                }
+                _ => {}
+            }
+            if started.elapsed() > CONNECT_TIMEOUT + Duration::from_secs(5) {
+                self.cancel_connect();
+                return Err(String::from("Wi-Fi 连接超时，请靠近路由器重试"));
+            }
+            if last_progress.elapsed() >= Duration::from_millis(500) {
+                last_progress = Instant::now();
+                progress(&format!(
+                    "正在连接 Wi-Fi {}（{} 秒）…",
+                    saved.ssid,
+                    started.elapsed().as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 断开并关射频省电（搜索/更新结束、且连接是本次
+    /// 自动建立时由调用方决定调用；用户手动连的不动）。
+    pub fn disconnect_and_radio_off(&mut self) {
+        if self.is_connected() {
+            self.disconnect();
         }
     }
 

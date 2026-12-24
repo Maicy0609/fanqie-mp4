@@ -17,13 +17,17 @@
 //!
 //! ## 省电口径
 //!
-//! 不自动联网：构造、进同步屏都不发请求；用户点「开始
-//! 同步」且 Wi-Fi 已连接才发。Wi-Fi 未连接时只提示先去
-//! 连，不自动扫描/连接（射频开关归 wifi 状态机）。同步
-//! 结束不断开 Wi-Fi——连接是用户手动建立的，断不断由
-//! 用户在 Wi-Fi 屏决定；本层不擅自关射频打断用户意图。
-//! TODO(上板验证): 同步后自动断开省电 vs 保持连接的
-//! 取舍，等实机电流数据再定。
+//! 不自动联网：构造、进屏都不发请求；只有用户手动点
+//! 「开始同步」/搜索/「同步更新」才联网。搜索与一键
+//! 更新在 Wi-Fi 未连接时用已保存凭证自动连（不扫描，
+//! 见 wifi::WifiService::connect_saved_blocking），
+//! 结束后断开本次自动连的连接省电；用户手动连的
+//! 不断。账号「开始同步」仍要求已连接、只提示。
+//! 一键更新正文走 UpdateFlow 的 chapters/batch 分批
+//! （20 章/批、单章回退，状态机内部决定），固件只按
+//! 动作驱动：Http 阻塞执行、ChapterReady 逐章落盘；
+//! 一个 step 任一章落盘失败立刻停处理剩余动作并丢弃
+//! 状态机，按书架 local_latest 重检，不留缺口。
 //!
 //! ## 凭据
 //!
@@ -41,10 +45,13 @@ use embedded_svc::http::client::Client;
 use embedded_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy};
 use esp_idf_svc::io::Write as _;
+use reader_core::shelf::{LocalBook, Shelf, ShelfAdd};
 use sync_client::{
-    parse_chapter, parse_directory, HttpMethod, HttpRequest, OfflineCache, SyncAction, SyncConfig,
-    SyncFlow, SyncState, ACCOUNT_PACING_MS,
+    parse_chapter, parse_directory, HttpMethod, HttpRequest, OfflineCache, SearchHit, SyncAction,
+    SyncConfig, SyncFlow, SyncState, UpdateFlow, ACCOUNT_PACING_MS,
 };
+#[cfg(not(feature = "qemu"))]
+use sync_client::{parse_search, ChapterContent, UpdateAction, UpdateEvent, UpdateState};
 
 /// 自托管服务的 Bearer token，硬编码（Maicy 2026-12-25
 /// 定：自用、不对外、无其它程序，token 鉴权不管了）。
@@ -55,8 +62,9 @@ pub const SYNC_TOKEN: &str = "fqtest";
 /// 单请求超时。目录/正文可能慢，15 秒；超时按传输失败
 /// 停住等用户重试，不自动重试（省电+防风控）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-/// 响应体上限。目录可达数千章、书架 payload 不小，4 MiB
-/// 封顶防畸形响应吃光 RAM；超限按传输失败处理。
+/// 响应体上限。目录可达数千章、书架 payload 不小，
+/// chapters/batch 20 章一批约 100-300KB，4 MiB 封顶
+/// 防畸形响应吃光 RAM；超限按传输失败处理。
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 同步服务：状态机 + 离线缓存。
@@ -66,6 +74,25 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub struct SyncService {
     flow: SyncFlow,
     cache: OfflineCache,
+    /// 本地书架（搜索加入的书 + 已下载章数），索引落 TF
+    /// `/sdcard/shelf/index.txt`（FQSHELF/1，reader-core
+    /// shelf 格式）；无卡时只在 RAM，画面明示未落盘。
+    shelf: Shelf,
+    /// TF 是否已挂载（main 传入；QEMU 恒 false 走 mock）。
+    sd_mounted: bool,
+    /// 书架提示行（无卡未落盘/索引损坏等）。
+    shelf_notice: Option<String>,
+    /// 最近一次搜索结果与关键词（结果屏数据源）。
+    search_hits: Vec<SearchHit>,
+    search_query: String,
+    /// 一键更新状态机（失败后保留游标供重试续跑；
+    /// 章节落盘失败时丢弃重建，避免跳过未落盘章）。
+    update_flow: Option<UpdateFlow>,
+    /// 更新屏横幅文案（阻塞执行期间靠回调刷屏，结束
+    /// 后留在屏上展示汇总/失败）。
+    update_headline: String,
+    update_detail: String,
+    update_failed: bool,
     /// 同步屏提示行（未连 Wi-Fi 等本地拦截原因）。
     notice: Option<String>,
     /// 上次 account 请求开始时刻（pacing 1 秒口径）。
@@ -75,14 +102,24 @@ pub struct SyncService {
 impl SyncService {
     /// 构造：按当前服务器地址建配置（token 用硬编码
     /// [`SYNC_TOKEN`]）。不联网、不开射频。
-    pub fn new(server_address: Option<&str>) -> Self {
+    pub fn new(server_address: Option<&str>, sd_mounted: bool) -> Self {
         log::info!(
             "sync: server {} (manual sync only, no auto network)",
             server_address.unwrap_or("-")
         );
+        let (shelf, shelf_notice) = load_shelf(sd_mounted);
         Self {
             flow: SyncFlow::new(build_config(server_address)),
             cache: OfflineCache::default(),
+            shelf,
+            sd_mounted,
+            shelf_notice,
+            search_hits: Vec::new(),
+            search_query: String::new(),
+            update_flow: None,
+            update_headline: String::from("一键更新"),
+            update_detail: String::from("点「同步更新」检测并下载新章节"),
+            update_failed: false,
             notice: None,
             last_account_at: None,
         }
@@ -106,8 +143,13 @@ impl SyncService {
     /// 服务器地址变更后重建配置（地址真相源在 WifiService）。
     pub fn refresh_config(&mut self, server_address: Option<&str>) {
         let config = build_config(server_address);
-        if !self.flow.set_config(config) {
+        if !self.flow.set_config(config.clone()) {
             log::warn!("sync: config change ignored while sync running");
+        }
+        if let Some(update) = self.update_flow.as_mut() {
+            if !update.set_config(config) {
+                log::warn!("sync: update config change ignored while updating");
+            }
         }
     }
 
@@ -237,6 +279,397 @@ impl SyncService {
         Ok(self.cache.put_chapter(chapter))
     }
 
+    // ---- 本地书架 / 搜索 / 一键更新 ----
+
+    pub fn shelf_books(&self) -> &[LocalBook] {
+        self.shelf.books()
+    }
+
+    pub fn shelf_notice(&self) -> Option<&str> {
+        self.shelf_notice.as_deref()
+    }
+
+    /// 服务器地址是否已配置（联网前先拦，免得白连 Wi-Fi）。
+    #[cfg(not(feature = "qemu"))]
+    pub fn has_config(&self) -> bool {
+        self.flow.config().is_some()
+    }
+
+    pub fn search_hits(&self) -> &[SearchHit] {
+        &self.search_hits
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn update_headline(&self) -> &str {
+        &self.update_headline
+    }
+
+    pub fn update_detail(&self) -> &str {
+        &self.update_detail
+    }
+
+    pub fn update_failed(&self) -> bool {
+        self.update_failed
+    }
+
+    /// 搜索小说（阻塞执行一个请求）。调用方负责先连
+    /// Wi-Fi（已存凭证自动连）与事后断开省电；本方法
+    /// 只发请求+解析，结果存 search_hits 供结果屏画。
+    /// QEMU 无射频：注入 mock 结果并在文案注明。
+    #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
+    pub fn search(&mut self, query: &str) -> Result<usize, String> {
+        #[cfg(feature = "qemu")]
+        {
+            let _ = query;
+            self.search_query = String::from(query);
+            self.search_hits = mock_search_hits();
+            log::info!("sync: qemu mock search -> {} hits", self.search_hits.len());
+            return Ok(self.search_hits.len());
+        }
+        #[cfg(not(feature = "qemu"))]
+        {
+            let config = self.config_or_err()?;
+            let request = config.search_request(query).map_err(|e| e.message())?;
+            log::info!("sync: search query_chars={}", query.chars().count());
+            let (status, body) = execute_http(&request)?;
+            let hits = parse_search(status, &body).map_err(|e| e.message())?;
+            self.search_query = String::from(query);
+            self.search_hits = hits;
+            log::info!("sync: search -> {} hits", self.search_hits.len());
+            Ok(self.search_hits.len())
+        }
+    }
+
+    /// 点搜索结果一键加入本地书架并落盘索引。
+    /// 返回给用户看的提示文案。无卡时只进 RAM 书架，
+    /// 文案明示未落盘（重启丢失）。
+    pub fn add_search_hit(&mut self, index: usize) -> String {
+        let Some(hit) = self.search_hits.get(index).cloned() else {
+            return String::from("结果已失效，请重新搜索");
+        };
+        match self.shelf.add(hit.to_local_book()) {
+            ShelfAdd::Added => {
+                if self.persist_shelf() {
+                    format!("已加入书架：《{}》", hit.title)
+                } else {
+                    format!("已加入书架（未落盘）：《{}》", hit.title)
+                }
+            }
+            ShelfAdd::Duplicate => format!("已在书架：《{}》", hit.title),
+            ShelfAdd::Invalid => String::from("书籍编号不合法，未加入"),
+        }
+    }
+
+    /// 书架索引落盘 `/sdcard/shelf/index.txt`。
+    /// 无卡/写失败返回 false（调用方画面提示未落盘）。
+    fn persist_shelf(&mut self) -> bool {
+        if !self.sd_mounted {
+            self.shelf_notice = Some(String::from("无 TF 卡：书架只在内存，未落盘"));
+            return false;
+        }
+        match write_shelf_index(&self.shelf) {
+            Ok(()) => {
+                if self.shelf_notice.as_deref() == Some("无 TF 卡：书架只在内存，未落盘")
+                {
+                    self.shelf_notice = None;
+                }
+                true
+            }
+            Err(e) => {
+                log::error!("sync: persist shelf index failed: {e}");
+                self.shelf_notice = Some(String::from("书架索引落盘失败，未保存"));
+                false
+            }
+        }
+    }
+
+    /// 一键更新（阻塞执行）：逐本检测目录 → 逐章下载
+    /// 本地缺失尾部 → 正文落盘 TF
+    /// `/sdcard/books/<book_id>/<chapter_index>.txt`，
+    /// 每章推进 local_latest 并立刻回写索引（失败不丢
+    /// 已有、重试续跑不重下）。`progress(headline,
+    /// detail)` 在每个 UpdateEvent 时回调，调用方刷屏。
+    /// 调用方负责 Wi-Fi 自动连与事后断开省电。
+    /// QEMU：mock 假进度演示（注明 mock，不联网不落盘）。
+    pub fn run_update(&mut self, progress: &mut dyn FnMut(&str, &str)) {
+        #[cfg(feature = "qemu")]
+        {
+            self.run_update_mock(progress);
+        }
+        #[cfg(not(feature = "qemu"))]
+        {
+            self.run_update_real(progress);
+        }
+    }
+
+    #[cfg(not(feature = "qemu"))]
+    fn run_update_real(&mut self, progress: &mut dyn FnMut(&str, &str)) {
+        if self.shelf.is_empty() {
+            self.set_update("书架是空的", "先搜索加入书籍，再同步更新", true, progress);
+            return;
+        }
+        if self.flow.config().is_none() {
+            self.set_update(
+                "未设置服务器",
+                "请先在设置里填同步服务器地址",
+                true,
+                progress,
+            );
+            return;
+        }
+        // 失败/取消后保留同一状态机重试续跑；其余情况
+        // （首次/已完成）新建，按当前书架快照重新检测。
+        let resumable = self.update_flow.as_ref().is_some_and(|flow| {
+            matches!(
+                flow.state(),
+                UpdateState::Failed { .. } | UpdateState::Cancelled { .. }
+            )
+        });
+        if !resumable {
+            self.update_flow = Some(UpdateFlow::new(self.flow.config().cloned()));
+        }
+        let mut flow = self.update_flow.take().expect("update flow present");
+        let mut step = if resumable {
+            flow.retry()
+        } else {
+            flow.start(self.shelf.books().to_vec())
+        };
+        let mut persist_failed: Option<String> = None;
+        loop {
+            for event in &step.events {
+                self.apply_update_event(event);
+                let (headline, detail) = describe_update_event(event);
+                self.set_update(&headline, &detail, false, progress);
+            }
+            let mut next = None;
+            for action in step.actions {
+                match action {
+                    UpdateAction::Http(request) => {
+                        log::info!(
+                            "sync: update {:?} {}",
+                            request.method,
+                            request.url.rsplit('/').next().unwrap_or("-")
+                        );
+                        next = Some(match execute_http(&request) {
+                            Ok((status, body)) => flow.on_response(status, &body),
+                            Err(message) => {
+                                log::warn!("sync: update transport error: {message}");
+                                flow.on_transport_error(message)
+                            }
+                        });
+                    }
+                    UpdateAction::ChapterReady {
+                        book_id,
+                        chapter_index,
+                        content,
+                    } => {
+                        if let Err(message) = self.store_chapter(&book_id, chapter_index, &content)
+                        {
+                            // 批量 step 可含至多 20 条
+                            // ChapterReady + 末尾一条 Http：
+                            // 任一章落盘失败立刻停处理本
+                            // step 剩余动作（不存后续章、
+                            // 不发末尾请求），否则 local_latest
+                            // 连续计数会出现缺口。状态机随
+                            // 后丢弃，下次按书架 local_latest
+                            // 重新检测补齐。
+                            persist_failed = Some(message);
+                            break;
+                        }
+                    }
+                }
+            }
+            if persist_failed.is_some() {
+                // 章节没落盘却已被状态机记为完成：丢弃
+                // 状态机，下次按书架 local_latest 重新
+                // 检测下载，绝不跳过未落盘章留缺口。
+                flow.cancel();
+                break;
+            }
+            match next {
+                Some(next_step) => step = next_step,
+                None => break,
+            }
+        }
+        if let Some(message) = persist_failed {
+            self.update_flow = None;
+            self.set_update("更新中断", &message, true, progress);
+            return;
+        }
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                let detail = format!(
+                    "检测 {} 本，{} 本有新章节，共下载 {} 章{}",
+                    summary.books_checked,
+                    summary.books_updated,
+                    summary.chapters_downloaded,
+                    if self.sd_mounted {
+                        ""
+                    } else {
+                        "（无卡未落盘）"
+                    }
+                );
+                self.set_update("更新完成", &detail, false, progress);
+            }
+            UpdateState::Failed {
+                message, summary, ..
+            } => {
+                let detail = format!(
+                    "{}（已下载 {} 章，点重试续跑）",
+                    message, summary.chapters_downloaded
+                );
+                self.set_update("更新失败", &detail, true, progress);
+            }
+            UpdateState::Cancelled { summary } => {
+                let detail = format!("已下载 {} 章，点重试继续", summary.chapters_downloaded);
+                self.set_update("已取消", &detail, true, progress);
+            }
+            _ => {}
+        }
+        self.update_flow = Some(flow);
+        log::info!(
+            "sync: update finished headline={} detail={}",
+            self.update_headline,
+            self.update_detail
+        );
+    }
+
+    /// UpdateEvent 落到本地书架：检测结果回写远程章数
+    /// 并及时落盘索引（下载中途断电也不丢检测结果）。
+    #[cfg(not(feature = "qemu"))]
+    fn apply_update_event(&mut self, event: &UpdateEvent) {
+        match event {
+            UpdateEvent::Checked {
+                book_id,
+                remote_latest,
+                ..
+            } => {
+                self.shelf.set_remote_latest(book_id, *remote_latest);
+                self.persist_shelf();
+            }
+            UpdateEvent::BookDone {
+                book_id,
+                remote_latest,
+                ..
+            } => {
+                self.shelf.set_remote_latest(book_id, *remote_latest);
+                self.persist_shelf();
+            }
+            _ => {}
+        }
+    }
+
+    /// 一章正文落盘并推进 local_latest + 回写索引。
+    /// 无卡时只推进 RAM 书架（画面已注明未落盘）；
+    /// 有卡写失败返回 Err，调用方中断更新保完整性。
+    #[cfg(not(feature = "qemu"))]
+    fn store_chapter(
+        &mut self,
+        book_id: &str,
+        chapter_index: u32,
+        content: &ChapterContent,
+    ) -> Result<(), String> {
+        if self.sd_mounted {
+            write_chapter_file(book_id, chapter_index, content)
+                .map_err(|e| format!("章节落盘失败：{e}（已下载章节保留，可重试）"))?;
+        }
+        self.shelf.mark_downloaded(book_id, chapter_index + 1);
+        if self.sd_mounted && !self.persist_shelf() {
+            return Err(String::from("书架索引回写失败（章节文件已落盘，可重试）"));
+        }
+        Ok(())
+    }
+
+    /// 外部设置更新屏文案（Wi-Fi 连接失败等前置错误）。
+    pub fn set_update_message(&mut self, headline: &str, detail: &str, failed: bool) {
+        self.update_headline = String::from(headline);
+        self.update_detail = String::from(detail);
+        self.update_failed = failed;
+    }
+
+    fn set_update(
+        &mut self,
+        headline: &str,
+        detail: &str,
+        failed: bool,
+        progress: &mut dyn FnMut(&str, &str),
+    ) {
+        self.update_headline = String::from(headline);
+        self.update_detail = String::from(detail);
+        self.update_failed = failed;
+        progress(headline, detail);
+    }
+
+    /// QEMU mock 一键更新：假书架逐章假进度，逐步
+    /// 回调刷屏并短暂停顿，让串口注入能截到进度屏。
+    /// 文案全程注明 mock，不联网、不落盘。
+    #[cfg(feature = "qemu")]
+    fn run_update_mock(&mut self, progress: &mut dyn FnMut(&str, &str)) {
+        let books: Vec<(String, u32, u32)> = self
+            .shelf
+            .books()
+            .iter()
+            .map(|b| {
+                (
+                    b.title.clone(),
+                    b.local_latest_chapter,
+                    b.remote_latest_chapter.unwrap_or(b.local_latest_chapter),
+                )
+            })
+            .collect();
+        let mut downloaded = 0usize;
+        let mut updated_books = 0usize;
+        for (pos, (title, local, remote)) in books.iter().enumerate() {
+            self.set_update(
+                "更新中（mock）",
+                &format!("检测（{}/{}）：《{}》…", pos + 1, books.len(), title),
+                false,
+                progress,
+            );
+            std::thread::sleep(Duration::from_millis(600));
+            // mock 演示每本最多下 3 章（新加入的书远程
+            // 章数可达数百，真下完演示要等几分钟）。
+            let pending = remote.saturating_sub(*local).min(3);
+            if pending > 0 {
+                updated_books += 1;
+            }
+            for i in 0..pending {
+                downloaded += 1;
+                self.set_update(
+                    "更新中（mock）",
+                    &format!(
+                        "《{}》第 {} / {} 章（本次 {}/{}）",
+                        title,
+                        local + i + 1,
+                        remote,
+                        i + 1,
+                        pending
+                    ),
+                    false,
+                    progress,
+                );
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            // mock 推进 RAM 书架章数，书架屏能看到变化。
+            let book_id = self.shelf.books()[pos].book_id.clone();
+            self.shelf.mark_downloaded(&book_id, local + pending);
+        }
+        self.set_update(
+            "更新完成（mock）",
+            &format!(
+                "检测 {} 本，{} 本有新章节，共下载 {} 章（mock 未落盘）",
+                books.len(),
+                updated_books,
+                downloaded
+            ),
+            false,
+            progress,
+        );
+    }
+
     fn config_or_err(&self) -> std::result::Result<SyncConfig, String> {
         self.flow
             .config()
@@ -317,4 +750,200 @@ fn execute_http(request: &HttpRequest) -> std::result::Result<(u16, Vec<u8>), St
         body.extend_from_slice(&chunk[..read]);
     }
     Ok((status, body))
+}
+
+// ---- 本地书架落盘（TF 卡）----
+//
+// 路径格式（docs 同步口径）：
+//   /sdcard/shelf/index.txt            FQSHELF/1 索引
+//   /sdcard/books/<book_id>/<chapter_index>.txt
+//                                      章节正文（标题行+段落）
+// book_id 是纯数字（sync-client 校验过），chapter_index
+// 是目录序号 0 起，与 LocalBook.local_latest_chapter 的
+// 连续计数口径一致（local_latest=N 即 0..N 章文件齐全）。
+
+const SHELF_DIR: &str = "/sdcard/shelf";
+const SHELF_INDEX_PATH: &str = "/sdcard/shelf/index.txt";
+#[cfg(not(feature = "qemu"))]
+const BOOKS_DIR: &str = "/sdcard/books";
+
+/// 启动读本地书架：无卡返回空书架+未落盘提示；有卡
+/// 读索引（文件不存在=空书架）；索引头损坏时把原文件
+/// 改名 index.bad 保留、从空书架开始，绝不盲目覆盖。
+/// QEMU 注入 mock 书架演示画面（注明 mock）。
+#[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
+fn load_shelf(sd_mounted: bool) -> (Shelf, Option<String>) {
+    #[cfg(feature = "qemu")]
+    {
+        let _ = sd_mounted;
+        log::warn!("sync: qemu mock shelf injected (no TF/Wi-Fi)");
+        return (mock_shelf(), Some(String::from("QEMU mock 数据，未落盘")));
+    }
+    #[cfg(not(feature = "qemu"))]
+    {
+        if !sd_mounted {
+            return (
+                Shelf::new(),
+                Some(String::from("无 TF 卡：书架只在内存，未落盘")),
+            );
+        }
+        match std::fs::read_to_string(SHELF_INDEX_PATH) {
+            Ok(text) => {
+                let parsed = Shelf::parse_index(&text);
+                if parsed.header_ok {
+                    log::info!(
+                        "sync: shelf loaded {} books ({} bad lines skipped)",
+                        parsed.shelf.len(),
+                        parsed.skipped_lines
+                    );
+                    (parsed.shelf, None)
+                } else {
+                    log::warn!("sync: shelf index header invalid, keeping as index.bad");
+                    let _ = std::fs::rename(SHELF_INDEX_PATH, "/sdcard/shelf/index.bad");
+                    (
+                        Shelf::new(),
+                        Some(String::from("书架索引损坏，已保留为 index.bad")),
+                    )
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Shelf::new(), None),
+            Err(e) => {
+                log::warn!("sync: read shelf index failed: {e}");
+                (Shelf::new(), Some(String::from("书架索引读取失败，未落盘")))
+            }
+        }
+    }
+}
+
+fn write_shelf_index(shelf: &Shelf) -> std::io::Result<()> {
+    std::fs::create_dir_all(SHELF_DIR)?;
+    std::fs::write(SHELF_INDEX_PATH, shelf.to_index_string())
+}
+
+/// 章节正文落盘：首行标题，空行，段落逐行。
+#[cfg(not(feature = "qemu"))]
+fn write_chapter_file(
+    book_id: &str,
+    chapter_index: u32,
+    content: &ChapterContent,
+) -> std::io::Result<()> {
+    let dir = format!("{BOOKS_DIR}/{book_id}");
+    std::fs::create_dir_all(&dir)?;
+    let mut text = String::new();
+    text.push_str(&content.title);
+    text.push_str("\n\n");
+    for paragraph in &content.paragraphs {
+        text.push_str(paragraph);
+        text.push('\n');
+    }
+    std::fs::write(format!("{dir}/{chapter_index}.txt"), text)
+}
+
+/// UpdateEvent → 进度横幅（标题, 细节）：哪本书、
+/// 第几章/共几章一眼可见。
+#[cfg(not(feature = "qemu"))]
+fn describe_update_event(event: &UpdateEvent) -> (String, String) {
+    match event {
+        UpdateEvent::Checking {
+            title,
+            book_pos,
+            book_count,
+            ..
+        } => (
+            String::from("更新中…"),
+            format!("检测（{}/{}）：《{}》", book_pos + 1, book_count, title),
+        ),
+        UpdateEvent::Checked {
+            title,
+            remote_latest,
+            pending,
+            ..
+        } => (
+            String::from("更新中…"),
+            format!("《{title}》远程共 {remote_latest} 章，待下载 {pending} 章"),
+        ),
+        UpdateEvent::ChapterProgress {
+            title,
+            chapter_index,
+            chapter_total,
+            pending_pos,
+            pending_total,
+            ..
+        } => (
+            String::from("更新中…"),
+            format!(
+                "《{}》第 {} / {} 章（本次 {}/{}）",
+                title,
+                chapter_index + 1,
+                chapter_total,
+                pending_pos,
+                pending_total
+            ),
+        ),
+        UpdateEvent::BookDone {
+            title, downloaded, ..
+        } => (
+            String::from("更新中…"),
+            format!("《{title}》完成，本次下载 {downloaded} 章"),
+        ),
+        UpdateEvent::Finished { summary } => (
+            String::from("更新完成"),
+            format!(
+                "检测 {} 本，{} 本有新章节，共下载 {} 章",
+                summary.books_checked, summary.books_updated, summary.chapters_downloaded
+            ),
+        ),
+        UpdateEvent::Failed { message, .. } => (String::from("更新失败"), message.clone()),
+    }
+}
+
+// ---- QEMU mock 数据（无 Wi-Fi/无 TF 演示画面）----
+
+#[cfg(feature = "qemu")]
+fn mock_shelf() -> Shelf {
+    let mut shelf = Shelf::new();
+    let mut a = LocalBook::new(String::from("111"), String::from("山外山（mock）"));
+    a.author = Some(String::from("佚名"));
+    a.word_count = Some(1_234_567);
+    a.chapter_count = Some(12);
+    a.local_latest_chapter = 10;
+    a.remote_latest_chapter = Some(12);
+    shelf.add(a);
+    let mut b = LocalBook::new(String::from("222"), String::from("雾桥夜话集（mock）"));
+    b.author = Some(String::from("林晚舟"));
+    b.local_latest_chapter = 5;
+    b.remote_latest_chapter = Some(5);
+    shelf.add(b);
+    let mut c = LocalBook::new(String::from("333"), String::from("青崖山志（mock）"));
+    c.local_latest_chapter = 0;
+    c.remote_latest_chapter = Some(3);
+    shelf.add(c);
+    shelf
+}
+
+#[cfg(feature = "qemu")]
+fn mock_search_hits() -> Vec<SearchHit> {
+    vec![
+        SearchHit {
+            book_id: String::from("444"),
+            title: String::from("临江城风物（mock）"),
+            author: Some(String::from("顾临江")),
+            word_count: Some(2_345_678),
+            chapter_count: Some(320),
+        },
+        SearchHit {
+            book_id: String::from("555"),
+            title: String::from("江湖夜雨十年灯（mock）"),
+            author: None,
+            word_count: None,
+            chapter_count: Some(88),
+        },
+        SearchHit {
+            book_id: String::from("111"),
+            title: String::from("山外山（mock）"),
+            author: Some(String::from("佚名")),
+            word_count: Some(1_234_567),
+            chapter_count: Some(12),
+        },
+    ]
 }

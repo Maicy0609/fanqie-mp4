@@ -29,7 +29,7 @@
   `docs/ACCOUNT-WRITE-API.md`；esp-idf-svc/embedded-svc
   阻塞 HTTP 用法按其 crate 文档（MIT/Apache-2.0）。
 
-## 接口清单（本客户端已实现的 5 条，搜索为设计口径）
+## 接口清单（本客户端已实现的 6 条，搜索为设计口径）
 
 Base URL 为用户设置的服务器地址（默认端口 18921，未写
 scheme 时客户端补 `http://`）。鉴权一律
@@ -43,6 +43,7 @@ scheme 时客户端补 `http://`）。鉴权一律
 | 读账号书架 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"shelf_list"}`，query 必须为空 | 包装 `{resource, device_id, upstream_status, payload}`；上游失败时 `payload:null` + `error`，HTTP 仍 200 | 账号只读采集默认开启；`--no-account-routes` 关闭后 403 |
 | 读阅读进度 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"progress_list"}` | 同上包装；进度行字段 `book_id/item_id/index/read_timestamp/genre_type` 为字符串数字、`read_progress` 为整数（实测记录） | 同上 |
 | 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`） | 默认开启（Bearer 必填） |
+| 批量正文 | `GET /api/v1/chapters/batch?item_ids=<逗号分隔>` | 无 body；一键更新 20 章/批（`books/batch` 不用），批量失败/缺章才回退单章接口 | 容器形状待联调，解析层容错多容器（见 sync-client `parse_chapters_batch`）；响应体约 100-300KB | 同上 |
 | 单章正文 | `GET /api/v1/chapters/{item_id}?book_id={book_id}` | 无 body；带 `book_id` 时服务端空 body/非零 code 自动回退 chapters/full | `code` + `data`（正文容器见未验证项）；正文可能是 HTML（`<p idx="N">` 段落） | 同上 |
 | 回传阅读进度 | `POST /api/v1/account/fanqie/progress/update` | JSON body `{book_id, item_id, index, read_progress?, genre_type?}`；时间戳服务端生成，客户端不传 | 包装 `{code:0, action, upstream_status, payload}`，payload 为上游 JSON；`payload.code != 0` 或 `payload:null`+`error` 都算失败 | **账号写默认关闭**，须服务端 `--account-write` 显式开启，关时 403 |
 

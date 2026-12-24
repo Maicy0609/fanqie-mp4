@@ -477,3 +477,219 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
             _ => SyncTap::Back,
         })
 }
+
+// ---- 书架 / 搜索结果 / 一键更新屏几何 ----
+//
+// 三屏共用一套列表几何（画的和点的是同一套）：
+//   顶栏（30px）→ 操作按钮行（56px）→ 提示行（24px，不可点）
+//   → 列表 4 行（行高 64px ≥ LIST_ROW_H，间距 8）
+//   → 翻页按钮行（56px）。
+// 书架操作行四键：搜索 / 同步更新 / 设置 / 返回（阅读）；
+// 搜索结果操作行一键整宽：返回书架。点结果行 = 一键加入
+// 本地书架；点书架行 = 打开（阅读页接入前只提示）。
+
+use reader_core::Rect;
+
+/// 列表每页行数。
+pub const LIBRARY_PAGE_ROWS: usize = 4;
+/// 列表行高（≥ LIST_ROW_H 下限，书名+作者/章数两行字）。
+pub const LIBRARY_ROW_H: u16 = 64;
+const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
+const LIBRARY_ROWS_Y0: u16 = 118;
+
+/// 操作按钮行第 `index` 个（书架 4 键等宽，间距 8）。
+pub fn shelf_action_rect(index: usize) -> Rect {
+    Rect::new(4 + index as u16 * 80, 36, 72, BUTTON_H)
+}
+
+/// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
+pub fn results_back_rect() -> Rect {
+    Rect::new(8, 36, board::LCD_WIDTH - 16, BUTTON_H)
+}
+
+/// 列表第 `visible` 行区域（整宽留 8px 边距）。
+pub fn library_row_rect(visible: usize) -> Rect {
+    Rect::new(
+        8,
+        LIBRARY_ROWS_Y0 + visible as u16 * LIBRARY_ROW_STRIDE,
+        board::LCD_WIDTH - 16,
+        LIBRARY_ROW_H,
+    )
+}
+
+/// 翻页按钮：0=上一页，1=下一页（等宽，间距 8）。
+pub fn library_page_button_rect(index: usize) -> Rect {
+    Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)
+}
+
+/// 列表命中：点中本页第几行（行间间距不命中）。
+pub fn library_row_at(x: u16, y: u16, visible_count: usize) -> Option<usize> {
+    (0..visible_count.min(LIBRARY_PAGE_ROWS))
+        .find(|&visible| library_row_rect(visible).contains(x, y))
+}
+
+/// 书架屏一次点按的语义，main 按此分发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfTap {
+    Search,
+    SyncUpdate,
+    Settings,
+    Back,
+    /// 点中本页第几行（main 换算成书架下标）。
+    Row(usize),
+    PrevPage,
+    NextPage,
+}
+
+pub fn shelf_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ShelfTap> {
+    for (index, tap) in [
+        ShelfTap::Search,
+        ShelfTap::SyncUpdate,
+        ShelfTap::Settings,
+        ShelfTap::Back,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if shelf_action_rect(index).contains(x, y) {
+            return Some(tap);
+        }
+    }
+    if library_page_button_rect(0).contains(x, y) {
+        return Some(ShelfTap::PrevPage);
+    }
+    if library_page_button_rect(1).contains(x, y) {
+        return Some(ShelfTap::NextPage);
+    }
+    library_row_at(x, y, visible_count).map(ShelfTap::Row)
+}
+
+/// 搜索结果屏一次点按的语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultsTap {
+    Back,
+    /// 点中本页第几行 = 一键加入本地书架。
+    Row(usize),
+    PrevPage,
+    NextPage,
+}
+
+pub fn results_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ResultsTap> {
+    if results_back_rect().contains(x, y) {
+        return Some(ResultsTap::Back);
+    }
+    if library_page_button_rect(0).contains(x, y) {
+        return Some(ResultsTap::PrevPage);
+    }
+    if library_page_button_rect(1).contains(x, y) {
+        return Some(ResultsTap::NextPage);
+    }
+    library_row_at(x, y, visible_count).map(ResultsTap::Row)
+}
+
+// ---- 一键更新进度屏几何 ----
+//
+// 大横幅（状态标题+进度细节）+ 明细行 + 底部两键
+// （重试更新 / 返回书架）。更新阻塞执行期间点按不处理，
+// 两键在完成/失败后生效；进度靠阻塞循环里回调刷屏。
+
+/// 更新进度大横幅区域。
+pub fn update_banner_rect() -> Rect {
+    Rect::new(8, 44, board::LCD_WIDTH - 16, 120)
+}
+
+/// 更新屏底部按钮：0=重试更新，1=返回书架。
+pub fn update_button_rect(index: usize) -> Rect {
+    library_page_button_rect(index)
+}
+
+/// 更新屏一次点按的语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTap {
+    Retry,
+    Back,
+}
+
+pub fn update_tap_at(x: u16, y: u16) -> Option<UpdateTap> {
+    if update_button_rect(0).contains(x, y) {
+        Some(UpdateTap::Retry)
+    } else if update_button_rect(1).contains(x, y) {
+        Some(UpdateTap::Back)
+    } else {
+        None
+    }
+}
+
+// ---- 搜索屏（拼音输入法 + 英文键盘）几何 ----
+//
+// 顶栏 → 关键词框（左）+「英文上屏」键（右）→ 拼音
+// 候选栏（上页/5 候选大键/下页）→ 英文键盘（自定义
+// 区域，比标准键盘区上移给候选栏让位，键高仍 ≥48）。
+// 字母进拼音缓冲点候选上屏；「英文上屏」把缓冲原样
+// 上屏（英文/拼音片段关键词）；确认键 = 开始搜索，
+// 缓冲未上屏时拼在关键词尾一起搜。
+
+/// 搜索屏候选每页个数（与 PinyinIme page_size 一致）。
+pub const SEARCH_CANDIDATE_PAGE_SIZE: u8 = 5;
+/// 关键词输入框。
+pub fn search_box_rect() -> Rect {
+    Rect::new(8, 38, 196, BUTTON_H)
+}
+/// 「英文上屏」按钮。
+pub fn search_english_rect() -> Rect {
+    Rect::new(212, 38, 100, BUTTON_H)
+}
+/// 候选栏区域。
+pub fn search_candidate_bar_rect() -> Rect {
+    Rect::new(8, 102, board::LCD_WIDTH - 16, 62)
+}
+/// 候选栏翻页键：0=上页，1=下页。
+pub fn search_candidate_page_rect(index: usize) -> Rect {
+    if index == 0 {
+        Rect::new(8, 102, 40, 62)
+    } else {
+        Rect::new(272, 102, 40, 62)
+    }
+}
+/// 第 `index` 个候选字大键（40×62）。
+pub fn search_candidate_rect(index: usize) -> Rect {
+    Rect::new(52 + index as u16 * 44, 102, 40, 62)
+}
+/// 搜索屏键盘区域（键高约 53px ≥ 48 下限）。
+pub fn search_keyboard_area() -> Rect {
+    Rect::new(6, 172, 308, 302)
+}
+
+/// 搜索屏一次点按的语义（键盘键走 TextKey）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTap {
+    EnglishCommit,
+    Candidate(usize),
+    PrevCandidates,
+    NextCandidates,
+    Key(reader_core::keyboard::TextKey),
+}
+
+pub fn search_tap_at(
+    keyboard: &reader_core::keyboard::TextInput,
+    candidate_count: usize,
+    x: u16,
+    y: u16,
+) -> Option<SearchTap> {
+    if search_english_rect().contains(x, y) {
+        return Some(SearchTap::EnglishCommit);
+    }
+    if search_candidate_page_rect(0).contains(x, y) {
+        return Some(SearchTap::PrevCandidates);
+    }
+    if search_candidate_page_rect(1).contains(x, y) {
+        return Some(SearchTap::NextCandidates);
+    }
+    for index in 0..candidate_count.min(usize::from(SEARCH_CANDIDATE_PAGE_SIZE)) {
+        if search_candidate_rect(index).contains(x, y) {
+            return Some(SearchTap::Candidate(index));
+        }
+    }
+    let keys = keyboard.layout(search_keyboard_area());
+    reader_core::keyboard::keyboard_key_at(&keys, x, y).map(SearchTap::Key)
+}

@@ -176,8 +176,8 @@ pub const SHELF_BOOKS: &[(&str, &str, &str)] = &[
     ("江南送信人", "林晚舟", "第88章 · 91%"),
 ];
 /// 同步屏样本：sync-client 状态机真实驱动，响应为按 API
-/// 文档构造的 mock（不连真实服务/账号）。地址/token 均为
-/// 演示值。
+/// 文档构造的 mock（不连真实服务/账号）。地址为演示值，
+/// token 硬编码无输入入口。
 use sync_client::{LocalProgress, SyncConfig, SyncFlow};
 
 const MOCK_SHELF: &[u8] = br#"{"resource":"shelf_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":{"book_shelf_info":[{"book_id":"111","book_name":"A"},{"book_id":"222","book_name":"B"}]}}}"#;
@@ -225,15 +225,10 @@ pub fn sync_flow_done() -> SyncFlow {
     flow
 }
 
-/// 同步失败样本（token 不对，停住不自动重试）。
+/// 同步失败样本（401，停住不自动重试）。
 pub fn sync_flow_failed() -> SyncFlow {
     let mut flow = sync_flow_base();
     flow.start(sync_local_dirty());
     flow.on_response(401, b"{}");
     flow
-}
-
-/// Token 键盘样本输入（掩码，同一英文键盘）。
-pub fn keyboard_token_input() -> TextInput {
-    sync_client::token_keyboard(Some("fqtest"))
 }

@@ -447,13 +447,13 @@ impl Display {
 
     /// 阅读占位页真文字版：书库/排版接入前显示状态与翻页偏移，
     /// 证明字库链路通（TF 三档或内置兜底）。左右热区仍是翻页，
-    /// 中间热区进设置（main 分发）。
+    /// 中间热区进书架（main 分发）。
     pub fn render_reading_placeholder(&mut self, offset: u32) {
         self.framebuffer.fill(PAPER);
         self.draw_top_bar("电子书");
         let lines = [
             "字库已接入，书库排版待接。",
-            "左右点按翻页，中间点按进设置。",
+            "左右点按翻页，中间点按进书架。",
             "TF 卡 font 目录放三档字库，",
             "无卡时用内置十六像素兜底字库。",
         ];
@@ -533,7 +533,7 @@ impl Display {
                 MUTED,
             );
         }
-        self.draw_centered("点行外区域返回阅读", 468, 12, MUTED);
+        self.draw_centered("点行外区域返回书架", 468, 12, MUTED);
     }
 
     /// Wi-Fi 屏真文字版：按 WifiFlow 状态画列表/键盘/状态子屏，
@@ -957,6 +957,447 @@ impl Display {
         self.draw_centered("不自动联网 · 失败不自动重试", 468, 12, MUTED);
     }
 
+    /// 本地书架屏：操作行（搜索/同步更新/设置/返回）+
+    /// 提示行 + 书列表（书名/作者/本地章数/远程章数，
+    /// 行高 64px）+ 翻页行。几何在 ui 模块与命中共用。
+    pub fn render_shelf(
+        &mut self,
+        books: &[reader_core::shelf::LocalBook],
+        page: usize,
+        notice: Option<&str>,
+    ) {
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("本地书架");
+        for (index, label) in ["搜索", "同步更新", "设置", "返回"].iter().enumerate() {
+            self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
+        }
+        let pages = books.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
+        let page = page.min(pages - 1);
+        let hint = match notice {
+            Some(text) => text.to_string(),
+            None => format!("共 {} 本 · 第 {}/{} 页", books.len(), page + 1, pages),
+        };
+        let hint = self.truncate(&hint, 13, 288);
+        self.draw_centered(&hint, 110, 13, MUTED);
+        if books.is_empty() {
+            self.draw_centered("书架是空的", 220, 20, INK);
+            self.draw_centered("点「搜索」找书加入书架", 254, 14, MUTED);
+        }
+        for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
+            let Some(book) = books.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
+                break;
+            };
+            let row = crate::ui::library_row_rect(visible);
+            self.framebuffer
+                .fill_rect(row.x, row.y, row.w, row.h, SURFACE);
+            self.framebuffer.stroke_rect(
+                i32::from(row.x),
+                i32::from(row.y),
+                i32::from(row.w),
+                i32::from(row.h),
+                BORDER,
+            );
+            let title = if book.title.is_empty() {
+                "（无书名）"
+            } else {
+                &book.title
+            };
+            let title = self.truncate(title, 17, i32::from(row.w) - 28);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                &title,
+                i32::from(row.x) + 14,
+                i32::from(row.y) + 27,
+                17,
+                INK,
+            );
+            let remote = book
+                .remote_latest_chapter
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "--".to_string());
+            let detail = format!(
+                "{} · 本地 {} 章 / 远程 {} 章",
+                book.author.as_deref().unwrap_or("--"),
+                book.local_latest_chapter,
+                remote
+            );
+            let detail = self.truncate(&detail, 13, i32::from(row.w) - 28);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                &detail,
+                i32::from(row.x) + 14,
+                i32::from(row.y) + 52,
+                13,
+                MUTED,
+            );
+        }
+        self.draw_button(crate::ui::library_page_button_rect(0), "上一页", false);
+        self.draw_button(crate::ui::library_page_button_rect(1), "下一页", false);
+    }
+
+    /// 搜索结果屏：返回书架 + 提示行 + 结果列表
+    /// （书名/作者/总字数/总章节，缺字段 --，行高 64px）
+    /// + 翻页行。点行 = 一键加入本地书架。
+    pub fn render_search_results(
+        &mut self,
+        query: &str,
+        hits: &[sync_client::SearchHit],
+        page: usize,
+        notice: Option<&str>,
+        shelf: &[reader_core::shelf::LocalBook],
+    ) {
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("搜索结果");
+        self.draw_button(crate::ui::results_back_rect(), "返回书架", false);
+        let pages = hits.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
+        let page = page.min(pages - 1);
+        let hint = match notice {
+            Some(text) => text.to_string(),
+            None => format!(
+                "「{}」共 {} 本 · 点行加入书架 · 第 {}/{} 页",
+                query,
+                hits.len(),
+                page + 1,
+                pages
+            ),
+        };
+        let hint = self.truncate(&hint, 13, 288);
+        self.draw_centered(&hint, 110, 13, MUTED);
+        if hits.is_empty() {
+            self.draw_centered("没有找到小说", 220, 20, INK);
+            self.draw_centered("换个关键词再搜（拼音/英文/片段）", 254, 14, MUTED);
+        }
+        for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
+            let Some(hit) = hits.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
+                break;
+            };
+            let row = crate::ui::library_row_rect(visible);
+            let in_shelf = shelf.iter().any(|b| b.book_id == hit.book_id);
+            self.framebuffer.fill_rect(
+                row.x,
+                row.y,
+                row.w,
+                row.h,
+                if in_shelf { HIGHLIGHT } else { SURFACE },
+            );
+            self.framebuffer.stroke_rect(
+                i32::from(row.x),
+                i32::from(row.y),
+                i32::from(row.w),
+                i32::from(row.h),
+                BORDER,
+            );
+            let title = if hit.title.is_empty() {
+                "（无书名）"
+            } else {
+                &hit.title
+            };
+            let title = self.truncate(title, 17, i32::from(row.w) - 28);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                &title,
+                i32::from(row.x) + 14,
+                i32::from(row.y) + 27,
+                17,
+                INK,
+            );
+            let words = hit
+                .word_count
+                .map(|n| format!("{} 字", format_count(n)))
+                .unwrap_or_else(|| "-- 字".to_string());
+            let chapters = hit
+                .chapter_count
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "--".to_string());
+            let detail = format!(
+                "{} · {} · 共 {} 章{}",
+                hit.author.as_deref().unwrap_or("--"),
+                words,
+                chapters,
+                if in_shelf { " · 已在书架" } else { "" }
+            );
+            let detail = self.truncate(&detail, 13, i32::from(row.w) - 28);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                &detail,
+                i32::from(row.x) + 14,
+                i32::from(row.y) + 52,
+                13,
+                MUTED,
+            );
+        }
+        self.draw_button(crate::ui::library_page_button_rect(0), "上一页", false);
+        self.draw_button(crate::ui::library_page_button_rect(1), "下一页", false);
+    }
+
+    /// 一键更新进度屏：大横幅（标题+进度细节）、说明、
+    /// 重试/返回书架两键。阻塞执行期间靠回调反复调用
+    /// 本方法刷屏；完成/失败后停在本屏等点按。
+    pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool) {
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("一键更新");
+        let banner = crate::ui::update_banner_rect();
+        let (bg, fg) = if failed {
+            (INK, SURFACE)
+        } else {
+            (ACCENT, SURFACE)
+        };
+        self.framebuffer
+            .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
+        self.framebuffer.stroke_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            BORDER,
+        );
+        let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
+        self.draw_centered(&headline, i32::from(banner.y) + 48, 24, fg);
+        // 细节可能较长：按像素宽折两行画，不截断丢信息。
+        let lines = self.wrap_text(detail, 15, i32::from(banner.w) - 28);
+        for (i, line) in lines.iter().take(2).enumerate() {
+            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
+        }
+        self.draw_centered("更新后自动断开 Wi-Fi 省电", 210, 13, MUTED);
+        self.draw_centered("失败保留已下载章节，可重试续跑", 236, 13, MUTED);
+        self.draw_button(crate::ui::update_button_rect(0), "重试更新", failed);
+        self.draw_button(crate::ui::update_button_rect(1), "返回书架", false);
+    }
+
+    /// 通用阻塞进度屏（连 Wi-Fi/搜索中）：大横幅标题+
+    /// 细节，阻塞期间回调刷屏，无按钮（不可取消）。
+    pub fn render_progress(&mut self, headline: &str, detail: &str) {
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("请稍候");
+        let banner = crate::ui::update_banner_rect();
+        self.framebuffer
+            .fill_rect(banner.x, banner.y, banner.w, banner.h, ACCENT);
+        self.framebuffer.stroke_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            BORDER,
+        );
+        let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
+        self.draw_centered(&headline, i32::from(banner.y) + 48, 24, SURFACE);
+        let lines = self.wrap_text(detail, 15, i32::from(banner.w) - 28);
+        for (i, line) in lines.iter().take(2).enumerate() {
+            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, SURFACE);
+        }
+    }
+
+    /// 按像素宽折行（中文逐字、英文逐字均可断，够横幅用）。
+    fn wrap_text(&self, text: &str, px: u8, max_w: i32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for ch in text.chars() {
+            let candidate = format!("{current}{ch}");
+            if !current.is_empty() && self.fonts.text_width(&candidate, px) > max_w {
+                lines.push(current);
+                current = String::from(ch);
+            } else {
+                current = candidate;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        lines
+    }
+
+    /// 搜索屏：关键词框 + 英文上屏键 + 拼音候选栏
+    /// （缓冲拼音 + 候选大键 + 翻页）+ 英文键盘。
+    /// 字母进拼音缓冲、点候选上屏（main 分发）；
+    /// 确认键开始搜索。几何在 ui 模块与命中共用。
+    pub fn render_search_keyboard(
+        &mut self,
+        input: &reader_core::TextInput,
+        ime: &reader_core::PinyinIme,
+        error: Option<&str>,
+    ) {
+        use reader_core::keyboard::{KeyKind, ShiftState};
+        self.framebuffer.fill(PAPER);
+        self.draw_top_bar("搜索小说");
+        // 关键词框：已上屏文本 + 拼音缓冲（强调色尾随显示）。
+        let box_rect = crate::ui::search_box_rect();
+        self.framebuffer
+            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, SURFACE);
+        self.framebuffer.stroke_rect(
+            i32::from(box_rect.x),
+            i32::from(box_rect.y),
+            i32::from(box_rect.w),
+            i32::from(box_rect.h),
+            BORDER,
+        );
+        let baseline = i32::from(box_rect.y) + 37;
+        if input.is_empty() && ime.is_empty() {
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                "书名/作者/拼音",
+                i32::from(box_rect.x) + 12,
+                baseline,
+                16,
+                MUTED,
+            );
+        } else {
+            let shown = self.tail_text(input.text(), 19, i32::from(box_rect.w) - 24);
+            let end_x = self.fonts.draw_text(
+                &mut self.framebuffer,
+                &shown,
+                i32::from(box_rect.x) + 12,
+                baseline,
+                19,
+                INK,
+            );
+            if !ime.is_empty() {
+                self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    ime.input(),
+                    end_x + 4,
+                    baseline,
+                    19,
+                    ACCENT,
+                );
+            }
+        }
+        self.draw_button(crate::ui::search_english_rect(), "英文上屏", false);
+
+        // 候选栏：上页 / 候选大键 / 下页；无缓冲时显示用法。
+        let bar = crate::ui::search_candidate_bar_rect();
+        self.framebuffer
+            .fill_rect(bar.x, bar.y, bar.w, bar.h, NAV_BG);
+        self.framebuffer.stroke_rect(
+            i32::from(bar.x),
+            i32::from(bar.y),
+            i32::from(bar.w),
+            i32::from(bar.h),
+            BORDER,
+        );
+        if ime.is_empty() {
+            let hint = error.unwrap_or("打拼音点字上屏 · 英文点右上「英文上屏」");
+            let hint = self.truncate(hint, 14, i32::from(bar.w) - 24);
+            self.draw_centered(&hint, i32::from(bar.y) + 39, 14, MUTED);
+        } else {
+            for (index, label) in ["上页", "下页"].iter().enumerate() {
+                let rect = crate::ui::search_candidate_page_rect(index);
+                let enabled = if index == 0 {
+                    ime.has_prev_page()
+                } else {
+                    ime.has_next_page()
+                };
+                self.framebuffer
+                    .fill_rect(rect.x, rect.y, rect.w, rect.h, SURFACE);
+                self.framebuffer.stroke_rect(
+                    i32::from(rect.x),
+                    i32::from(rect.y),
+                    i32::from(rect.w),
+                    i32::from(rect.h),
+                    BORDER,
+                );
+                let color = if enabled { INK } else { MUTED };
+                // 两字竖排，40px 宽放得下。
+                for (i, ch) in label.chars().enumerate() {
+                    let s = ch.to_string();
+                    let tw = self.fonts.text_width(&s, 15);
+                    self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        &s,
+                        i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
+                        i32::from(rect.y) + 26 + i as i32 * 20,
+                        15,
+                        color,
+                    );
+                }
+            }
+            if ime.candidates().is_empty() {
+                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 39, 14, ACCENT);
+            }
+            for (index, candidate) in ime.candidates().iter().enumerate() {
+                let rect = crate::ui::search_candidate_rect(index);
+                self.framebuffer
+                    .fill_rect(rect.x, rect.y, rect.w, rect.h, SURFACE);
+                self.framebuffer.stroke_rect(
+                    i32::from(rect.x),
+                    i32::from(rect.y),
+                    i32::from(rect.w),
+                    i32::from(rect.h),
+                    BORDER,
+                );
+                let s = candidate.ch.to_string();
+                let tw = self.fonts.text_width(&s, 26);
+                self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    &s,
+                    i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
+                    i32::from(rect.y) + 42,
+                    26,
+                    INK,
+                );
+            }
+        }
+
+        // 英文键盘（搜索屏自定义区域，键高约 53px）。
+        for key in input.layout(crate::ui::search_keyboard_area()) {
+            let (bg, fg, border) = match key.kind {
+                KeyKind::Normal => (SURFACE, INK, BORDER),
+                KeyKind::Function => (NAV_BG, INK, BORDER),
+                KeyKind::ActiveFunction => (HIGHLIGHT, ACCENT, ACCENT),
+                KeyKind::Confirm => (ACCENT, SURFACE, ACCENT),
+            };
+            // 确认键在搜索屏就是「搜索」。
+            let label = if key.key == reader_core::keyboard::TextKey::Confirm {
+                "搜索"
+            } else {
+                &key.label
+            };
+            self.framebuffer
+                .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
+            self.framebuffer.stroke_rect(
+                i32::from(key.rect.x),
+                i32::from(key.rect.y),
+                i32::from(key.rect.w),
+                i32::from(key.rect.h),
+                border,
+            );
+            let label_chars = label.chars().count();
+            let px: u8 = match label_chars {
+                1 => 20,
+                2 => 16,
+                3..=4 => 14,
+                _ => 12,
+            };
+            let tw = self.fonts.text_width(label, px);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                label,
+                i32::from(key.rect.x) + (i32::from(key.rect.w) - tw) / 2,
+                i32::from(key.rect.y) + i32::from(key.rect.h) / 2 + i32::from(px) * 36 / 100,
+                px,
+                fg,
+            );
+            if key.label == "Shift" {
+                match input.shift() {
+                    ShiftState::Once => self.framebuffer.fill_rect(
+                        key.rect.right() - 10,
+                        key.rect.y + 4,
+                        6,
+                        6,
+                        ACCENT,
+                    ),
+                    ShiftState::Locked => self.framebuffer.fill_rect(
+                        key.rect.x + 6,
+                        key.rect.bottom() - 6,
+                        key.rect.w - 12,
+                        3,
+                        ACCENT,
+                    ),
+                    ShiftState::Off => {}
+                }
+            }
+        }
+    }
+
     // ---- 绘制小件（与 sim 同版式）----
 
     fn draw_top_bar(&mut self, title: &str) {
@@ -1069,4 +1510,17 @@ impl Drop for Display {
             }
         }
     }
+}
+
+/// 字数千分位（1,234,567），搜索结果行用。
+fn format_count(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }

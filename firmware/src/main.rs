@@ -53,7 +53,9 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use backlight::Backlight;
 use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
+use reader_core::keyboard::{TextInput, TextInputConfig, TextKey};
 use reader_core::wifi::WifiState;
+use reader_core::{PinyinConfig, PinyinIme};
 
 /// 骨架阶段的屏状态：阅读占位页 / 设置页 / Wi-Fi 屏 /
 /// 同步屏 / 服务器地址键盘（token 硬编码，无输入屏）。
@@ -63,6 +65,14 @@ use reader_core::wifi::WifiState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Reading,
+    /// 本地书架（阅读中间热区进；搜索/同步更新/设置入口）。
+    Shelf,
+    /// 搜索屏：拼音输入法 + 英文键盘。
+    Search,
+    /// 搜索结果（点行加入本地书架）。
+    SearchResults,
+    /// 一键更新进度/汇总屏。
+    Update,
     Settings,
     Wifi,
     /// 手动同步屏（进屏不联网，点「开始同步」才联网）。
@@ -148,6 +158,7 @@ fn main() {
             None
         }
     };
+    let sd_mounted = _sdcard.is_some();
 
     #[cfg_attr(feature = "qemu", allow(unused_variables))]
     let peripherals = Peripherals::take().expect("peripherals already taken");
@@ -178,8 +189,10 @@ fn main() {
     // --- 同步服务：按当前服务器地址建配置（token 硬编码
     // 常量，见 sync 模块头），不联网。地址真相源
     // 在 WifiService，变更后 refresh_config 同步过来。
-    let mut sync_service =
-        sync::SyncService::new(wifi_service.as_ref().and_then(|s| s.server_address()));
+    let mut sync_service = sync::SyncService::new(
+        wifi_service.as_ref().and_then(|s| s.server_address()),
+        sd_mounted,
+    );
 
     // BOOT 键（GPIO0，低有效）：骨架里作下一页键。
     // 注意它同时是 strapping/下载模式脚，只在运行期读电平，
@@ -260,6 +273,7 @@ fn main() {
     let mut idle = IdleTracker::new(0);
     let mut boot_was_low = false;
     let mut screen = Screen::Reading;
+    let mut ui_state = UiState::default();
     let mut last_tick = Instant::now();
     let mut last_redraw = Instant::now();
 
@@ -285,6 +299,7 @@ fn main() {
                 &device_settings,
                 current.offset,
                 &sync_service,
+                &ui_state,
             );
             last_redraw = Instant::now();
         }
@@ -310,10 +325,9 @@ fn main() {
                                 ui::TapZone::PrevPage => Some(-1),
                                 ui::TapZone::NextPage => Some(1),
                                 ui::TapZone::Menu => {
-                                    // TODO: 菜单页（目录/数字跳章/亮度）；
-                                    // 骨架阶段中间热区进设置页，
-                                    // Wi-Fi 入口在设置里。
-                                    screen = Screen::Settings;
+                                    // 中间热区进本地书架（搜索/
+                                    // 同步更新/设置入口都在书架）。
+                                    screen = Screen::Shelf;
                                     render_screen(
                                         &mut display,
                                         screen,
@@ -321,11 +335,90 @@ fn main() {
                                         &device_settings,
                                         current.offset,
                                         &sync_service,
+                                        &ui_state,
                                     );
                                     last_redraw = Instant::now();
                                     None
                                 }
                             };
+                        }
+                        Screen::Shelf => {
+                            screen = handle_shelf_tap(
+                                point.x,
+                                point.y,
+                                &mut display,
+                                wifi_service.as_mut(),
+                                &mut sync_service,
+                                &mut ui_state,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Search => {
+                            screen = handle_search_tap(
+                                point.x,
+                                point.y,
+                                &mut display,
+                                wifi_service.as_mut(),
+                                &mut sync_service,
+                                &mut ui_state,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::SearchResults => {
+                            screen = handle_results_tap(
+                                point.x,
+                                point.y,
+                                &mut sync_service,
+                                &mut ui_state,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Update => {
+                            screen = handle_update_tap(
+                                point.x,
+                                point.y,
+                                &mut display,
+                                wifi_service.as_mut(),
+                                &mut sync_service,
+                                &mut ui_state,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                            );
+                            last_redraw = Instant::now();
                         }
                         Screen::Settings => {
                             screen = handle_settings_tap(
@@ -342,6 +435,7 @@ fn main() {
                                 &device_settings,
                                 current.offset,
                                 &sync_service,
+                                &ui_state,
                             );
                             last_redraw = Instant::now();
                         }
@@ -354,6 +448,7 @@ fn main() {
                                 &device_settings,
                                 current.offset,
                                 &sync_service,
+                                &ui_state,
                             );
                             last_redraw = Instant::now();
                         }
@@ -371,6 +466,7 @@ fn main() {
                                 &device_settings,
                                 current.offset,
                                 &sync_service,
+                                &ui_state,
                             );
                             last_redraw = Instant::now();
                         }
@@ -397,6 +493,7 @@ fn main() {
                                 &device_settings,
                                 current.offset,
                                 &sync_service,
+                                &ui_state,
                             );
                             last_redraw = Instant::now();
                         }
@@ -496,12 +593,38 @@ fn render_screen(
     device_settings: &settings::Settings,
     offset: u32,
     sync_service: &sync::SyncService,
+    ui_state: &UiState,
 ) {
     let Some(display) = display.as_mut() else {
         return;
     };
     match screen {
         Screen::Reading => display.render_reading_placeholder(offset),
+        Screen::Shelf => display.render_shelf(
+            sync_service.shelf_books(),
+            ui_state.shelf_page,
+            ui_state
+                .shelf_notice
+                .as_deref()
+                .or_else(|| sync_service.shelf_notice()),
+        ),
+        Screen::Search => display.render_search_keyboard(
+            &ui_state.search_input,
+            &ui_state.ime,
+            ui_state.search_notice.as_deref(),
+        ),
+        Screen::SearchResults => display.render_search_results(
+            sync_service.search_query(),
+            sync_service.search_hits(),
+            ui_state.results_page,
+            ui_state.results_notice.as_deref(),
+            sync_service.shelf_books(),
+        ),
+        Screen::Update => display.render_update(
+            sync_service.update_headline(),
+            sync_service.update_detail(),
+            sync_service.update_failed(),
+        ),
         Screen::Settings => {
             let wifi_label = wifi_service
                 .and_then(|service| service.flow().connected_ssid())
@@ -604,7 +727,7 @@ fn handle_settings_tap(
             );
             Screen::Sync
         }
-        None => Screen::Reading,
+        None => Screen::Shelf,
     }
 }
 
@@ -690,4 +813,352 @@ fn handle_sync_tap(
         },
         ui::SyncTap::Back => Screen::Settings,
     }
+}
+
+/// 书架/搜索/更新屏的 UI 状态（分页、提示、拼音输入）。
+struct UiState {
+    shelf_page: usize,
+    shelf_notice: Option<String>,
+    results_page: usize,
+    results_notice: Option<String>,
+    /// 已上屏关键词（明文，64 字上限与 sync-client 一致）。
+    search_input: TextInput,
+    /// 拼音输入法：字母进缓冲，候选点选上屏。
+    ime: PinyinIme,
+    search_notice: Option<String>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            shelf_page: 0,
+            shelf_notice: None,
+            results_page: 0,
+            results_notice: None,
+            search_input: TextInput::new(TextInputConfig::plain(
+                sync_client::MAX_SEARCH_QUERY_CHARS,
+            )),
+            ime: PinyinIme::with_config(PinyinConfig {
+                page_size: ui::SEARCH_CANDIDATE_PAGE_SIZE,
+                ..PinyinConfig::default()
+            }),
+            search_notice: None,
+        }
+    }
+}
+
+fn page_count(total: usize) -> usize {
+    total.div_ceil(ui::LIBRARY_PAGE_ROWS).max(1)
+}
+
+fn visible_on_page(total: usize, page: usize) -> usize {
+    total
+        .saturating_sub(page * ui::LIBRARY_PAGE_ROWS)
+        .min(ui::LIBRARY_PAGE_ROWS)
+}
+
+/// 书架屏点按：搜索/同步更新/设置/返回 + 列表翻页。
+/// 同步更新是阻塞联网入口：自动连已存 Wi-Fi →
+/// UpdateFlow 逐本检测逐章下载（进度回调刷屏）→
+/// 断开 Wi-Fi 省电（仅本次自动连的）。
+fn handle_shelf_tap(
+    x: u16,
+    y: u16,
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+) -> Screen {
+    let total = sync_service.shelf_books().len();
+    let visible = visible_on_page(total, ui_state.shelf_page);
+    match ui::shelf_tap_at(x, y, visible) {
+        Some(ui::ShelfTap::Search) => {
+            ui_state.search_notice = None;
+            Screen::Search
+        }
+        Some(ui::ShelfTap::SyncUpdate) => {
+            run_update_blocking(display, wifi_service, sync_service, ui_state)
+        }
+        Some(ui::ShelfTap::Settings) => Screen::Settings,
+        Some(ui::ShelfTap::Back) => Screen::Reading,
+        Some(ui::ShelfTap::Row(row)) => {
+            let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
+            if let Some(book) = sync_service.shelf_books().get(index) {
+                // 阅读页尚未接本地章节文件，先如实提示。
+                ui_state.shelf_notice = Some(format!(
+                    "《{}》本地 {} 章，阅读页待接",
+                    book.title, book.local_latest_chapter
+                ));
+            }
+            Screen::Shelf
+        }
+        Some(ui::ShelfTap::PrevPage) => {
+            ui_state.shelf_page = ui_state.shelf_page.saturating_sub(1);
+            Screen::Shelf
+        }
+        Some(ui::ShelfTap::NextPage) => {
+            ui_state.shelf_page = (ui_state.shelf_page + 1).min(page_count(total) - 1);
+            Screen::Shelf
+        }
+        None => Screen::Shelf,
+    }
+}
+
+/// 搜索屏点按：拼音候选/翻页/英文上屏/键盘键。
+/// 字母进拼音缓冲；退格先删拼音缓冲、空了删已上屏字；
+/// 空格有候选时选第一个、无缓冲时插入空格；
+/// 确认（搜索键）拼上未上屏拼音片段一起搜。
+fn handle_search_tap(
+    x: u16,
+    y: u16,
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+) -> Screen {
+    let Some(tap) = ui::search_tap_at(
+        &ui_state.search_input,
+        ui_state.ime.candidates().len(),
+        x,
+        y,
+    ) else {
+        return Screen::Search;
+    };
+    match tap {
+        ui::SearchTap::EnglishCommit => {
+            commit_ime_as_english(ui_state);
+            Screen::Search
+        }
+        ui::SearchTap::Candidate(index) => {
+            if let Some(ch) = ui_state.ime.select(index) {
+                ui_state.search_input.press(TextKey::Char(ch));
+                ui_state.search_notice = None;
+            }
+            Screen::Search
+        }
+        ui::SearchTap::PrevCandidates => {
+            ui_state.ime.prev_page();
+            Screen::Search
+        }
+        ui::SearchTap::NextCandidates => {
+            ui_state.ime.next_page();
+            Screen::Search
+        }
+        ui::SearchTap::Key(key) => match key {
+            TextKey::Char(c) if c.is_ascii_alphabetic() => {
+                ui_state.ime.push_letter(c);
+                ui_state.search_notice = None;
+                Screen::Search
+            }
+            TextKey::Backspace => {
+                if !ui_state.ime.backspace() {
+                    ui_state.search_input.press(TextKey::Backspace);
+                }
+                Screen::Search
+            }
+            TextKey::Space => {
+                if !ui_state.ime.candidates().is_empty() {
+                    if let Some(ch) = ui_state.ime.select(0) {
+                        ui_state.search_input.press(TextKey::Char(ch));
+                    }
+                } else if ui_state.ime.is_empty() {
+                    ui_state.search_input.press(TextKey::Space);
+                }
+                Screen::Search
+            }
+            TextKey::Confirm => {
+                let mut keyword = String::from(ui_state.search_input.text());
+                keyword.push_str(ui_state.ime.input());
+                let keyword = keyword.trim().to_string();
+                if keyword.is_empty() {
+                    ui_state.search_notice = Some(String::from("请输入书名、作者或拼音"));
+                    return Screen::Search;
+                }
+                run_search_blocking(display, wifi_service, sync_service, ui_state, &keyword)
+            }
+            TextKey::Cancel => {
+                ui_state.ime.clear();
+                Screen::Shelf
+            }
+            other => {
+                // 数字/符号：先把拼音缓冲英文上屏保顺序。
+                if matches!(other, TextKey::Char(_) | TextKey::Text(_)) {
+                    commit_ime_as_english(ui_state);
+                }
+                ui_state.search_input.press(other);
+                Screen::Search
+            }
+        },
+    }
+}
+
+/// 拼音缓冲原样上屏到关键词（英文/拼音片段）。
+fn commit_ime_as_english(ui_state: &mut UiState) {
+    let buffer = String::from(ui_state.ime.input());
+    for c in buffer.chars() {
+        ui_state.search_input.press(TextKey::Char(c));
+    }
+    ui_state.ime.clear();
+    ui_state.search_notice = None;
+}
+
+/// 搜索结果屏点按：点行一键加入本地书架并落盘。
+fn handle_results_tap(
+    x: u16,
+    y: u16,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+) -> Screen {
+    let total = sync_service.search_hits().len();
+    let visible = visible_on_page(total, ui_state.results_page);
+    match ui::results_tap_at(x, y, visible) {
+        Some(ui::ResultsTap::Back) => Screen::Shelf,
+        Some(ui::ResultsTap::Row(row)) => {
+            let index = ui_state.results_page * ui::LIBRARY_PAGE_ROWS + row;
+            ui_state.results_notice = Some(sync_service.add_search_hit(index));
+            Screen::SearchResults
+        }
+        Some(ui::ResultsTap::PrevPage) => {
+            ui_state.results_page = ui_state.results_page.saturating_sub(1);
+            Screen::SearchResults
+        }
+        Some(ui::ResultsTap::NextPage) => {
+            ui_state.results_page = (ui_state.results_page + 1).min(page_count(total) - 1);
+            Screen::SearchResults
+        }
+        None => Screen::SearchResults,
+    }
+}
+
+/// 更新屏点按：重试更新（失败续跑）/返回书架。
+fn handle_update_tap(
+    x: u16,
+    y: u16,
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+) -> Screen {
+    match ui::update_tap_at(x, y) {
+        Some(ui::UpdateTap::Retry) => {
+            run_update_blocking(display, wifi_service, sync_service, ui_state)
+        }
+        Some(ui::UpdateTap::Back) => Screen::Shelf,
+        None => Screen::Update,
+    }
+}
+
+/// 联网前置：确保 Wi-Fi 已连接。未连时用已保存凭证
+/// 自动连（进度刷屏）；返回本次是否自动连的（事后
+/// 断开省电只断自己连的，用户手动连的不断）。
+/// QEMU 无射频走 mock，直接放行。
+#[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
+fn ensure_wifi(
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &sync::SyncService,
+) -> Result<bool, String> {
+    #[cfg(feature = "qemu")]
+    {
+        let _ = (display, wifi_service, sync_service);
+        return Ok(false);
+    }
+    #[cfg(not(feature = "qemu"))]
+    {
+        if !sync_service.has_config() {
+            return Err(String::from("请先在设置里填同步服务器地址"));
+        }
+        let Some(service) = wifi_service else {
+            return Err(String::from("Wi-Fi 不可用"));
+        };
+        if service.is_connected() {
+            return Ok(false);
+        }
+        let mut progress = |detail: &str| {
+            if let Some(d) = display.as_mut() {
+                d.render_progress("连接 Wi-Fi", detail);
+                let _ = d.flush_full_frame();
+            }
+        };
+        service.connect_saved_blocking(&mut progress)?;
+        Ok(true)
+    }
+}
+
+fn disconnect_if_auto(wifi_service: Option<&mut wifi::WifiService>, auto_connected: bool) {
+    if auto_connected {
+        if let Some(service) = wifi_service {
+            service.disconnect_and_radio_off();
+            log::info!("wifi: disconnected after sync/search (power saving)");
+        }
+    }
+}
+
+/// 阻塞搜索：自动连 Wi-Fi → 发 search 请求 → 结果屏；
+/// 失败停在搜索屏显示原因。事后断开自动连的 Wi-Fi。
+fn run_search_blocking(
+    display: &mut Option<display::Display>,
+    mut wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+    keyword: &str,
+) -> Screen {
+    let auto_connected = match ensure_wifi(display, wifi_service.as_deref_mut(), sync_service) {
+        Ok(auto) => auto,
+        Err(message) => {
+            ui_state.search_notice = Some(message);
+            return Screen::Search;
+        }
+    };
+    if let Some(d) = display.as_mut() {
+        d.render_progress("搜索中…", &format!("正在搜索「{keyword}」"));
+        let _ = d.flush_full_frame();
+    }
+    let result = sync_service.search(keyword);
+    disconnect_if_auto(wifi_service, auto_connected);
+    match result {
+        Ok(_) => {
+            ui_state.results_page = 0;
+            ui_state.results_notice = None;
+            ui_state.ime.clear();
+            Screen::SearchResults
+        }
+        Err(message) => {
+            ui_state.search_notice = Some(message);
+            Screen::Search
+        }
+    }
+}
+
+/// 阻塞一键更新：自动连 Wi-Fi → UpdateFlow 动作驱动
+/// （进度事件回调刷更新屏）→ 断开自动连的 Wi-Fi →
+/// 停在更新屏看汇总/失败（可重试续跑）。
+fn run_update_blocking(
+    display: &mut Option<display::Display>,
+    mut wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+) -> Screen {
+    if sync_service.shelf_books().is_empty() {
+        ui_state.shelf_notice = Some(String::from("书架是空的，先搜索加入书籍"));
+        return Screen::Shelf;
+    }
+    let auto_connected = match ensure_wifi(display, wifi_service.as_deref_mut(), sync_service) {
+        Ok(auto) => auto,
+        Err(message) => {
+            sync_service.set_update_message("更新失败", &message, true);
+            return Screen::Update;
+        }
+    };
+    {
+        let mut progress = |headline: &str, detail: &str| {
+            if let Some(d) = display.as_mut() {
+                d.render_update(headline, detail, false);
+                let _ = d.flush_full_frame();
+            }
+        };
+        sync_service.run_update(&mut progress);
+    }
+    disconnect_if_auto(wifi_service, auto_connected);
+    Screen::Update
 }

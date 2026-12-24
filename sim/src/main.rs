@@ -63,13 +63,12 @@ enum WifiSampleState {
     Failed,
 }
 
-/// 键盘屏输入目标：Wi-Fi 密码 / 同步服务器地址 / 同步
-/// Token（同一键盘，Token 掩码）。
+/// 键盘屏输入目标：Wi-Fi 密码 / 同步服务器地址
+/// （同一键盘；token 已硬编码，无输入入口）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyboardTarget {
     Password,
     Server,
-    Token,
 }
 
 struct Args {
@@ -240,14 +239,13 @@ fn parse_args() -> Result<Args, String> {
             "--keyboard-target" => {
                 let v = iter
                     .next()
-                    .ok_or("--keyboard-target needs password|server|token")?;
+                    .ok_or("--keyboard-target needs password|server")?;
                 args.keyboard_target = match v.as_str() {
                     "password" => KeyboardTarget::Password,
                     "server" => KeyboardTarget::Server,
-                    "token" => KeyboardTarget::Token,
                     other => {
                         return Err(format!(
-                            "invalid --keyboard-target value: {other} (password|server|token)"
+                            "invalid --keyboard-target value: {other} (password|server)"
                         ))
                     }
                 };
@@ -259,7 +257,7 @@ fn parse_args() -> Result<Args, String> {
                      fanqie-sim [--font <path>] [--font-index <n>] [--locked-cooldown]\n  \
                      fanqie-sim [--wifi-state list|scanning|connecting|connected|failed]\n  \
                      fanqie-sim [--keyboard-page letters|symbols|more] [--keyboard-shift off|once|locked]\n  \
-                     fanqie-sim [--keyboard-reveal] [--keyboard-target password|server|token]\n  \
+                     fanqie-sim [--keyboard-reveal] [--keyboard-target password|server]\n  \
                      fanqie-sim [--sync-state idle|running|done|failed]\n  \
                      fanqie-sim --window   (requires building with --features window)\n\n\
                      Default: render reading page 1 to ./sim-page.png (offscreen,\n\
@@ -340,7 +338,6 @@ fn main() -> ExitCode {
             },
             Screen::Keyboard => match (args.keyboard_target, args.keyboard_page) {
                 (KeyboardTarget::Server, _) => "sim-keyboard-server.png",
-                (KeyboardTarget::Token, _) => "sim-keyboard-token.png",
                 (_, reader_core::keyboard::KeyboardPage::Symbols) => "sim-keyboard-symbols.png",
                 (_, reader_core::keyboard::KeyboardPage::MoreSymbols) => {
                     "sim-keyboard-more-symbols.png"
@@ -445,12 +442,6 @@ fn main() -> ExitCode {
                     "同步服务器",
                     "服务器地址",
                     "如 http://192.168.1.10:18921",
-                ),
-                KeyboardTarget::Token => (
-                    sample::keyboard_token_input(),
-                    "同步 Token",
-                    "Token（掩码显示）",
-                    "输入同步 Token",
                 ),
             };
             sample::adjust_keyboard_sample(

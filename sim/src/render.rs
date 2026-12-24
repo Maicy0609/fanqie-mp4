@@ -1326,8 +1326,9 @@ pub fn render_wifi_status(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &
     }
 }
 
-/// 手动同步屏：状态大横幅（一眼可见，不堆小字）+ 四个
-/// 纵向大按钮（开始同步/服务器地址/同步 Token/返回）。
+/// 手动同步屏：状态大横幅（一眼可见，不堆小字）+ 三个
+/// 纵向大按钮（开始同步/服务器地址/返回；token 硬编码
+/// 无按钮，与固件一致）。
 /// 状态与几何来自 sync-client，与固件共用；进屏不联网，
 /// 「开始同步」是唯一联网入口（docs/sync-protocol.md）。
 pub fn render_sync(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &SyncFlow) {
@@ -1391,7 +1392,7 @@ pub fn render_sync(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &SyncFlo
         fg,
     );
 
-    let labels = ["开始同步", "服务器地址", "同步 Token", "返回"];
+    let labels = ["开始同步", "服务器地址", "返回"];
     for (index, label) in labels.iter().enumerate() {
         draw_big_button(fb, renderer, sync_button_rect(index), label, index == 0);
     }
