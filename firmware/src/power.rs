@@ -1,0 +1,264 @@
+//! 睡眠状态机骨架：分支 A / B（方案书 §5.3）。
+//!
+//! 分支取决于到货实测（方案书 §7 验收第 3 项：测触摸 INT）：
+//! - **分支 A**：INT 脉冲能唤醒睡眠 → 阅读静止 10~15s 进 light sleep
+//!   （屏保持 GRAM 画面、背光 LEDC 保持 5%），触摸唤醒翻页；
+//!   空闲 30s+ 关背光、存书签、deep sleep，唤醒只用触摸 INT。
+//! - **分支 B**：INT 不存在/不能唤醒 → 静态省电靠降频+降背光，
+//!   或定时器唤醒每 200ms 轮询触摸（平均多约 0.3~0.6mA、
+//!   平均延迟 100~250ms，点按短于轮询间隔可能被错过）；
+//!   deep sleep 唤醒靠 P2 外接按键（RTC GPIO，避开 strapping）。
+//!
+//! ## 硬约束（两支都适用，违反会砖或进下载模式）
+//!
+//! - **禁止 Deep Standby**（屏的深度待机）：退出需 RESX 脉冲，
+//!   本板 RST 与 EN 共网，只能整机复位退出。本模块不发该命令，
+//!   display 模块也不提供入口，不要加。
+//! - **深睡不用 BOOT 唤醒**：BOOT 按住唤醒可能进下载模式。
+//!   enter_deep_sleep 对唤醒掩码做 BOOT 位检查，含 GPIO0 直接拒绝。
+//! - 深睡前保守做法是**不发 Sleep In(0x10)**、只关背光：
+//!   Sleep In 后触摸是否还扫描/发 INT 脉冲手册未承诺，实测后决定。
+//! - EXT1 所有脚共用同一电平判定，S3 用 ANY_LOW（任一脚低唤醒），
+//!   适配 INT 负脉冲 + 按键低有效。GPIO wakeup 仅 light sleep，
+//!   deep sleep 必须 EXT1（或 EXT0）。
+//! - 唤醒后引脚被配为 RTC IO，作普通 GPIO 前必须
+//!   `rtc_gpio_deinit()`；light sleep 唤醒后还须
+//!   `rtc_gpio_hold_dis()` 解除 hold。见 restore_pins_after_wake()。
+//! - 深睡时内部上拉保持：RTC_PERIPH 电源域保持上电
+//!   （esp_sleep_pd_config ON），否则 INT/按键上拉丢失、
+//!   引脚浮空可能误唤醒或永不唤醒。
+//! - 入睡前确认 INT 已回高：低电平（ANY_LOW / GPIO 低电平唤醒）
+//!   会立即唤醒，等于没睡还空转。
+//! - 深睡唤醒 = 整机重启路径：重新初始化 LCD + 重绘首帧，
+//!   背光等首帧就绪后再开；不要假设 SLPOUT 后旧图还在。
+//!
+//! 本模块当前只提供状态机判定与入睡/唤醒原语，main 里睡眠默认
+//! 关闭（SLEEP_ENABLED=false），等 INT 实测决定分支后再打开。
+
+use esp_idf_svc::sys;
+
+use crate::board;
+use crate::util::{check, Result};
+
+/// 阅读静止多久进 light sleep（方案书 §5.3：10~15s）。
+pub const LIGHT_SLEEP_AFTER_SECS: u64 = 12;
+/// 空闲多久进 deep sleep（方案书 §5.3：30s 以上）。
+pub const DEEP_SLEEP_AFTER_SECS: u64 = 30;
+/// 分支 B 定时轮询间隔（方案书 §5.3：压到 200ms 档）。
+pub const BRANCH_B_POLL_MS: u64 = 200;
+
+/// 唤醒分支。实测前默认 B（轮询一定成立，A 是优化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeBranch {
+    /// INT 脉冲可唤醒 light/deep sleep。
+    AIntWake,
+    /// INT 不可用：定时轮询 + 外接按键唤醒深睡。
+    /// external_button_gpio 必须是 RTC GPIO（0~21）且非 strapping
+    /// （避开 0/3/45/46，推荐 P2 上的 6/7/9/14）。
+    BTimerPoll { external_button_gpio: Option<i32> },
+}
+
+impl Default for WakeBranch {
+    fn default() -> Self {
+        WakeBranch::BTimerPoll {
+            external_button_gpio: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderAction {
+    /// 继续阅读/轮询。
+    StayAwake,
+    /// 进 light sleep（屏保持画面）。
+    EnterLightSleep,
+    /// 关背光、存书签、进 deep sleep。
+    EnterDeepSleep,
+}
+
+/// 空闲计时状态机。只做判定，不直接入睡——入睡前的主流程
+/// （存书签、关背光、确认 INT 回高）由 main 编排。
+#[derive(Debug)]
+pub struct IdleTracker {
+    last_activity_secs: u64,
+}
+
+impl IdleTracker {
+    pub fn new(now_secs: u64) -> Self {
+        Self {
+            last_activity_secs: now_secs,
+        }
+    }
+
+    /// 翻页/触摸/按键时调用，重置空闲计时。
+    pub fn note_activity(&mut self, now_secs: u64) {
+        self.last_activity_secs = now_secs;
+    }
+
+    pub fn tick(&self, now_secs: u64) -> ReaderAction {
+        let idle = now_secs.saturating_sub(self.last_activity_secs);
+        if idle >= DEEP_SLEEP_AFTER_SECS {
+            ReaderAction::EnterDeepSleep
+        } else if idle >= LIGHT_SLEEP_AFTER_SECS {
+            ReaderAction::EnterLightSleep
+        } else {
+            ReaderAction::StayAwake
+        }
+    }
+}
+
+/// DFS 配置：CPU 80~160MHz 动态调频（方案书 §3.1）。
+/// light_sleep_enable=false：自动 light sleep 会和手动状态机
+/// 打架（背光/INT 时序不可控），睡眠时机由状态机显式决定。
+pub fn configure_pm() -> Result<()> {
+    let mut config: sys::esp_pm_config_t = unsafe { core::mem::zeroed() };
+    config.max_freq_mhz = 160;
+    config.min_freq_mhz = 80;
+    config.light_sleep_enable = false;
+    unsafe {
+        check(sys::esp_pm_configure(
+            &config as *const _ as *const core::ffi::c_void,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeCause {
+    Timer,
+    TouchInt,
+    ExternalButton,
+    Other(u32),
+}
+
+/// 进 light sleep，唤醒后返回原因。屏保持 GRAM 画面，
+/// 背光靠 LEDC RC_FAST_CLK + KEEP_ALIVE 维持（见 backlight）。
+///
+/// 调用方入睡前必须：确认 INT 回高（分支 A）、刷完当前帧。
+/// 本函数在 INT 为低时直接返回 TouchInt 不入睡，避免立即唤醒空转。
+pub fn enter_light_sleep(branch: WakeBranch) -> Result<WakeCause> {
+    unsafe {
+        // 清掉之前可能残留的唤醒源配置，避免串话。
+        check(sys::esp_sleep_disable_wakeup_source(
+            sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL,
+        ))?;
+
+        match branch {
+            WakeBranch::AIntWake => {
+                if sys::gpio_get_level(board::TOUCH_INT) == 0 {
+                    log::debug!("light sleep skipped: INT still low");
+                    return Ok(WakeCause::TouchInt);
+                }
+                // GPIO wakeup（仅 light sleep）：INT 低电平唤醒。
+                // INT 是负脉冲，脉冲宽度是否够触发电平判定待实测；
+                // 不够就退回分支 B 定时轮询。
+                check(sys::gpio_wakeup_enable(
+                    board::TOUCH_INT,
+                    sys::gpio_int_type_t_GPIO_INTR_LOW_LEVEL,
+                ))?;
+                check(sys::esp_sleep_enable_gpio_wakeup())?;
+            }
+            WakeBranch::BTimerPoll { .. } => {
+                check(sys::esp_sleep_enable_timer_wakeup(BRANCH_B_POLL_MS * 1000))?;
+            }
+        }
+
+        log::info!("entering light sleep ({branch:?})");
+        check(sys::esp_light_sleep_start())?;
+        let cause = wake_cause();
+        log::info!("woke from light sleep: {cause:?}");
+
+        // 唤醒后解除 GPIO wakeup 与 RTC hold，引脚交还普通 GPIO。
+        let _ = sys::gpio_wakeup_disable(board::TOUCH_INT);
+        restore_pins_after_wake();
+        Ok(cause)
+    }
+}
+
+/// 进 deep sleep（不返回，唤醒即重启走 main 初始化路径）。
+///
+/// 调用方入睡前必须：存书签（commit）、关背光。
+/// 本函数负责：唤醒源配置（EXT1 ANY_LOW）、上拉保持、
+/// BOOT 唤醒拒绝检查。不发 Sleep In、不进 Deep Standby（见模块头）。
+pub fn enter_deep_sleep(branch: WakeBranch) -> Result<core::convert::Infallible> {
+    let mask: u64 = match branch {
+        WakeBranch::AIntWake => 1u64 << board::TOUCH_INT,
+        WakeBranch::BTimerPoll {
+            external_button_gpio: Some(gpio),
+        } => {
+            if gpio < 0 || gpio > board::RTC_GPIO_MAX {
+                log::error!("external wake button GPIO{gpio} is not an RTC GPIO");
+                return Err(sys::EspError::from(sys::ESP_ERR_INVALID_ARG));
+            }
+            1u64 << gpio
+        }
+        WakeBranch::BTimerPoll {
+            external_button_gpio: None,
+        } => {
+            // 无唤醒源的深睡等于关机（只能拔线/RESET 恢复）。
+            // 明确拒绝，避免误入后以为固件死了。
+            log::error!("deep sleep refused: branch B without external wake button");
+            return Err(sys::EspError::from(sys::ESP_ERR_INVALID_STATE));
+        }
+    };
+
+    // 硬约束：深睡不用 BOOT 唤醒（按住唤醒可能进下载模式）。
+    if mask & (1u64 << board::BOOT_BUTTON) != 0 {
+        log::error!("deep sleep refused: BOOT wakeup is forbidden");
+        return Err(sys::EspError::from(sys::ESP_ERR_INVALID_ARG));
+    }
+
+    unsafe {
+        check(sys::esp_sleep_disable_wakeup_source(
+            sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL,
+        ))?;
+
+        // 唤醒脚内部上拉 + RTC_PERIPH 保持上电，深睡期间上拉不丢。
+        let mut pins = mask;
+        while pins != 0 {
+            let gpio = pins.trailing_zeros() as i32;
+            check(sys::rtc_gpio_pullup_en(gpio))?;
+            check(sys::rtc_gpio_pulldown_dis(gpio))?;
+            pins &= pins - 1;
+        }
+        check(sys::esp_sleep_pd_config(
+            sys::esp_sleep_pd_domain_t_ESP_PD_DOMAIN_RTC_PERIPH,
+            sys::esp_sleep_pd_option_t_ESP_PD_OPTION_ON,
+        ))?;
+
+        check(sys::esp_sleep_enable_ext1_wakeup_io(
+            mask,
+            sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
+        ))?;
+
+        log::info!("entering deep sleep, wake mask {mask:#x} ({branch:?})");
+        // 日志刷完再睡，否则最后一行可能丢在 UART 缓冲里。
+        sys::esp_deep_sleep_start();
+    }
+}
+
+/// 唤醒后把 INT 引脚从 RTC IO 交还普通 GPIO。
+/// deep sleep 唤醒走重启路径时 IDF 已复位引脚状态，调用也无害；
+/// light sleep 唤醒后必须调用（hold 不解除引脚电平会被锁死）。
+pub fn restore_pins_after_wake() {
+    unsafe {
+        let _ = sys::rtc_gpio_hold_dis(board::TOUCH_INT);
+        let _ = sys::rtc_gpio_deinit(board::TOUCH_INT);
+    }
+}
+
+fn wake_cause() -> WakeCause {
+    let cause = unsafe { sys::esp_sleep_get_wakeup_cause() };
+    match cause {
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER => WakeCause::Timer,
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_GPIO => WakeCause::TouchInt,
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_EXT1 => {
+            let status = unsafe { sys::esp_sleep_get_ext1_wakeup_status() };
+            if status & (1u64 << board::TOUCH_INT) != 0 {
+                WakeCause::TouchInt
+            } else {
+                WakeCause::ExternalButton
+            }
+        }
+        other => WakeCause::Other(other as u32),
+    }
+}

@@ -1,0 +1,9 @@
+# Rust / ESP-IDF 构建产物，不要入库
+/target
+/.embuild
+# Cargo.lock 入库：固件要可复现构建，不要 ignore
+sdkconfig
+sdkconfig.old
+# IDF component manager 生成的锁文件（构建时在工作区根生成）
+components_*.lock
+managed_components/

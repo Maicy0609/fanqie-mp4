@@ -1,0 +1,5 @@
+# Xtensa 工具链由 espup 安装（rustup 的 esp channel），不是官方 stable。
+# 安装：cargo install espup && espup install --targets esp32s3
+# espup 会在 ~/export-esp.sh 里写 LIBCLANG_PATH 等环境变量，构建前 source 它。
+[toolchain]
+channel = "esp"

@@ -1,0 +1,60 @@
+#
+# fanqie-mp4 sdkconfig.defaults — JC3248W535C_I_Y
+# ESP32-S3 / 16MB Flash / 8MB Octal PSRAM / AXS15231B QSPI 320x480
+# 依据：方案书 §4（引脚）、§5（软件设计）。未上板验证，见 README。
+#
+
+# --- 主任务栈：Rust + 自绘渲染比 C 默认 3KB 吃栈 ---
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
+
+# --- CPU 频率：阅读场景 80~160MHz（方案书 §3.1/§5.3）---
+# 上电默认 160MHz；运行期 DFS 降到 80MHz 由 power 模块的 PM 配置负责，
+# 不要在这里钉死 80MHz，翻页整帧传输和解码需要突发算力。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160
+
+# --- 电源管理 / light sleep（方案书 §5.3）---
+# PM 打开后 esp_pm_configure 才能设 min/max 频率与自动 light sleep；
+# tickless idle 是自动 light sleep 的前提。手动 esp_light_sleep_start
+# 不依赖这两项，但状态机两种路径都要，先打开。
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+
+# --- Flash 16MB + 自定义分区表 ---
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# TODO(上板核对): Flash SPI 模式/速度未在方案书中核实，先用 IDF 默认，
+# 不要凭经验改 QIO/80MHz；到货看模块丝印或厂家 demo 的 sdkconfig 再定。
+
+# --- PSRAM 8MB Octal（帧缓冲 320x480x2B=307200B 放这里，§5.2）---
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# 小分配留在内部 SRAM，大块（帧缓冲）才进 PSRAM；16KB 阈值是阅读器
+# 场景的保守值，实测内部 SRAM 紧张时再调。
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+# PSRAM 找不到就应该报错停机，不要静默降级成无帧缓冲还继续跑。
+# CONFIG_SPIRAM_IGNORE_NOTFOUND is not set
+
+# --- 不用的无线：阅读器离线，关掉省电省 Flash ---
+# CONFIG_BT_ENABLED is not set
+# Wi-Fi 组件本身由 esp-idf-svc 依赖链带入、默认不初始化就不耗电；
+# 不要在这里写不存在的 CONFIG_ESP_WIFI_ENABLED=n 之类符号。
+
+# --- TF 卡 FAT：中文书名需要长文件名 ---
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+# TODO(上板核对): FAT 代码页（中文文件名 GBK=936）与实际卡的格式化
+# 方式一起验证后再开 CONFIG_FATFS_CODEPAGE_936，避免符号名对不上
+# 被静默忽略还以为生效了。
+
+# --- 日志 ---
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+# 控制台默认 UART0（P1 排针 GPIO43/44，方案书 §4）。
+# 板上 Type-C 是原生 USB；USB-Serial-JTAG 控制台与将来的 TinyUSB MSC
+# 共用 PHY（§5.5），第一版不切控制台，避免和烧录窗口互相打架。

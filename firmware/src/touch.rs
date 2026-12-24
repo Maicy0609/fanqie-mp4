@@ -1,0 +1,184 @@
+//! 触摸：AXS15231B 内置 TP，I2C 0x3B 轮询 + GPIO3 INT（方案书 §4/§5.3）。
+//!
+//! - 坐标走官方组件的 esp_lcd_touch 接口轮询读取
+//!   （esp_lcd_touch_read_data + get_data），寄存器协议不自己猜；
+//! - INT 归本模块自己管（下降沿中断计数），**不交给 esp_lcd_touch
+//!   驱动**（int_gpio_num = -1）：驱动的 ISR 与睡眠 EXT1/GPIO wakeup
+//!   配置会互相打架，唤醒路径必须由 power 模块独占配置；
+//! - INT 行为：空闲高、触摸时重复负脉冲（约 20~30 次/按压），
+//!   内部上拉、下降沿计数。不要用低电平判定「正在触摸」——
+//!   脉冲间隙电平是高的；「有触摸」以 I2C 读到的点为准，
+//!   INT 只作「该去读一次了 / 该唤醒了」的边沿信号；
+//! - INT 是否真接通（R17 贴装）、Sleep In 后是否还发脉冲、
+//!   能否唤醒睡眠，全部待实测（方案书 §7 验收第 3 项），
+//!   状态机因此分 A/B 两支，见 power 模块。轮询路径在两支下都成立。
+//!
+//! I2C 用 IDF 新版 master 驱动（i2c_new_master_bus），与
+//! esp_lcd_new_panel_io_i2c 的 bus handle 配套；不要混用旧版
+//! i2c_driver_install（legacy 驱动的 port 号不是 bus handle）。
+//!
+//! TODO(构建后对表): io_config 手填值与组件头文件
+//! ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX 宏展开逐项核对
+//! （dev_addr / control_phase_bytes / lcd_cmd_bits /
+//! disable_control_phase），宏是 C 预处理器展开，bindgen 翻不了。
+
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use esp_idf_svc::hal::gpio::{InterruptType, PinDriver, Pull};
+use esp_idf_svc::sys;
+
+use crate::board;
+use crate::util::{check, Result};
+
+/// I2C 时钟：组件示例用 400kHz（CONFIG_EX(400000)）。
+const I2C_FREQ_HZ: u32 = 400_000;
+
+/// INT 下降沿累计计数（ISR 里只做原子加一，不碰 I2C/日志）。
+static INT_EDGE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub x: u16,
+    pub y: u16,
+    pub strength: u16,
+}
+
+pub struct Touch<'d> {
+    bus: sys::i2c_master_bus_handle_t,
+    io: sys::esp_lcd_panel_io_handle_t,
+    tp: sys::esp_lcd_touch_handle_t,
+    /// INT 引脚驱动，持有它中断才有效。引脚类型由调用方传入
+    /// （peripherals.pins.gpio3），用 AnyInputPin 擦除具体类型。
+    _int_pin: PinDriver<'d, esp_idf_svc::hal::gpio::AnyInputPin, esp_idf_svc::hal::gpio::Input>,
+    last_seen_edges: u32,
+}
+
+impl<'d> Touch<'d> {
+    pub fn new(int_pin: esp_idf_svc::hal::gpio::AnyInputPin) -> Result<Self> {
+        // --- INT：输入 + 内部上拉 + 下降沿中断计数 ---
+        let mut pin = PinDriver::input(int_pin)?;
+        pin.set_pull(Pull::Up)?;
+        pin.set_interrupt_type(InterruptType::NegEdge)?;
+        // SAFETY: 回调只做原子计数，无捕获、无阻塞，ISR 安全。
+        unsafe {
+            pin.subscribe(|| {
+                INT_EDGE_COUNT.fetch_add(1, Ordering::Relaxed);
+            })?;
+        }
+        pin.enable_interrupt()?;
+
+        unsafe {
+            // --- I2C master bus（SDA=4 / SCL=8，注意原理图网名标反，
+            //     以 board 常量为准）---
+            let mut bus_config: sys::i2c_master_bus_config_t = core::mem::zeroed();
+            bus_config.i2c_port = -1; // 自动选空闲 port
+            bus_config.sda_io_num = board::TOUCH_SDA;
+            bus_config.scl_io_num = board::TOUCH_SCL;
+            bus_config.clk_source = sys::i2c_clock_source_t_I2C_CLK_SRC_DEFAULT;
+            bus_config.glitch_ignore_cnt = 7;
+            bus_config.flags.set_enable_internal_pullup(1);
+
+            let mut bus: sys::i2c_master_bus_handle_t = ptr::null_mut();
+            check(sys::i2c_new_master_bus(&bus_config, &mut bus))?;
+
+            // --- Panel IO（等价 ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX
+            //     展开，TODO 与组件头文件对表）---
+            let mut io_config: sys::esp_lcd_panel_io_i2c_config_t = core::mem::zeroed();
+            io_config.dev_addr = board::TOUCH_I2C_ADDR as u32;
+            io_config.control_phase_bytes = 1;
+            io_config.dc_bit_offset = 0;
+            io_config.lcd_cmd_bits = 8;
+            io_config.lcd_param_bits = 8;
+            io_config.scl_speed_hz = I2C_FREQ_HZ;
+            io_config.trans_queue_depth = 1;
+            io_config.flags.set_disable_control_phase(1);
+
+            let mut io: sys::esp_lcd_panel_io_handle_t = ptr::null_mut();
+            check(sys::esp_lcd_new_panel_io_i2c(bus, &io_config, &mut io))?;
+
+            // --- Touch 驱动：INT/RST 都不交给驱动（见模块头）---
+            let mut tp_config: sys::esp_lcd_touch_config_t = core::mem::zeroed();
+            tp_config.x_max = board::LCD_WIDTH;
+            tp_config.y_max = board::LCD_HEIGHT;
+            tp_config.rst_gpio_num = -1; // RST 与 EN 同网
+            tp_config.int_gpio_num = -1; // INT 由本模块/power 独占
+                                         // levels/flags 全 0：reset 低有效、interrupt 低有效、
+                                         // 不 swap/mirror。180° 软件旋转时同步改 mirror 并变换坐标。
+            let mut tp: sys::esp_lcd_touch_handle_t = ptr::null_mut();
+            check(sys::esp_lcd_touch_new_i2c_axs15231b(
+                io, &tp_config, &mut tp,
+            ))?;
+
+            log::info!(
+                "touch: I2C addr {:#04x} SDA={} SCL={} {}kHz, INT GPIO{} neg-edge",
+                board::TOUCH_I2C_ADDR,
+                board::TOUCH_SDA,
+                board::TOUCH_SCL,
+                I2C_FREQ_HZ / 1000,
+                board::TOUCH_INT
+            );
+            Ok(Self {
+                bus,
+                io,
+                tp,
+                _int_pin: pin,
+                last_seen_edges: INT_EDGE_COUNT.load(Ordering::Relaxed),
+            })
+        }
+    }
+
+    /// INT 自上次调用以来是否有新下降沿（触摸脉冲到达）。
+    /// 注意一次按压有 20~30 个脉冲，这个信号只说明「该读 I2C 了」。
+    pub fn int_edge_pending(&mut self) -> bool {
+        let now = INT_EDGE_COUNT.load(Ordering::Relaxed);
+        let pending = now != self.last_seen_edges;
+        self.last_seen_edges = now;
+        pending
+    }
+
+    pub fn int_edge_count(&self) -> u32 {
+        INT_EDGE_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// 轮询读一个触摸点。无触摸返回 Ok(None)。
+    /// 分支 B（INT 不可用）时事件循环按 200ms 间隔调这个。
+    pub fn poll(&mut self) -> Result<Option<TouchPoint>> {
+        unsafe {
+            check(sys::esp_lcd_touch_read_data(self.tp))?;
+            let mut points: [sys::esp_lcd_touch_point_data_t; 1] = core::mem::zeroed();
+            let mut count: u8 = 0;
+            check(sys::esp_lcd_touch_get_data(
+                self.tp,
+                points.as_mut_ptr(),
+                &mut count,
+                1,
+            ))?;
+            if count == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(TouchPoint {
+                    x: points[0].x,
+                    y: points[0].y,
+                    strength: points[0].strength,
+                }))
+            }
+        }
+    }
+
+    /// INT 当前电平是否为高（入睡前检查：低电平会立即唤醒，
+    /// 方案书 §5.3 分支 A 第 3 条）。
+    pub fn int_is_high(&self) -> bool {
+        unsafe { sys::gpio_get_level(board::TOUCH_INT) == 1 }
+    }
+}
+
+impl Drop for Touch<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = sys::esp_lcd_touch_del(self.tp);
+            let _ = sys::esp_lcd_panel_io_del(self.io);
+            let _ = sys::i2c_del_master_bus(self.bus);
+        }
+    }
+}

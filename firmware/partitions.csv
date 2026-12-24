@@ -1,0 +1,12 @@
+# fanqie-mp4 分区表 — 16MB Flash（JC3248W535C_I_Y）
+# 格式：Name, Type, SubType, Offset, Size, Flags
+# app 分区偏移必须 64KB 对齐；nvs 24KB 是 IDF 默认量级，
+# 书签单个 u64 每翻页写一次的磨损账按 24KB 算过（方案书 §5.4）。
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x6000,
+otadata,    data, ota,      0xf000,   0x2000,
+phy_init,   data, phy,      0x11000,  0x1000,
+factory,    app,  factory,  0x20000,  0x800000,
+# assets 预留给内置字库/静态资源（暂未挂载、未格式化，固件不写它）。
+# 书和字库主存储在 TF 卡（方案书 §5.5），不要把书签写进这里或 TF。
+assets,     data, spiffs,   0x820000, 0x7e0000,

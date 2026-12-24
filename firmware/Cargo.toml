@@ -1,0 +1,62 @@
+# fanqie-mp4 firmware — JC3248W535C_I_Y (ESP32-S3) 番茄小说阅读器
+#
+# 技术栈（方案书 §5.1）：esp-idf-svc 0.54.2（锁定）+ ESP-IDF >= 5.3
+# + 官方 C 组件 espressif/esp_lcd_axs15231b v2.1.1~1。不用 LVGL，自绘界面。
+#
+# extra_components 写法来源（借用配置结构，非代码）：
+#   esp-idf-sys BUILD-OPTIONS.md
+#   https://docs.rs/crate/esp-idf-sys/latest/source/BUILD-OPTIONS.md
+# AXS15231B 组件用法来源：
+#   https://components.espressif.com/components/espressif/esp_lcd_axs15231b/versions/2.1.1~1/readme
+
+[package]
+name = "fanqie-mp4-firmware"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+description = "Fanqie novel reader firmware for JC3248W535C_I_Y (ESP32-S3, AXS15231B QSPI)"
+
+# 本 crate 是独立的 xtensa 目标工程，不要被上层 workspace 吞掉。
+[workspace]
+
+[[bin]]
+name = "fanqie-mp4-firmware"
+harness = false
+
+[profile.release]
+opt-level = "s"
+debug = true # 符号不进 Flash，方便 espflash / addr2line 定位 panic
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+debug = true
+opt-level = 1
+
+[dependencies]
+log = "0.4"
+# UI 精简路线：embedded-graphics 自绘，不用 LVGL（Maicy 2026-12-24 定）。
+# FrameBuffer 实现其 DrawTarget，页面直接往帧缓冲画。
+embedded-graphics = "0.8"
+# 锁定 0.54.2：方案书 §5.1 指定版本。esp-idf-hal / esp-idf-sys 经
+# esp_idf_svc::hal / esp_idf_svc::sys 重导出，不再单独声明，避免版本漂移。
+esp-idf-svc = { version = "=0.54.2", features = ["std", "native"] }
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+# ESP-IDF 版本：AXS15231B 组件要求 IDF >= 5.3；esp-idf-sys 当前默认
+# 固定 v5.5.5（方案书 §5.1），这里显式钉住，保证可复现。
+esp_idf_version = "v5.5.5"
+esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
+
+# 官方 AXS15231B LCD/触摸组件，经 IDF component manager 拉取。
+# bindings_header 必须配：remote_component 不配 header 就不生成 bindings。
+# 故意不设 bindings_module：bindings 并入 esp-idf-sys 根模块，与 IDF 自带
+# esp_lcd_* 类型同源；单独 module 会对 esp_lcd_panel_interface.h 等公共头
+# 重复生成一套类型，FFI 传参时类型对不上（方案书 §5.1 已知坑）。
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_lcd_axs15231b", version = "2.1.1~1" }
+bindings_header = "bindings.h"

@@ -1,0 +1,24 @@
+# esp-idf-svc std 路线标准配置。
+# 参考：https://github.com/ivmarkov/rust-esp32-std-demo （.cargo/config.toml 结构）
+
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+# ldproxy 把 rustc 的链接请求转给 ESP-IDF 的 Xtensa GCC 链接器并注入 IDF 库。
+linker = "ldproxy"
+# cargo run = 烧录 + 串口监视。分区表必须显式传，否则 espflash 用默认表，
+# NVS / app 偏移会和 sdkconfig 里的 partitions.csv 对不上。
+runner = "espflash flash --monitor --chip esp32s3 --flash-size 16mb --partition-table partitions.csv"
+# ESP-IDF >= 5.0 的 time_t 是 64 位，libc crate 靠这个 cfg 对齐。
+# 注意：若改用 picolibc（CONFIG_LIBC_PICOLIBC=y，IDF 6.0 默认）还要加
+# --cfg espidf_picolibc；本工程 IDF v5.5.5 + newlib，不要加。
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+# Xtensa 目标没有预编译 std，必须从源码构建。
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v5.5.5"
