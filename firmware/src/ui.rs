@@ -623,8 +623,10 @@ pub fn update_tap_at(x: u16, y: u16) -> Option<UpdateTap> {
 // ---- 搜索屏（拼音输入法 + 英文键盘）几何 ----
 //
 // 顶栏 → 关键词框（左）+「英文上屏」键（右）→ 拼音
-// 候选栏（上页/5 候选大键/下页）→ 英文键盘（自定义
-// 区域，比标准键盘区上移给候选栏让位，键高仍 ≥48）。
+// 候选栏（上页/5 候选大键/下页）→ 英文键盘。输入法
+// 总高 ≤ 半屏 240px（Maicy 2026-12-25）：候选栏 38px
+// (y=240) + 间隙 4px + 键盘 192px (y=282..474) + 贴底
+// 边距 6px = 240px；关键词框在上半屏不被遮挡。
 // 字母进拼音缓冲点候选上屏；「英文上屏」把缓冲原样
 // 上屏（英文/拼音片段关键词）；确认键 = 开始搜索，
 // 缓冲未上屏时拼在关键词尾一起搜。
@@ -641,23 +643,23 @@ pub fn search_english_rect() -> Rect {
 }
 /// 候选栏区域。
 pub fn search_candidate_bar_rect() -> Rect {
-    Rect::new(8, 102, board::LCD_WIDTH - 16, 62)
+    Rect::new(8, 240, board::LCD_WIDTH - 16, 38)
 }
 /// 候选栏翻页键：0=上页，1=下页。
 pub fn search_candidate_page_rect(index: usize) -> Rect {
     if index == 0 {
-        Rect::new(8, 102, 40, 62)
+        Rect::new(8, 240, 40, 38)
     } else {
-        Rect::new(272, 102, 40, 62)
+        Rect::new(272, 240, 40, 38)
     }
 }
-/// 第 `index` 个候选字大键（40×62）。
+/// 第 `index` 个候选字大键（40×38）。
 pub fn search_candidate_rect(index: usize) -> Rect {
-    Rect::new(52 + index as u16 * 44, 102, 40, 62)
+    Rect::new(52 + index as u16 * 44, 240, 40, 38)
 }
-/// 搜索屏键盘区域（键高约 53px ≥ 48 下限）。
+/// 搜索屏键盘区域（与标准键盘区一致，键高 36px，半屏约束）。
 pub fn search_keyboard_area() -> Rect {
-    Rect::new(6, 172, 308, 302)
+    Rect::new(6, 282, 308, 192)
 }
 
 /// 搜索屏一次点按的语义（键盘键走 TextKey）。

@@ -1277,7 +1277,7 @@ impl Display {
         if ime.is_empty() {
             let hint = error.unwrap_or("打拼音点字上屏 · 英文点右上「英文上屏」");
             let hint = self.truncate(hint, 14, i32::from(bar.w) - 24);
-            self.draw_centered(&hint, i32::from(bar.y) + 39, 14, MUTED);
+            self.draw_centered(&hint, i32::from(bar.y) + 25, 14, MUTED);
         } else {
             for (index, label) in ["上页", "下页"].iter().enumerate() {
                 let rect = crate::ui::search_candidate_page_rect(index);
@@ -1296,22 +1296,19 @@ impl Display {
                     BORDER,
                 );
                 let color = if enabled { INK } else { MUTED };
-                // 两字竖排，40px 宽放得下。
-                for (i, ch) in label.chars().enumerate() {
-                    let s = ch.to_string();
-                    let tw = self.fonts.text_width(&s, 15);
-                    self.fonts.draw_text(
-                        &mut self.framebuffer,
-                        &s,
-                        i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-                        i32::from(rect.y) + 26 + i as i32 * 20,
-                        15,
-                        color,
-                    );
-                }
+                // 候选栏压矮到 38px 后两字横排（15px×2 放得下 40px 宽）。
+                let tw = self.fonts.text_width(label, 15);
+                self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    label,
+                    i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
+                    i32::from(rect.y) + 25,
+                    15,
+                    color,
+                );
             }
             if ime.candidates().is_empty() {
-                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 39, 14, ACCENT);
+                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 25, 14, ACCENT);
             }
             for (index, candidate) in ime.candidates().iter().enumerate() {
                 let rect = crate::ui::search_candidate_rect(index);
@@ -1325,19 +1322,19 @@ impl Display {
                     BORDER,
                 );
                 let s = candidate.ch.to_string();
-                let tw = self.fonts.text_width(&s, 26);
+                let tw = self.fonts.text_width(&s, 24);
                 self.fonts.draw_text(
                     &mut self.framebuffer,
                     &s,
                     i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-                    i32::from(rect.y) + 42,
-                    26,
+                    i32::from(rect.y) + 29,
+                    24,
                     INK,
                 );
             }
         }
 
-        // 英文键盘（搜索屏自定义区域，键高约 53px）。
+        // 英文键盘（半屏约束，键高 36px）。
         for key in input.layout(crate::ui::search_keyboard_area()) {
             let (bg, fg, border) = match key.kind {
                 KeyKind::Normal => (SURFACE, INK, BORDER),

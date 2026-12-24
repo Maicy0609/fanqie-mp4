@@ -834,7 +834,7 @@ fn draw_centered_at(
 // ---- Wi-Fi / 英文键盘屏（reader-core 逻辑与几何） -------------------
 //
 // 状态机与全部几何来自 reader_core::wifi / reader_core::keyboard，
-// sim 只绘制：列表行高 56px、扫描/底部按钮高 56px、键盘键高 52px
+// sim 只绘制：列表行高 56px、扫描/底部按钮高 56px、键盘键高 36px（半屏约束）
 // （字母键宽 29px，320 宽下 10 列的取舍见 docs/ui.md「英文键盘」）。
 // 扫描策略在状态机里：不自动扫描、手动扫一次、扫完关射频、
 // 单次上限默认 30 秒（设置可改）、扫描中可取消。绘制时把射频
@@ -1506,8 +1506,9 @@ mod tests {
 
     #[test]
     fn wifi_and_keyboard_geometry_from_reader_core_meets_minimums() {
-        // 几何单一出处在 reader-core：键高 >=48、列表行高 >=56，
-        // sim 绘制与固件命中共用同一套数。
+        // 几何单一出处在 reader-core：键盘半屏约束键高 36、
+        // 键盘区 <=240、列表行高 >=56，sim 与固件共用同一套数。
+        assert!(keyboard_area().h <= 240, "键盘区不得超过半屏");
         let input = TextInput::password("");
         for page in [
             KeyboardPage::Letters,
@@ -1526,7 +1527,11 @@ mod tests {
                 }
             }
             for key in input.layout(keyboard_area()) {
-                assert!(i32::from(key.rect.h) >= MIN_TAP_H, "{} 键太矮", key.label);
+                assert!(
+                    key.rect.h >= reader_core::keyboard::KEY_HEIGHT_PX,
+                    "{} 键太矮",
+                    key.label
+                );
                 assert!(key.rect.right() <= WIDTH as u16);
                 assert!(key.rect.bottom() <= HEIGHT as u16);
             }

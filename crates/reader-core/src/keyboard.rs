@@ -17,7 +17,10 @@
 //! - 间隙拉到规范的 6px：键宽只剩 25px，误触更严重。
 //! - 横屏：整机是竖屏阅读器，键盘横过来与握持/阅读方向冲突。
 //!
-//! 因此接受 29px 键宽，用键高补偿：每键高 52px（≥48px 硬指标），
+//! 因此接受 29px 键宽。键高原取 52px，2026-12-25 Maicy 要求输入法
+//! 最多占屏幕一半（≤240px），键高降到 36px、行距 3px，键盘区
+//! 192px；拼音候选栏 38px + 间隙 4px，合计 234px（加贴底边距
+//! 6px 正好半屏）。大控件原则让位于半屏约束，docs/ui.md 已登记。
 //! 触摸落点在垂直方向容错大；间隙 2px 是死区，点进间隙不输入、
 //! 不会误出相邻字符。`asdf` 行只有 9 键，拉伸到 32~33px 宽；
 //! Shift/退格占 1.5 个键位宽（44px），空格/确认更宽。数字排常驻
@@ -36,13 +39,13 @@ use alloc::vec::Vec;
 
 use crate::num_input::Rect;
 
-/// 键盘键高（px）。硬指标 ≥48，取 52 与数字键盘一致。
-pub const KEY_HEIGHT_PX: u16 = 52;
+/// 键盘键高（px）。半屏约束（≤240px）下取 36，见模块文档。
+pub const KEY_HEIGHT_PX: u16 = 36;
 /// 键间水平间隙（px）。10 列布局下只能给 2，理由见模块文档；
 /// 这是「按钮间距 ≥6px」规范的唯一例外，docs/ui.md 有登记。
 pub const KEY_GAP_X_PX: u16 = 2;
-/// 键间垂直间隙（px）。行数少（5 行），可以给足 4。
-pub const KEY_GAP_Y_PX: u16 = 4;
+/// 键间垂直间隙（px）。半屏约束下收紧到 3。
+pub const KEY_GAP_Y_PX: u16 = 3;
 /// 10 列行里单个字母/数字键的宽度（px），320 宽下的推导见模块文档。
 pub const LETTER_KEY_WIDTH_PX: u16 = 29;
 /// 键盘行数：数字 / qwerty / asdf / Shift+zxcv / 功能行。
@@ -53,14 +56,16 @@ pub const MAX_PASSWORD_CHARS: usize = 63;
 pub const MAX_SERVER_ADDRESS_CHARS: usize = 128;
 
 /// 键盘在 320×480 屏上的标准区域：左右边距 6px，贴底边距 6px，
-/// 高 `5*52 + 4*4 = 276px`，上方留给标题/输入框/提示行。
+/// 高 `5*36 + 4*3 = 192px`（半屏约束），上方留给标题/输入框/
+/// 提示行，输入内容不被键盘遮挡。
 pub fn keyboard_area() -> Rect {
-    Rect::new(6, 198, 308, 276)
+    Rect::new(6, 282, 308, 192)
 }
 
-/// 保持键高 ≥48px 所需的最小键盘区域高度：`5*48 + 4*4 = 256px`。
+/// 保持键高 ≥[`KEY_HEIGHT_PX`] 所需的最小键盘区域高度：
+/// `5*36 + 4*3 = 192px`。
 pub fn keyboard_min_height() -> u16 {
-    (KEYBOARD_ROWS as u16 * 48).saturating_add(KEY_GAP_Y_PX * (KEYBOARD_ROWS as u16 - 1))
+    (KEYBOARD_ROWS as u16 * KEY_HEIGHT_PX).saturating_add(KEY_GAP_Y_PX * (KEYBOARD_ROWS as u16 - 1))
 }
 
 /// 输入框上方标题行（显示 SSID /「服务器地址」等，纯显示不可点）。
@@ -584,8 +589,8 @@ fn clamp_u16(v: u32) -> u16 {
 }
 
 /// 把键盘布局进 `area`：5 行等高（余数给靠前行），行内按半键位
-/// 分宽。区域达到 [`keyboard_min_height`] 时键高 ≥48px；
-/// 标准区域 [`keyboard_area`] 下键高 52px、字母键宽 29px。
+/// 分宽。区域达到 [`keyboard_min_height`] 时键高 ≥36px；
+/// 标准区域 [`keyboard_area`] 下键高 36px、字母键宽 29px。
 pub fn layout_keyboard(area: Rect, page: KeyboardPage, shift: ShiftState) -> Vec<KeyboardKeyRect> {
     let rows = rows(page, shift);
     let area_h = u32::from(area.h);
@@ -874,7 +879,8 @@ mod tests {
     #[test]
     fn canonical_geometry_big_tall_keys() {
         let area = keyboard_area();
-        assert_eq!(area, Rect::new(6, 198, 308, 276));
+        assert_eq!(area, Rect::new(6, 282, 308, 192));
+        assert!(area.h <= 240, "键盘区不得超过半屏");
         for page in [
             KeyboardPage::Letters,
             KeyboardPage::Symbols,
@@ -883,7 +889,7 @@ mod tests {
             let keys = layout_keyboard(area, page, ShiftState::Off);
             for key in &keys {
                 assert_eq!(key.rect.h, KEY_HEIGHT_PX, "{:?}", key.label);
-                assert!(key.rect.h >= 48);
+                assert!(key.rect.h >= KEY_HEIGHT_PX);
                 assert!(key.rect.x >= area.x && key.rect.right() <= area.right());
                 assert!(key.rect.y >= area.y && key.rect.bottom() <= area.bottom());
             }
@@ -936,14 +942,14 @@ mod tests {
     }
 
     #[test]
-    fn min_height_guarantees_48px_keys_and_degenerate_area_is_safe() {
-        assert_eq!(keyboard_min_height(), 256);
+    fn min_height_guarantees_key_height_and_degenerate_area_is_safe() {
+        assert_eq!(keyboard_min_height(), 192);
         let keys = layout_keyboard(
-            Rect::new(6, 218, 308, keyboard_min_height()),
+            Rect::new(6, 282, 308, keyboard_min_height()),
             KeyboardPage::Letters,
             ShiftState::Off,
         );
-        assert!(keys.iter().all(|k| k.rect.h >= 48));
+        assert!(keys.iter().all(|k| k.rect.h >= KEY_HEIGHT_PX));
         for area in [
             Rect::new(0, 0, 0, 0),
             Rect::new(0, 0, 10, 10),
