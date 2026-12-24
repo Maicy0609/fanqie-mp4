@@ -45,9 +45,11 @@ use crate::board;
 use crate::util::{check, Result};
 
 /// 条带行数：max_transfer_sz 与之匹配（20~60 行区间内取 40）。
+#[cfg_attr(feature = "qemu", allow(dead_code))]
 pub const STRIP_ROWS: u16 = 40;
 /// SPI 像素时钟。方案书 §5.2 传输预算按 40MHz QSPI 算
 /// （整帧纯传输约 15.4ms）。
+#[cfg(not(feature = "qemu"))]
 const PCLK_HZ: u32 = 40_000_000;
 
 /// Guition 板级初始化命令表 —— **TODO 占位，当前为空**。
@@ -66,10 +68,13 @@ const PCLK_HZ: u32 = 40_000_000;
 /// static；init 表是只读常量、data 只指向 'static 字节数组，
 /// 跨线程共享只读引用安全，故手动 impl Sync（不是绕类型检查，
 /// 是把这条只读不变式写明）。
+#[cfg(not(feature = "qemu"))]
 struct InitCmds(&'static [sys::axs15231b_lcd_init_cmd_t]);
 // SAFETY: 表与 data 指向的字节数组都是 'static 只读数据，
 // 驱动只在 panel_init 期间读取，不会通过该指针写入。
+#[cfg(not(feature = "qemu"))]
 unsafe impl Sync for InitCmds {}
+#[cfg(not(feature = "qemu"))]
 static GUITION_INIT_CMDS: InitCmds = InitCmds(&[]);
 
 /// PSRAM 帧缓冲：320×480 RGB565。
@@ -163,6 +168,7 @@ impl embedded_graphics::draw_target::DrawTarget for FrameBuffer {
 }
 
 pub struct Display {
+    #[cfg(not(feature = "qemu"))]
     io: sys::esp_lcd_panel_io_handle_t,
     panel: sys::esp_lcd_panel_handle_t,
     pub framebuffer: FrameBuffer,
@@ -172,6 +178,34 @@ impl Display {
     /// 初始化 QSPI 总线 → panel IO → AXS15231B panel → 开屏。
     /// 背光不在这里开：调用方先 flush 首帧、再开背光，
     /// 避免上电闪白/闪花（深睡唤醒同理，方案书 §5.3）。
+    /// QEMU 冒烟：虚拟 RGB 面板（esp_lcd_qemu_rgb，docs/qemu.md）。
+    /// 帧缓冲与 render_* 与真机共用，flush 走同一条 draw_bitmap
+    /// 条带路径；disp_on_off 该驱动返回 NOT_SUPPORTED，见下。
+    #[cfg(feature = "qemu")]
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let config = sys::esp_lcd_rgb_qemu_config_t {
+                width: board::LCD_WIDTH as u32,
+                height: board::LCD_HEIGHT as u32,
+                bpp: sys::esp_lcd_rgb_qemu_bpp_t_RGB_QEMU_BPP_16,
+            };
+            let mut panel: sys::esp_lcd_panel_handle_t = ptr::null_mut();
+            check(sys::esp_lcd_new_rgb_qemu(&config, &mut panel))?;
+            let mut display = Self {
+                panel,
+                framebuffer: FrameBuffer::new()?,
+            };
+            display.set_display_on(true)?;
+            log::info!(
+                "display: QEMU virtual RGB panel {}x{} RGB565 (stub, not AXS15231B)",
+                board::LCD_WIDTH,
+                board::LCD_HEIGHT
+            );
+            Ok(display)
+        }
+    }
+
+    #[cfg(not(feature = "qemu"))]
     pub fn new() -> Result<Self> {
         if GUITION_INIT_CMDS.0.is_empty() {
             log::warn!(
@@ -280,33 +314,65 @@ impl Display {
 
     /// 开/关屏。**注意组件 disp_on_off 语义反转**（false=开屏），
     /// 这里取反封装，调用方按正常语义传参。见模块头坑 2。
+    // qemu 分支 return 后真机代码被 cfg 掉，clippy 看成多余 return。
+    #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
     pub fn set_display_on(&mut self, on: bool) -> Result<()> {
+        // QEMU 虚拟面板 disp_on_off 返回 ESP_ERR_NOT_SUPPORTED
+        // （组件源码实测），冒烟构建直接空操作。
+        #[cfg(feature = "qemu")]
+        {
+            let _ = on;
+            return Ok(());
+        }
+        #[cfg(not(feature = "qemu"))]
         unsafe {
             check(sys::esp_lcd_panel_disp_on_off(self.panel, !on))?;
         }
+        #[cfg(not(feature = "qemu"))]
         Ok(())
     }
 
     /// 整帧刷新：整宽条带自上而下连续发送（QSPI 唯一正确路径，
     /// 见模块头坑 3）。条带行数与 max_transfer_sz 匹配。
+    #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
     pub fn flush_full_frame(&mut self) -> Result<()> {
-        let width = board::LCD_WIDTH as i32;
-        let height = board::LCD_HEIGHT as i32;
-        let strip = STRIP_ROWS as i32;
-        let base = self.framebuffer.ptr as *const u8;
-        let row_bytes = board::LCD_WIDTH as usize * 2;
-        let mut y = 0;
-        while y < height {
-            let y_end = (y + strip).min(height);
-            let ptr = unsafe { base.add(y as usize * row_bytes) } as *const core::ffi::c_void;
+        // QEMU：draw_bitmap 的 update_content 指针由设备模型读
+        // guest 内存，PSRAM 帧缓冲读不到（实测全黑）。改拷进
+        // 组件专用帧缓冲（0x20000000）再 refresh。
+        #[cfg(feature = "qemu")]
+        {
             unsafe {
-                check(sys::esp_lcd_panel_draw_bitmap(
-                    self.panel, 0, y, width, y_end, ptr,
-                ))?;
+                let mut fb: *mut core::ffi::c_void = ptr::null_mut();
+                check(sys::esp_lcd_rgb_qemu_get_frame_buffer(self.panel, &mut fb))?;
+                ptr::copy_nonoverlapping(
+                    self.framebuffer.ptr as *const u8,
+                    fb as *mut u8,
+                    self.framebuffer.len * core::mem::size_of::<u16>(),
+                );
+                check(sys::esp_lcd_rgb_qemu_refresh(self.panel))?;
             }
-            y = y_end;
+            return Ok(());
         }
-        Ok(())
+        #[cfg(not(feature = "qemu"))]
+        {
+            let width = board::LCD_WIDTH as i32;
+            let height = board::LCD_HEIGHT as i32;
+            let strip = STRIP_ROWS as i32;
+            let base = self.framebuffer.ptr as *const u8;
+            let row_bytes = board::LCD_WIDTH as usize * 2;
+            let mut y = 0;
+            while y < height {
+                let y_end = (y + strip).min(height);
+                let ptr = unsafe { base.add(y as usize * row_bytes) } as *const core::ffi::c_void;
+                unsafe {
+                    check(sys::esp_lcd_panel_draw_bitmap(
+                        self.panel, 0, y, width, y_end, ptr,
+                    ))?;
+                }
+                y = y_end;
+            }
+            Ok(())
+        }
     }
 
     /// 占位渲染：白底 + 边框 + 中线，验证整帧路径与方向。
@@ -454,8 +520,11 @@ impl Drop for Display {
     fn drop(&mut self) {
         unsafe {
             let _ = sys::esp_lcd_panel_del(self.panel);
-            let _ = sys::esp_lcd_panel_io_del(self.io);
-            let _ = sys::spi_bus_free(sys::spi_host_device_t_SPI2_HOST);
+            #[cfg(not(feature = "qemu"))]
+            {
+                let _ = sys::esp_lcd_panel_io_del(self.io);
+                let _ = sys::spi_bus_free(sys::spi_host_device_t_SPI2_HOST);
+            }
         }
     }
 }

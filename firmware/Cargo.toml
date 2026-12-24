@@ -24,6 +24,12 @@ description = "Fanqie novel reader firmware for JC3248W535C_I_Y (ESP32-S3, AXS15
 name = "fanqie-mp4-firmware"
 harness = false
 
+[features]
+# QEMU 轻量冒烟（docs/qemu.md）：显示走 espressif/esp_lcd_qemu_rgb
+# 虚拟 RGB 面板，触摸/背光/SD/Wi-Fi 走 stub（src/qemu.rs）。
+# 默认关闭，真机路径不受影响；只在 QEMU 里开，烧真机不要带。
+qemu = []
+
 [profile.release]
 opt-level = "s"
 debug = true # 符号不进 Flash，方便 espflash / addr2line 定位 panic
@@ -70,6 +76,13 @@ esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
 # 重复生成一套类型，FFI 传参时类型对不上（方案书 §5.1 已知坑）。
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_lcd_axs15231b", version = "2.1.1~1" }
+bindings_header = "bindings.h"
+
+# QEMU 虚拟 RGB 面板驱动（docs/qemu.md）。extra_components 不能按
+# cargo feature 条件声明，所以组件常驻 IDF 构建；真机固件不调用它，
+# 链接器会 GC 掉未引用代码。bindings 同走 bindings.h 守卫宏。
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_lcd_qemu_rgb", version = "1.0.2" }
 bindings_header = "bindings.h"
 
 

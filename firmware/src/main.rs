@@ -13,6 +13,7 @@
 //! 分支 A/B（方案书 §7 验收第 3 项），实测前打开睡眠只会让
 //! 调试时板子「睡死」分不清是真睡还是崩了。
 
+#[cfg_attr(feature = "qemu", allow(dead_code))]
 mod backlight;
 // board/ui/settings 含骨架阶段先定下来的引脚表、几何常量与
 // 设置存取 API，调用方（完整 UI/状态机）尚未接入，dead_code
@@ -23,21 +24,32 @@ mod board;
 mod bookmark;
 mod display;
 mod power;
+#[cfg(feature = "qemu")]
+mod qemu;
 #[allow(dead_code)]
 mod settings;
+#[cfg_attr(feature = "qemu", allow(dead_code))]
 mod storage;
+#[cfg_attr(feature = "qemu", allow(dead_code))]
 mod touch;
 #[allow(dead_code)]
 mod ui;
 mod util;
+#[cfg_attr(feature = "qemu", allow(dead_code))]
 mod wifi;
 
 use std::time::{Duration, Instant};
 
-use esp_idf_svc::hal::gpio::{AnyInputPin, PinDriver, Pull};
+#[cfg(not(feature = "qemu"))]
+use esp_idf_svc::hal::gpio::AnyInputPin;
+use esp_idf_svc::hal::gpio::PinDriver;
+#[cfg(not(feature = "qemu"))]
+use esp_idf_svc::hal::gpio::Pull;
 use esp_idf_svc::hal::peripherals::Peripherals;
 
-use backlight::{Backlight, DEFAULT_PERCENT};
+#[cfg(not(feature = "qemu"))]
+use backlight::Backlight;
+use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::wifi::WifiState;
 
@@ -98,6 +110,13 @@ fn main() {
     let mut device_settings = settings::load();
 
     // --- TF 卡：失败降级无书模式，不阻塞开机 ---
+    // QEMU 无 SDMMC 可靠模型（docs/qemu.md）：跳过挂载走无卡降级。
+    #[cfg(feature = "qemu")]
+    let _sdcard: Option<storage::SdCard> = {
+        log::warn!("qemu: sdcard mount skipped (stub)");
+        None
+    };
+    #[cfg(not(feature = "qemu"))]
     let _sdcard = match storage::SdCard::mount() {
         Ok(card) => Some(card),
         Err(e) => {
@@ -106,11 +125,20 @@ fn main() {
         }
     };
 
+    #[cfg_attr(feature = "qemu", allow(unused_variables))]
     let peripherals = Peripherals::take().expect("peripherals already taken");
 
     // --- Wi-Fi 服务：只建状态机+读 NVS 凭据，射频懒初始化、
     // 不自动扫描（省电口径，见 wifi 模块头）。系统事件循环
     // 在这里 take 一次，clone 给 wifi 服务订阅断开事件。
+    // QEMU 无 Wi-Fi 射频模型：不构造服务，Wi-Fi 屏渲染走
+    // render_screen 的 None 分支（设置占位页）。
+    #[cfg(feature = "qemu")]
+    let mut wifi_service: Option<wifi::WifiService> = {
+        log::warn!("qemu: wifi service skipped (stub)");
+        None
+    };
+    #[cfg(not(feature = "qemu"))]
     let mut wifi_service = match esp_idf_svc::eventloop::EspSystemEventLoop::take() {
         Ok(sysloop) => Some(wifi::WifiService::new(
             peripherals.modem,
@@ -128,8 +156,13 @@ fn main() {
     // 不要拿它做深睡唤醒（power 模块已硬拒绝）。
     // esp-idf-hal 0.48：上拉在 PinDriver::input 构造时传入，
     // set_pull 已是私有方法，不能再单独调。
+    #[cfg(not(feature = "qemu"))]
     let boot_button =
         PinDriver::input(peripherals.pins.gpio0, Pull::Up).expect("BOOT button pin init failed");
+    // QEMU GPIO 只有浅模型且 GPIO0 读数恒低（实测开机即
+    // 误翻一页）：冒烟构建不读 BOOT 键，翻页靠串口注入。
+    #[cfg(feature = "qemu")]
+    let boot_button: Option<PinDriver<'_, esp_idf_svc::hal::gpio::Input>> = None;
 
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
     let mut display = match display::Display::new() {
@@ -146,6 +179,20 @@ fn main() {
         }
     };
 
+    #[cfg(feature = "qemu")]
+    let mut backlight = match qemu::QemuBacklight::new() {
+        Ok(mut bl) => {
+            if let Err(e) = bl.set_percent(DEFAULT_PERCENT) {
+                log::error!("backlight set failed: {e:?}");
+            }
+            Some(bl)
+        }
+        Err(e) => {
+            log::error!("backlight init failed: {e:?}");
+            None
+        }
+    };
+    #[cfg(not(feature = "qemu"))]
     let mut backlight = match Backlight::new() {
         Ok(mut bl) => {
             if let Err(e) = bl.set_percent(DEFAULT_PERCENT) {
@@ -160,6 +207,9 @@ fn main() {
     };
 
     // --- 触摸：INT 引脚所有权交给 touch 模块 ---
+    #[cfg(feature = "qemu")]
+    let mut touch = Some(qemu::QemuTouch::new());
+    #[cfg(not(feature = "qemu"))]
     let mut touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio3)) {
         Ok(t) => Some(t),
         Err(e) => {
@@ -287,7 +337,10 @@ fn main() {
 
         // BOOT 键下降沿 = 阅读屏下一页（其它屏不响应，
         // 避免设置/Wi-Fi 屏误触翻页改书签）。
+        #[cfg(not(feature = "qemu"))]
         let boot_low = boot_button.is_low();
+        #[cfg(feature = "qemu")]
+        let boot_low = boot_button.as_ref().map(|b| b.is_low()).unwrap_or(false);
         if boot_low && !boot_was_low && screen == Screen::Reading {
             page_turn = Some(1);
         }

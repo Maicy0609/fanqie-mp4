@@ -14,3 +14,9 @@
 #include "esp_lcd_axs15231b.h"
 
 #endif
+
+#if defined(ESP_IDF_COMP_ESPRESSIF__ESP_LCD_QEMU_RGB_ENABLED)
+
+#include "esp_lcd_qemu_rgb.h"
+
+#endif
