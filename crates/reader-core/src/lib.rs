@@ -76,6 +76,7 @@ pub mod layout;
 pub mod nav;
 pub mod num_input;
 pub mod pin;
+pub mod pinyin;
 pub mod settings;
 pub mod shelf;
 pub mod state;
@@ -102,6 +103,10 @@ pub use nav::{
 pub use num_input::{layout_keypad, Key, KeypadLayout, NumInput, NumInputOutcome, Rect};
 pub use pin::{
     LockoutState, PinCredential, PinGate, PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage,
+};
+pub use pinyin::{
+    lookup_candidates, PinyinCandidate, PinyinConfig, PinyinIme, PinyinLookup, PINYIN_CHAR_COUNT,
+    PINYIN_ENTRY_COUNT, PINYIN_SYLLABLE_COUNT,
 };
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
