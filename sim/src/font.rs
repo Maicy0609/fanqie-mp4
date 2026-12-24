@@ -1,14 +1,19 @@
 //! Text rendering for the simulator.
 //!
-//! Uses `ab_glyph` (pure Rust) to rasterize a system CJK font. If no usable
-//! font is found, falls back to hollow-box placeholder glyphs so layout and
-//! pagination can still be exercised — the fallback is reported to the user,
-//! never silent.
+//! Default: the real subsetted bitmap font (`assets/font/font{16,20,24}.bin`,
+//! GB2312, rasterized from Noto Sans CJK SC / SIL OFL 1.1 by
+//! `sim/tools/font_subset.py`), read through `reader_core::font` exactly
+//! like the firmware reads it from TF — what the sim shows is what the
+//! device can draw, missing glyphs included (counted, drawn as `□`).
+//! Requested sizes between tiers are bilinearly scaled from the nearest
+//! tier at or above the size, so layout widths stay as designed.
 //!
-//! Note: this is simulator-only. The firmware will use a subsetted bitmap
-//! font (see docs/font-subset.md); glyph metrics here only need to be close
-//! enough to validate layout.
+//! `--font <path>` switches to `ab_glyph` vector rasterization of a
+//! system CJK font (layout comparison); `--no-bitmap-font` forces that
+//! path. If neither is available, hollow-box placeholders keep layout
+//! exercisable — the fallback is reported, never silent.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
@@ -28,6 +33,12 @@ const CANDIDATES: &[(&str, u32)] = &[
 ];
 
 pub enum TextRenderer {
+    /// Subsetted bitmap tiers (16/20/24px) + missing-glyph counter.
+    Bitmap {
+        tiers: Vec<(u8, Vec<u8>)>,
+        source: String,
+        missing: Cell<usize>,
+    },
     Font {
         font: FontVec,
         source: String,
@@ -37,9 +48,22 @@ pub enum TextRenderer {
 }
 
 impl TextRenderer {
-    /// Load `explicit` font if given, else probe well-known system paths.
-    /// `index` overrides the TTC face index for the explicit font.
-    pub fn load(explicit: Option<&Path>, index: Option<u32>) -> Self {
+    /// Load `explicit` vector font if given; else the bitmap subset
+    /// from `bitmap_dir` (or the repo `assets/font`); else probe
+    /// well-known system paths. `index` overrides the TTC face index
+    /// for the explicit font. `use_bitmap=false` skips the subset.
+    pub fn load(
+        explicit: Option<&Path>,
+        index: Option<u32>,
+        bitmap_dir: Option<&Path>,
+        use_bitmap: bool,
+    ) -> Self {
+        if explicit.is_none() && use_bitmap {
+            if let Some(renderer) = Self::load_bitmap(bitmap_dir) {
+                return renderer;
+            }
+            eprintln!("warning: bitmap font assets not found — falling back to system font");
+        }
         if let Some(path) = explicit {
             match load_face(path, index.unwrap_or(0)) {
                 Some(font) => {
@@ -74,8 +98,76 @@ impl TextRenderer {
         TextRenderer::PlaceholderBoxes
     }
 
+    fn load_bitmap(bitmap_dir: Option<&Path>) -> Option<Self> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = bitmap_dir {
+            candidates.push(dir.to_path_buf());
+        }
+        if let Ok(dir) = std::env::var("FANQIE_FONT_DIR") {
+            candidates.push(PathBuf::from(dir));
+        }
+        candidates.push(PathBuf::from("assets/font"));
+        candidates.push(PathBuf::from("../assets/font"));
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors() {
+                candidates.push(ancestor.join("assets/font"));
+            }
+        }
+        for dir in candidates {
+            let mut tiers = Vec::new();
+            for px in [16u8, 20, 24] {
+                if let Ok(data) = std::fs::read(dir.join(format!("font{px}.bin"))) {
+                    if let Ok(font) = reader_core::BitmapFont::parse(&data) {
+                        if font.px() == px && font.verify_crc().is_ok() {
+                            tiers.push((px, data));
+                        }
+                    }
+                }
+            }
+            if !tiers.is_empty() {
+                let count = reader_core::BitmapFont::parse(&tiers[0].1)
+                    .map(|f| f.glyph_count())
+                    .unwrap_or(0);
+                return Some(TextRenderer::Bitmap {
+                    source: format!(
+                        "{} ({} tiers, {count} glyphs/tier)",
+                        dir.display(),
+                        tiers.len()
+                    ),
+                    tiers,
+                    missing: Cell::new(0),
+                });
+            }
+        }
+        None
+    }
+
+    /// Missing-glyph occurrences since load (bitmap renderer only).
+    pub fn missing_count(&self) -> usize {
+        match self {
+            TextRenderer::Bitmap { missing, .. } => missing.get(),
+            _ => 0,
+        }
+    }
+
+    fn bitmap_tier(&self, px: f32) -> Option<reader_core::BitmapFont<'_>> {
+        let TextRenderer::Bitmap { tiers, .. } = self else {
+            return None;
+        };
+        // Nearest tier at or above the requested size (downscale is
+        // cleaner than upscale); largest tier when above all of them.
+        let chosen = tiers
+            .iter()
+            .find(|(tier_px, _)| f32::from(*tier_px) >= px)
+            .or_else(|| tiers.last())?;
+        reader_core::BitmapFont::parse(&chosen.1).ok()
+    }
+
     pub fn describe(&self) -> String {
         match self {
+            TextRenderer::Bitmap { source, .. } => {
+                format!("font: bitmap subset {source}")
+            }
             TextRenderer::Font { source, .. } => format!("font: {source}"),
             TextRenderer::PlaceholderBoxes => {
                 "font: NONE (placeholder boxes; pass --font <path> to fix)".to_string()
@@ -86,6 +178,9 @@ impl TextRenderer {
     /// Advance width of `ch` at `px` size. CJK glyphs are full-width;
     /// the placeholder fallback assumes full-width for non-ASCII.
     pub fn advance(&self, ch: char, px: f32) -> f32 {
+        if let Some(font) = self.bitmap_tier(px) {
+            return font.advance(ch) as f32 * px / f32::from(font.px());
+        }
         match self {
             TextRenderer::Font { font, .. } => {
                 let scaled = font.as_scaled(PxScale::from(px));
@@ -110,6 +205,7 @@ impl TextRenderer {
                     px
                 }
             }
+            TextRenderer::Bitmap { .. } => px, // handled above
         }
     }
 
@@ -132,31 +228,36 @@ impl TextRenderer {
         for ch in text.chars() {
             let adv = self.advance(ch, px);
             if !ch.is_whitespace() {
-                match self {
-                    TextRenderer::Font { font, .. } if font.glyph_id(ch).0 == 0 => {
-                        // Missing glyph fallback: hollow box (□),
-                        // never the font's .notdef and never blank.
-                        draw_fallback_box(fb, pen, baseline_y, adv, px, color);
-                    }
-                    TextRenderer::Font { font, .. } => {
-                        let glyph = font.glyph_id(ch).with_scale_and_position(
-                            PxScale::from(px),
-                            ab_glyph::point(pen, baseline_y),
-                        );
-                        if let Some(outlined) = font.outline_glyph(glyph) {
-                            let bounds = outlined.px_bounds();
-                            outlined.draw(|gx, gy, coverage| {
-                                fb.blend(
-                                    bounds.min.x as i32 + gx as i32,
-                                    bounds.min.y as i32 + gy as i32,
-                                    color,
-                                    coverage,
-                                );
-                            });
+                if self.bitmap_tier(px).is_some() {
+                    self.draw_bitmap_glyph(fb, ch, pen, baseline_y, px, color);
+                } else {
+                    match self {
+                        TextRenderer::Font { font, .. } if font.glyph_id(ch).0 == 0 => {
+                            // Missing glyph fallback: hollow box (□),
+                            // never the font's .notdef and never blank.
+                            draw_fallback_box(fb, pen, baseline_y, adv, px, color);
                         }
-                    }
-                    TextRenderer::PlaceholderBoxes => {
-                        draw_fallback_box(fb, pen, baseline_y, adv, px, color);
+                        TextRenderer::Font { font, .. } => {
+                            let glyph = font.glyph_id(ch).with_scale_and_position(
+                                PxScale::from(px),
+                                ab_glyph::point(pen, baseline_y),
+                            );
+                            if let Some(outlined) = font.outline_glyph(glyph) {
+                                let bounds = outlined.px_bounds();
+                                outlined.draw(|gx, gy, coverage| {
+                                    fb.blend(
+                                        bounds.min.x as i32 + gx as i32,
+                                        bounds.min.y as i32 + gy as i32,
+                                        color,
+                                        coverage,
+                                    );
+                                });
+                            }
+                        }
+                        TextRenderer::PlaceholderBoxes => {
+                            draw_fallback_box(fb, pen, baseline_y, adv, px, color);
+                        }
+                        TextRenderer::Bitmap { .. } => {}
                     }
                 }
             }
@@ -164,6 +265,75 @@ impl TextRenderer {
         }
         pen
     }
+}
+
+impl TextRenderer {
+    /// Blit one bitmap glyph, bilinearly scaled from its tier cell to
+    /// the requested `px` cell. Cell top = baseline - 0.82*px, the
+    /// same baseline fraction the subset tool rasterized with.
+    fn draw_bitmap_glyph(
+        &self,
+        fb: &mut Framebuffer,
+        ch: char,
+        pen: f32,
+        baseline_y: f32,
+        px: f32,
+        color: Color,
+    ) {
+        let TextRenderer::Bitmap { missing, .. } = self else {
+            return;
+        };
+        let Some(font) = self.bitmap_tier(px) else {
+            return;
+        };
+        let mut counter = reader_core::MissingGlyphCounter {
+            missing_count: missing.get(),
+        };
+        let glyph = font.resolve(ch, &mut counter);
+        missing.set(counter.missing_count);
+        let Some(glyph) = glyph else {
+            draw_fallback_box(fb, pen, baseline_y, px, px, color);
+            return;
+        };
+        let tier = f32::from(font.px());
+        let top = baseline_y - px * 0.82;
+        let dest = px.ceil() as i32;
+        let max_level = f32::from(glyph.max_level());
+        for dy in 0..dest {
+            let sy = (dy as f32 + 0.5) / px * tier - 0.5;
+            for dx in 0..dest {
+                let sx = (dx as f32 + 0.5) / px * tier - 0.5;
+                let level = bilinear(&glyph, sx, sy);
+                if level > 0.0 {
+                    fb.blend(
+                        pen as i32 + dx,
+                        top as i32 + dy,
+                        color,
+                        (level / max_level).clamp(0.0, 1.0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Bilinear sample of a glyph cell at fractional source coordinates.
+fn bilinear(glyph: &reader_core::Glyph<'_>, sx: f32, sy: f32) -> f32 {
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let sample = |x: i32, y: i32| -> f32 {
+        if x < 0 || y < 0 || x >= i32::from(glyph.px) || y >= i32::from(glyph.px) {
+            0.0
+        } else {
+            f32::from(glyph.pixel(x as u8, y as u8))
+        }
+    };
+    sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
+        + sample(x0 + 1, y0) * fx * (1.0 - fy)
+        + sample(x0, y0 + 1) * (1.0 - fx) * fy
+        + sample(x0 + 1, y0 + 1) * fx * fy
 }
 
 fn load_face(path: &Path, index: u32) -> Option<FontVec> {

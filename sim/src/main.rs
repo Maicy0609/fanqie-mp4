@@ -35,6 +35,7 @@ use font::TextRenderer;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Reading,
+    Shelf,
     Catalog,
     Lock,
     Home,
@@ -65,6 +66,8 @@ struct Args {
     page: usize, // 1-based, as typed by the user
     font_path: Option<PathBuf>,
     font_index: Option<u32>,
+    bitmap_font_dir: Option<PathBuf>,
+    use_bitmap_font: bool,
     window: bool,
     locked_cooldown: bool,
     wifi_state: WifiSampleState,
@@ -81,6 +84,8 @@ fn parse_args() -> Result<Args, String> {
         page: 1,
         font_path: None,
         font_index: None,
+        bitmap_font_dir: None,
+        use_bitmap_font: true,
         window: false,
         locked_cooldown: false,
         wifi_state: WifiSampleState::List,
@@ -100,9 +105,10 @@ fn parse_args() -> Result<Args, String> {
             "--screen" => {
                 let v = iter
                     .next()
-                    .ok_or("--screen needs reading|catalog|lock|home|wifi|keyboard")?;
+                    .ok_or("--screen needs reading|shelf|catalog|lock|home|wifi|keyboard")?;
                 args.screen = match v.as_str() {
                     "reading" => Screen::Reading,
+                    "shelf" => Screen::Shelf,
                     "catalog" | "jump" => Screen::Catalog,
                     "lock" => Screen::Lock,
                     "home" => Screen::Home,
@@ -111,7 +117,7 @@ fn parse_args() -> Result<Args, String> {
                     other => {
                         return Err(format!(
                             "invalid --screen value: {other} \
-                             (reading|catalog|lock|home|wifi|keyboard)"
+                             (reading|shelf|catalog|lock|home|wifi|keyboard)"
                         ))
                     }
                 };
@@ -137,6 +143,13 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| format!("invalid --font-index value: {v}"))?,
                 );
             }
+            "--bitmap-font-dir" => {
+                args.bitmap_font_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or("--bitmap-font-dir needs a path argument")?,
+                ));
+            }
+            "--no-bitmap-font" => args.use_bitmap_font = false,
             "--window" => args.window = true,
             // Placeholder cooldown state for --screen lock: greyed
             // keypad + remaining-time countdown (docs/ui.md 锁屏冷却).
@@ -209,7 +222,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "fanqie-sim — 320x480 reader simulator\n\n\
-                     USAGE:\n  fanqie-sim [--screen reading|catalog|lock|home|wifi|keyboard] [--png <path>] [--page <n>]\n  \
+                     USAGE:\n  fanqie-sim [--screen reading|shelf|catalog|lock|home|wifi|keyboard] [--png <path>] [--page <n>]\n  \
                      fanqie-sim [--font <path>] [--font-index <n>] [--locked-cooldown]\n  \
                      fanqie-sim [--wifi-state list|scanning|connecting|connected|failed]\n  \
                      fanqie-sim [--keyboard-page letters|symbols|more] [--keyboard-shift off|once|locked]\n  \
@@ -243,7 +256,12 @@ fn main() -> ExitCode {
         }
     };
 
-    let renderer = TextRenderer::load(args.font_path.as_deref(), args.font_index);
+    let renderer = TextRenderer::load(
+        args.font_path.as_deref(),
+        args.font_index,
+        args.bitmap_font_dir.as_deref(),
+        args.use_bitmap_font,
+    );
     println!("{}", renderer.describe());
 
     let pages = layout::paginate(
@@ -266,6 +284,7 @@ fn main() -> ExitCode {
     let png_path = args.png_path.clone().unwrap_or_else(|| {
         PathBuf::from(match args.screen {
             Screen::Reading => "sim-page.png",
+            Screen::Shelf => "sim-shelf.png",
             Screen::Catalog => "sim-catalog.png",
             Screen::Lock if args.locked_cooldown => "sim-lock-cooldown.png",
             Screen::Lock => "sim-lock.png",
@@ -308,6 +327,10 @@ fn main() -> ExitCode {
                 pages.len(),
             );
             format!("reading page {}/{}", page_idx + 1, pages.len())
+        }
+        Screen::Shelf => {
+            render::render_shelf(&mut fb, &renderer, sample::SHELF_BOOKS);
+            "bookshelf screen".to_string()
         }
         Screen::Catalog => {
             render::render_catalog_jump(
@@ -393,6 +416,12 @@ fn main() -> ExitCode {
             )
         }
     };
+    if renderer.missing_count() > 0 {
+        println!(
+            "warning: {} missing glyph(s) drawn as □",
+            renderer.missing_count()
+        );
+    }
     match png::save(&fb, &png_path) {
         Ok(()) => {
             println!(

@@ -220,6 +220,63 @@ pub fn render_page(
     }
 }
 
+// ---- Bookshelf screen -------------------------------------------------
+//
+// 7 rows x 56px under the 30px top bar, 48px bottom nav (书架 active):
+// 30 + 7*56 + 48 = 470 of 480px. Each row: title (16px) + author /
+// progress (12px muted) on the right, whole row tappable (>=56px).
+
+/// Render the bookshelf: `books` are (title, author, progress).
+pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&str, &str, &str)]) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "书架");
+    for (i, (title, author, progress)) in books.iter().take(7).enumerate() {
+        let y = TOP_BAR_H + i as i32 * LIST_ROW_H;
+        if i == 0 {
+            fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, HIGHLIGHT);
+        }
+        let title = truncate_text(renderer, title, 16.0, 176.0);
+        renderer.draw_text(fb, &title, MARGIN + 6.0, y as f32 + 26.0, 16.0, INK);
+        let meta = format!("{author} · {progress}");
+        let meta = truncate_text(renderer, &meta, 12.0, 176.0);
+        renderer.draw_text(fb, &meta, MARGIN + 6.0, y as f32 + 46.0, 12.0, MUTED);
+        if i == 0 {
+            let tag = "在读";
+            let tw = renderer.text_width(tag, 12.0);
+            let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
+            fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, ACCENT);
+            renderer.draw_text(fb, tag, tag_x as f32 + 8.0, y as f32 + 32.0, 12.0, SURFACE);
+        }
+        fb.hline(0, y + LIST_ROW_H - 1, WIDTH as i32, RULE);
+    }
+    draw_bottom_nav(
+        fb,
+        renderer,
+        &[
+            NavCell {
+                label: "主屏",
+                active: false,
+            },
+            NavCell {
+                label: "书架",
+                active: true,
+            },
+            NavCell {
+                label: "目录",
+                active: false,
+            },
+            NavCell {
+                label: "阅读",
+                active: false,
+            },
+            NavCell {
+                label: "设置",
+                active: false,
+            },
+        ],
+    );
+}
+
 // ---- Catalog / chapter-jump screen with numeric keypad ----------------
 //
 // Simple numeric input only (digits + backspace + cancel/confirm) for
