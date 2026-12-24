@@ -1,0 +1,16 @@
+# Rust
+target/
+**/target/
+
+# ESP-IDF / esp-idf-sys build artifacts
+.embuild/
+sdkconfig
+sdkconfig.old
+# (sdkconfig.defaults is source and must stay tracked)
+
+# Simulator renders
+sim/*.png
+*.png.bak
+
+# Local scratch
+.DS_Store

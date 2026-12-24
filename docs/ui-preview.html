@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fanqie-mp4 UI 实现对照稿（320×480）</title>
+<!--
+  fanqie-mp4 UI 预览稿：单文件、纯 HTML/CSS、无外部资源。
+  这是固件 embedded-graphics 自绘与 sim 离屏渲染的【实现对照稿】，
+  不是最终视觉稿；浏览器排版（折行/避头尾）仅示意，真实排版以
+  crates/reader-core 为准。占位书名与正文均为本项目原创填充文本。
+  控件尺寸硬指标（Maicy 定稿）：
+    - 所有可点区域高度 >= 48px（「别指望我的手指变成 fps 训练器」）
+    - 列表行高 >= 56px
+    - 数字键盘每键 56x52px、键间距 6px
+    - 阅读翻页热区：左 106px 上一页 / 中 108px 菜单 / 右 106px 下一页
+      （左右各约屏宽 1/3，仅正文区，顶栏/底栏不参与翻页）
+    - 阅读正文 16px、行高 19px、边距 8px => 约 19 字 x 21 行
+    - 屏幕 320x480、米白底 #f7f3ea、顶栏状态 30px；电子书内底栏导航 48px
+      （主屏/书架/目录/阅读/设置），锁屏与主屏无底栏
+    - 锁屏：四位数 PIN，复用 only-number 键盘几何（同目录屏，y=260 起）；
+      默认无密码自动跳过，设置后启用；输错抖动+清空，错 3 次起冷却锁定
+      1min -> 5min -> 10min 封顶，冷却期键盘置灰+剩余时间倒计时，
+      计数/冷却存 NVS、重启不能绕过（无可靠 RTC 按累计通电时间计时）
+    - 主屏：2x2 应用方格，每格 136x136px、间距/边距 16px；第一格电子书，
+      其余占位格（2048 等）点进「敬请期待」占位页
+    - 深睡唤醒目标可设置：回阅读页（默认）/ 回锁屏
+  规范全文见 docs/ui.md。
+-->
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #e9e2d2; color: #1c1a17; padding: 28px 20px 40px;
+  }
+  header { max-width: 1420px; margin: 0 auto 22px; }
+  h1 { font-size: 22px; margin-bottom: 8px; }
+  header p { font-size: 14px; line-height: 1.7; color: #4c463c; max-width: 980px; }
+  .spec {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px;
+  }
+  .spec span {
+    background: #f7f3ea; border: 1px solid #d8cfba; border-radius: 999px;
+    padding: 6px 14px; font-size: 13px;
+  }
+  .spec b { color: #b54a32; }
+  main {
+    display: flex; flex-wrap: wrap; gap: 28px; justify-content: center;
+    max-width: 1420px; margin: 0 auto;
+  }
+  figure { width: 320px; }
+  figcaption { font-size: 13px; line-height: 1.65; color: #4c463c; margin-top: 10px; }
+  figcaption b { color: #1c1a17; }
+
+  /* ===== 屏幕本体：320x480，米白底 ===== */
+  .screen {
+    width: 320px; height: 480px; background: #f7f3ea; color: #1c1a17;
+    border: 1px solid #c9bfa5; border-radius: 8px; overflow: hidden;
+    display: flex; flex-direction: column; position: relative;
+    box-shadow: 0 6px 22px rgba(60, 50, 30, .22);
+  }
+  /* 顶栏状态 30px：左书名/屏名，右时间+电量占位（不可点，纯显示） */
+  .topbar {
+    height: 30px; flex: 0 0 30px; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 8px;
+    border-bottom: 1px solid #ddd5c2; font-size: 13px;
+  }
+  .topbar .title { font-weight: 600; white-space: nowrap; overflow: hidden; }
+  .topbar .status { color: #8a8374; font-size: 12px; white-space: nowrap; }
+  /* 底栏导航 48px：每项都是 >=48px 高的可点区域 */
+  .bottomnav {
+    height: 48px; flex: 0 0 48px; display: flex;
+    border-top: 1px solid #ddd5c2; background: #efe8d8;
+  }
+  .bottomnav a {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    font-size: 15px; color: #4c463c; text-decoration: none;
+    border-left: 1px solid #ddd5c2;
+  }
+  .bottomnav a:first-child { border-left: none; }
+  .bottomnav a.active { color: #b54a32; font-weight: 700; }
+  .bottomnav .progress {
+    flex: 2; display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: #8a8374; border-left: 1px solid #ddd5c2;
+    white-space: nowrap;
+  }
+  .body { flex: 1; position: relative; overflow: hidden; }
+
+  /* ===== 书架：列表行高 56px ===== */
+  .book-row {
+    height: 56px; display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; border-bottom: 1px solid #e6ddc9;
+  }
+  .cover {
+    width: 34px; height: 44px; flex: 0 0 34px; border-radius: 3px;
+    background: #b54a32; color: #f7f3ea; font-size: 11px; line-height: 1.25;
+    display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 2px;
+  }
+  .cover.c2 { background: #4c6455; } .cover.c3 { background: #54627e; }
+  .cover.c4 { background: #7a5c3e; } .cover.c5 { background: #6b4e71; }
+  .cover.c6 { background: #8a6d2f; } .cover.c7 { background: #71564a; }
+  .book-meta { flex: 1; min-width: 0; }
+  .book-meta .name {
+    font-size: 16px; font-weight: 600; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .book-meta .sub {
+    font-size: 12px; color: #8a8374; margin-top: 3px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .book-row .pct { font-size: 13px; color: #b54a32; font-weight: 600; }
+
+  /* ===== 阅读：16px / 行高 19px / 边距 8px => 19 字 x 21 行 ===== */
+  .reading-text {
+    padding: 2px 8px 0; font-size: 16px; line-height: 19px;
+    height: 399px; overflow: hidden; text-align: justify;
+  }
+  .reading-text p { text-indent: 2em; margin-bottom: 19px; }
+  /* 翻页热区示意（实机不绘制）：左 106 / 中 108 / 右 106，仅正文区 */
+  .hotzone {
+    position: absolute; top: 0; height: 399px; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .hotzone span {
+    writing-mode: vertical-rl; letter-spacing: 3px;
+    font-size: 11px; padding: 10px 3px; border-radius: 999px;
+    background: rgba(247, 243, 234, .95); border: 1px dashed currentColor;
+  }
+  .hot-prev { justify-content: flex-start; padding-left: 3px; }
+  .hot-next { justify-content: flex-end; padding-right: 3px; }
+  .hot-prev { left: 0; width: 106px; color: #54627e;
+    background: rgba(84, 98, 126, .10); border-right: 1px dashed rgba(84,98,126,.55); }
+  .hot-menu { left: 106px; width: 108px; color: #8a8374; }
+  .hot-next { right: 0; width: 106px; color: #b54a32;
+    background: rgba(181, 74, 50, .10); border-left: 1px dashed rgba(181,74,50,.55); }
+  .progress-line { height: 3px; background: #ddd5c2; }
+  .progress-line i { display: block; height: 3px; width: 42%; background: #b54a32; }
+
+  /* ===== 目录/跳章：输入框 48 + 章节行 56x3 + 数字键盘 56x52 ===== */
+  .jump-input {
+    height: 48px; margin: 4px 8px 0; padding: 0 14px;
+    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    display: flex; align-items: center; gap: 8px; font-size: 15px;
+  }
+  .jump-input .num { font-size: 24px; font-weight: 700; color: #b54a32; }
+  .jump-input .total { color: #8a8374; font-size: 13px; margin-left: auto; }
+  .chapter-list { margin-top: 4px; }
+  .chapter-row {
+    height: 56px; display: flex; align-items: center; gap: 10px;
+    padding: 0 14px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+  }
+  .chapter-row .no { color: #8a8374; font-size: 13px; width: 52px; flex: 0 0 52px; }
+  .chapter-row .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chapter-row.current { background: rgba(181, 74, 50, .10); font-weight: 600; }
+  .chapter-row .tag {
+    font-size: 11px; color: #fffdf7; background: #b54a32;
+    border-radius: 999px; padding: 2px 8px;
+  }
+  /* 数字键盘：5 列 x 3 行，每键 56x52px，间距 6px，左右边距 12px
+     （5*56 + 4*6 + 2*12 = 320）。5 列是为了在 480 高内同时留出
+     输入框 + 3 行章节 + 底栏；传统 3 列 4 行会把章节列表挤到 2 行。 */
+  .keypad {
+    margin: 6px 12px 0; display: grid;
+    grid-template-columns: repeat(5, 56px); gap: 6px;
+  }
+  .key {
+    height: 52px; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fffdf7; font-size: 20px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .key.fn { font-size: 16px; background: #efe8d8; color: #4c463c; }
+  .key.span2 { grid-column: span 2; }
+  .key.confirm { background: #b54a32; border-color: #b54a32; color: #fffdf7; }
+
+  /* ===== 设置：大按钮列表，行高 56px，行内按钮 56x48px ===== */
+  .setting-row {
+    height: 56px; display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+  }
+  .setting-row .label { flex: 1; }
+  .setting-row .value { color: #8a8374; font-size: 14px; }
+  .step-btn {
+    width: 56px; height: 48px; flex: 0 0 56px; border-radius: 8px;
+    border: 1px solid #d8cfba; background: #fffdf7; font-size: 20px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wide-btn {
+    height: 48px; padding: 0 18px; border-radius: 8px;
+    border: 1px solid #d8cfba; background: #fffdf7; font-size: 15px;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  /* ===== 锁屏：时钟 + PIN 圆点 + 复用数字键盘（y=260，与目录屏同几何） ===== */
+  .lock-clock { text-align: center; font-size: 52px; font-weight: 700; margin-top: 20px; line-height: 1.15; }
+  .lock-date { text-align: center; font-size: 15px; color: #8a8374; margin-top: 4px; }
+  .lock-prompt { text-align: center; font-size: 16px; margin-top: 14px; }
+  .pin-dots { display: flex; justify-content: center; gap: 18px; margin-top: 12px; }
+  .pin-dot {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 2px solid #d8cfba; background: transparent;
+  }
+  .pin-dot.filled { background: #b54a32; border-color: #b54a32; }
+  /* 输错示意：圆点抖动（实机为一次动画，这里循环演示）+ 清空 + 红字提示 */
+  @keyframes pin-shake {
+    0%, 12%, 100% { transform: translateX(0); }
+    2%, 6%, 10% { transform: translateX(-6px); }
+    4%, 8% { transform: translateX(6px); }
+  }
+  .pin-dots.shake { animation: pin-shake 3s ease-in-out infinite; }
+  .lock-hint { position: absolute; top: 196px; left: 0; right: 0; text-align: center; font-size: 15px; color: #b54a32; }
+  .lock-keypad { position: absolute; top: 230px; left: 0; right: 0; }
+  .lock-keypad .keypad { margin-top: 0; }
+  /* 冷却期：键盘置灰禁用 */
+  .key.disabled { background: #efe8d8; color: #8a8374; border-color: #d8cfba; }
+  .lock-bottom-hint {
+    position: absolute; bottom: 14px; left: 0; right: 0;
+    text-align: center; font-size: 13px; color: #8a8374;
+  }
+
+  /* ===== 主屏：2x2 应用方格，每格 136x136px，边距/间距 16px ===== */
+  .app-grid {
+    display: grid; grid-template-columns: repeat(2, 136px);
+    gap: 16px; margin: 42px 16px 0;
+  }
+  .app-tile {
+    height: 136px; background: #fffdf7; border: 1px solid #d8cfba;
+    border-radius: 12px; display: flex; flex-direction: column;
+    align-items: center; padding-top: 16px;
+  }
+  .app-icon {
+    width: 56px; height: 56px; border-radius: 10px; background: #b54a32;
+    color: #fffdf7; font-size: 32px; display: flex;
+    align-items: center; justify-content: center;
+  }
+  .app-icon.i2 { background: #4c6455; } .app-icon.i3 { background: #54627e; }
+  .app-icon.i4 { background: #7a5c3e; }
+  .app-name { font-size: 20px; font-weight: 600; margin-top: 10px; }
+  .app-sub { font-size: 13px; color: #8a8374; margin-top: 4px; }
+  .app-sub.soon { color: #b54a32; }
+  .home-hint { text-align: center; font-size: 13px; color: #8a8374; margin-top: 28px; }
+
+  /* ===== 状态流转说明 ===== */
+  section.flow {
+    max-width: 1420px; margin: 36px auto 0; background: #f7f3ea;
+    border: 1px solid #d8cfba; border-radius: 12px; padding: 22px 26px;
+  }
+  section.flow h2 { font-size: 18px; margin-bottom: 14px; }
+  .flow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .flow-box {
+    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    padding: 10px 16px; font-size: 15px; font-weight: 600; text-align: center;
+  }
+  .flow-box small { display: block; font-weight: 400; font-size: 12px; color: #8a8374; margin-top: 2px; }
+  .flow-arrow { color: #b54a32; font-weight: 700; font-size: 16px; }
+  section.flow table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  section.flow th, section.flow td {
+    border-bottom: 1px solid #e6ddc9; padding: 8px 10px;
+    text-align: left; vertical-align: top; line-height: 1.6;
+  }
+  section.flow th { color: #4c463c; white-space: nowrap; }
+  section.flow td:first-child { white-space: nowrap; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>fanqie-mp4 UI 实现对照稿</h1>
+  <p>六屏预览（锁屏 / 主屏 / 书架 / 阅读 / 目录跳章 / 设置，锁屏另附冷却态
+  变体图），每屏严格 320×480、米白底
+  <code>#f7f3ea</code>、顶栏状态 30px + 底栏导航 48px。这是固件
+  embedded-graphics 自绘与 sim 离屏渲染的实现对照稿，不是最终视觉稿；
+  浏览器折行仅示意，真实中文排版（避头尾等）以 reader-core 为准。
+  规范全文见 <code>docs/ui.md</code>，占位书名与正文均为原创填充文本。</p>
+  <div class="spec">
+    <span>可点区域高 <b>≥48px</b></span>
+    <span>列表行高 <b>≥56px</b></span>
+    <span>数字键 <b>56×52px</b> · 间距 6px</span>
+    <span>翻页热区 <b>左106 / 中108 / 右106</b></span>
+    <span>阅读 <b>16px · 约19字×21行</b></span>
+    <span>主屏方块 <b>136×136px</b> · 间距 16px</span>
+    <span>锁屏 PIN <b>四位</b> · 默认无密码跳过</span>
+    <span>输错冷却 <b>错3次起 1→5→10 分钟</b></span>
+    <span>缺字回退 <b>□</b></span>
+  </div>
+</header>
+
+<main>
+  <!-- ============ 1. 锁屏（输错示意） ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">已锁定</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="lock-clock">21:36</div>
+        <div class="lock-date">12 月 24 日</div>
+        <div class="lock-prompt">输入四位数 PIN</div>
+        <div class="pin-dots shake"><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span></div>
+        <div class="lock-hint">密码错误，请重试</div>
+        <div class="lock-keypad">
+        <div class="keypad">
+          <div class="key">1</div><div class="key">2</div><div class="key">3</div><div class="key">4</div><div class="key">5</div>
+          <div class="key">6</div><div class="key">7</div><div class="key">8</div><div class="key">9</div><div class="key">0</div>
+          <div class="key fn">退格</div><div class="key fn span2">清空</div><div class="key span2 confirm">确认</div>
+        </div>
+        </div>
+        <div class="lock-bottom-hint">默认无密码时自动跳过本屏</div>
+      </div>
+    </div>
+    <figcaption><b>锁屏</b>：四位数 PIN，数字键盘复用目录跳章的 only-number
+    几何（5 列×3 行、每键 56×52px，功能行改为退格 / 清空 / 确认；输满四位
+    自动校验，确认键亦可提交）。图中为<b>输错瞬间</b>：圆点抖动并清空、
+    红字提示；输入中圆点逐个填满。输对进主屏。<b>默认无密码，本屏自动
+    跳过</b>（开机直达主屏），在设置里设了 PIN 后才启用；PIN 只存加盐
+    hash、不做真加密（见 ui.md）。</figcaption>
+  </figure>
+
+  <!-- ============ 1b. 锁屏冷却态（状态变体） ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">已锁定</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="lock-clock">21:36</div>
+        <div class="lock-date">12 月 24 日</div>
+        <div class="lock-prompt">输入四位数 PIN</div>
+        <div class="pin-dots"><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span></div>
+        <div class="lock-hint">输错次数过多，请在 0:47 后重试</div>
+        <div class="lock-keypad">
+        <div class="keypad">
+          <div class="key disabled">1</div><div class="key disabled">2</div><div class="key disabled">3</div><div class="key disabled">4</div><div class="key disabled">5</div>
+          <div class="key disabled">6</div><div class="key disabled">7</div><div class="key disabled">8</div><div class="key disabled">9</div><div class="key disabled">0</div>
+          <div class="key fn disabled">退格</div><div class="key fn span2 disabled">清空</div><div class="key span2 confirm disabled">确认</div>
+        </div>
+        </div>
+        <div class="lock-bottom-hint">冷却期间键盘禁用，重启不能绕过</div>
+      </div>
+    </div>
+    <figcaption><b>锁屏 · 冷却态</b>（同一屏的状态变体）：连续输错
+    <b>3 次起</b>进入冷却锁定，时长递增 <b>1 分钟 → 5 分钟 → 10 分钟
+    封顶</b>（第 3 次错锁 1 分钟、第 4 次 5 分钟、第 5 次起 10 分钟）；
+    前两次输错只抖动清空不锁定。冷却期间<b>数字键盘置灰禁用</b>、点按
+    无效，屏上显示剩余时间倒计时；输对后错误计数清零。计数与冷却状态
+    存 NVS，<b>重启不能绕过</b>；无可靠 RTC 时按累计通电时间计时
+    （关机时间不抵扣）。</figcaption>
+  </figure>
+
+  <!-- ============ 2. 主屏 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">主屏</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="app-grid">
+          <div class="app-tile"><div class="app-icon">书</div><div class="app-name">电子书</div><div class="app-sub">书架 · 阅读</div></div>
+          <div class="app-tile"><div class="app-icon i2">2</div><div class="app-name">2048</div><div class="app-sub soon">敬请期待</div></div>
+          <div class="app-tile"><div class="app-icon i3">乐</div><div class="app-name">音乐</div><div class="app-sub soon">敬请期待</div></div>
+          <div class="app-tile"><div class="app-icon i4">具</div><div class="app-name">工具箱</div><div class="app-sub soon">敬请期待</div></div>
+        </div>
+        <div class="home-hint">点按方块打开应用</div>
+      </div>
+    </div>
+    <figcaption><b>主屏</b>：应用方格网格 2×2，每格 <b>136×136px</b>
+    （≥120×120 量级）、边距与间距均为 16px，顶栏状态保留、无底栏
+    （网格本身就是导航）。第一格「电子书」进书架；其余三格为占位
+    （预留 2048 等），点进「敬请期待」占位页（顶栏应用名 + 大字提示 +
+    高 ≥48px 的「返回主屏」按钮）。方块由静态 app 注册表生成，
+    加应用 = 注册表加一项 + 对应屏（见 ui.md）。</figcaption>
+  </figure>
+
+  <!-- ============ 3. 书架 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">书架</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="book-row"><div class="cover">山外山</div>
+          <div class="book-meta"><div class="name">山外山</div><div class="sub">读到 第一百二十八章 雾桥夜话</div></div>
+          <span class="pct">42%</span></div>
+        <div class="book-row"><div class="cover c2">临江</div>
+          <div class="book-meta"><div class="name">临江夜泊</div><div class="sub">读到 第三十六章 潮声</div></div>
+          <span class="pct">18%</span></div>
+        <div class="book-row"><div class="cover c3">青崖</div>
+          <div class="book-meta"><div class="name">青崖山志</div><div class="sub">未开始</div></div>
+          <span class="pct">0%</span></div>
+        <div class="book-row"><div class="cover c4">驿站</div>
+          <div class="book-meta"><div class="name">驿站灯火</div><div class="sub">读到 第九章 后院第三间</div></div>
+          <span class="pct">7%</span></div>
+        <div class="book-row"><div class="cover c5">江南</div>
+          <div class="book-meta"><div class="name">江南信</div><div class="sub">已读完</div></div>
+          <span class="pct">100%</span></div>
+        <div class="book-row"><div class="cover c6">铜钱</div>
+          <div class="book-meta"><div class="name">铜钱记</div><div class="sub">读到 第五十二章 铃声</div></div>
+          <span class="pct">63%</span></div>
+        <div class="book-row"><div class="cover c7">山道</div>
+          <div class="book-meta"><div class="name">山道弯弯</div><div class="sub">读到 第十二章 雾散</div></div>
+          <span class="pct">11%</span></div>
+      </div>
+      <nav class="bottomnav">
+        <a href="#">主屏</a><a class="active" href="#">书架</a><a href="#">目录</a><a href="#">阅读</a><a href="#">设置</a>
+      </nav>
+    </div>
+    <figcaption><b>书架</b>：列表行高 56px，一屏 7 本；整行可点。
+    封面为占位色块（实机无封面图时用书名首字色块，不拉网络图）。
+    电子书内底栏统一五格（主屏 / 书架 / 目录 / 阅读 / 设置，每格 64×48px），
+    「主屏」即返回路径。</figcaption>
+  </figure>
+
+  <!-- ============ 4. 阅读 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">山外山 · 第一百二十八章 雾桥夜话</span><span class="status">21:36 · --%</span></div>
+      <div class="body">
+        <div class="reading-text">
+          <p>雨停之后，雾从江面上漫过来，把整座桥都裹进白茫茫的夜色里。林晚舟站在桥头，听见对岸有人轻轻敲了三下梆子，声音隔着水汽传过来，闷闷的，像是从很远的地方传来的。</p>
+          <p>“过桥的人，留个名字吧。”守桥的老人从雾里走出来，手里提着一盏气死风灯，灯光只照亮他脚边一小块青石板。他说话不紧不慢，眼睛却一直盯着行囊。</p>
+          <p>林晚舟笑了笑，从怀里摸出那枚刻着小字的铜钱，放在桥栏的石狮子头上。老人看清铜钱上的字，脸色微微一变，随即侧身让开一条路，低声道：“桥那头不太平，客官多加小心。”</p>
+          <p>雾更浓了。林晚舟踏上桥面，木板在脚下轻轻作响。走到桥心时，身后忽然传来脚步声，不疾不徐，始终和他保持着同样的距离。他按住剑柄，没有回头。</p>
+        </div>
+        <div class="hotzone hot-prev"><span>上一页</span></div>
+        <div class="hotzone hot-menu"><span>菜单</span></div>
+        <div class="hotzone hot-next"><span>下一页</span></div>
+      </div>
+      <div class="progress-line"><i></i></div>
+      <nav class="bottomnav">
+        <a href="#">主屏</a><a href="#">书架</a><a href="#">目录</a><span class="progress">第 128 / 305 页 · 42%</span><a href="#">设置</a>
+      </nav>
+    </div>
+    <figcaption><b>阅读</b>：正文 16px、行高 19px、边距 8px，约 19 字×21 行。
+    半透明色块是翻页热区示意（实机不绘制）：左 1/3 上一页、右 1/3 下一页、
+    中间唤出菜单；顶栏/底栏不参与翻页。底栏上方细线为全书进度。</figcaption>
+  </figure>
+
+  <!-- ============ 5. 目录 / 跳章数字键盘 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">目录 · 山外山</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="jump-input"><span>跳到第</span><span class="num">128</span><span>章</span>
+          <span class="total">共 256 章</span></div>
+        <div class="chapter-list">
+          <div class="chapter-row"><span class="no">第127章</span><span class="name">雨夜的驿站</span></div>
+          <div class="chapter-row current"><span class="no">第128章</span><span class="name">雾桥夜话</span><span class="tag">当前</span></div>
+          <div class="chapter-row"><span class="no">第129章</span><span class="name">桥那头的人</span></div>
+        </div>
+        <div class="keypad">
+          <div class="key">1</div><div class="key">2</div><div class="key">3</div><div class="key">4</div><div class="key">5</div>
+          <div class="key">6</div><div class="key">7</div><div class="key">8</div><div class="key">9</div><div class="key">0</div>
+          <div class="key fn">退格</div><div class="key fn span2">取消</div><div class="key span2 confirm">确认</div>
+        </div>
+      </div>
+      <nav class="bottomnav">
+        <a href="#">主屏</a><a href="#">书架</a><a class="active" href="#">目录</a><a href="#">阅读</a><a href="#">设置</a>
+      </nav>
+    </div>
+    <figcaption><b>目录 / 跳章</b>：简易数字输入法（only number）。输入框 48px、
+    章节行 56px（当前章高亮，列表可滚动）、数字键盘 5 列×3 行、每键
+    56×52px、间距 6px，含退格 / 取消 / 确认。5 列是为了在 480px 高内
+    同时留出输入框、3 行章节与底栏。</figcaption>
+  </figure>
+
+  <!-- ============ 6. 设置 ============ -->
+  <figure>
+    <div class="screen">
+      <div class="topbar"><span class="title">设置</span><span class="status">21:36 · 电量 --%</span></div>
+      <div class="body">
+        <div class="setting-row"><span class="label">字号</span><span class="value">16px</span>
+          <div class="step-btn">−</div><div class="step-btn">＋</div></div>
+        <div class="setting-row"><span class="label">背光亮度</span><span class="value">30%</span>
+          <div class="step-btn">−</div><div class="step-btn">＋</div></div>
+        <div class="setting-row"><span class="label">睡眠超时</span><span class="value">5 分钟</span>
+          <div class="wide-btn">更改</div></div>
+        <div class="setting-row"><span class="label">锁屏 PIN</span><span class="value">未设置</span>
+          <div class="wide-btn">设置</div></div>
+        <div class="setting-row"><span class="label">深睡唤醒</span><span class="value">回阅读页</span>
+          <div class="wide-btn">更改</div></div>
+        <div class="setting-row"><span class="label">Wi-Fi 同步书架</span><span class="value">未连接</span>
+          <div class="wide-btn">同步</div></div>
+        <div class="setting-row"><span class="label">关于本机</span><span class="value">v0.1 骨架</span>
+          <div class="wide-btn">查看</div></div>
+        <div class="setting-row"><span class="label">行距</span><span class="value">标准</span>
+          <div class="wide-btn">更改</div></div>
+      </div>
+      <nav class="bottomnav">
+        <a href="#">主屏</a><a href="#">书架</a><a href="#">目录</a><a href="#">阅读</a><a class="active" href="#">设置</a>
+      </nav>
+    </div>
+    <figcaption><b>设置</b>：大按钮列表，行高 56px（列表可滚动，图示 7 行）；行内步进按钮 56×48px、宽按钮高 48px。
+    <b>锁屏 PIN</b> 默认未设置（锁屏跳过），设置/更改需输两次确认、
+    关闭需输当前 PIN；<b>深睡唤醒</b>二选一：回阅读页（默认）/ 回锁屏。
+    其余为占位项，数值与档位待固件定版。</figcaption>
+  </figure>
+</main>
+<section class="flow">
+  <h2>状态流转</h2>
+  <div class="flow-row">
+    <div class="flow-box">开机<small>冷启动</small></div>
+    <span class="flow-arrow">→</span>
+    <div class="flow-box">锁屏<small>已设 PIN 才出现，默认无密码跳过</small></div>
+    <span class="flow-arrow">→ 输对</span>
+    <div class="flow-box">主屏<small>2×2 应用方格</small></div>
+    <span class="flow-arrow">→ 点「电子书」</span>
+    <div class="flow-box">电子书<small>书架 ⇄ 阅读 ⇄ 目录 / 设置</small></div>
+  </div>
+  <table>
+    <tr><th>起点</th><th>事件</th><th>去向 / 说明</th></tr>
+    <tr><td>开机</td><td>未设置 PIN（默认）</td><td>跳过锁屏，直达主屏</td></tr>
+    <tr><td>开机</td><td>已设置 PIN</td><td>锁屏；输满四位自动校验（或点确认），输对进主屏</td></tr>
+    <tr><td>锁屏</td><td>输错</td><td>圆点抖动 + 清空 + 红字提示；前两次不锁定，连续错 3 次起冷却
+      1 分钟 → 5 分钟 → 10 分钟封顶，冷却期键盘置灰禁用并显示倒计时；
+      计数/冷却存 NVS，重启不能绕过（无可靠 RTC 按累计通电时间计时）；
+      输对后错误计数清零</td></tr>
+    <tr><td>主屏</td><td>点「电子书」</td><td>进电子书书架；底栏「阅读」回上次阅读页</td></tr>
+    <tr><td>主屏</td><td>点占位格（2048 等）</td><td>「敬请期待」占位页（顶栏应用名 + 大字提示 +
+      高 ≥48px「返回主屏」按钮），返回主屏</td></tr>
+    <tr><td>电子书内</td><td>底栏点按</td><td>主屏 / 书架 / 目录 / 阅读 / 设置五格互跳；
+      「主屏」为返回路径；阅读屏中段为页码进度显示</td></tr>
+    <tr><td>设置</td><td>锁屏 PIN</td><td>设置/更改需输两次确认，关闭需输当前 PIN；
+      只存加盐 hash，不做真加密</td></tr>
+    <tr><td>深睡唤醒</td><td>唤醒目标 = 回阅读页（默认）</td><td>直接回上次阅读页，不经锁屏
+      （即使已设 PIN，便利优先；冷启动仍需输 PIN）</td></tr>
+    <tr><td>深睡唤醒</td><td>唤醒目标 = 回锁屏</td><td>先到锁屏（未设 PIN 时直达主屏），
+      输对进主屏；阅读进度已保存，点电子书 → 阅读可续读</td></tr>
+  </table>
+</section>
+</body>
+</html>
