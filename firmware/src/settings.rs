@@ -17,6 +17,10 @@
 //! | `wifi_cred` | blob | Wi-Fi 凭据明文（wifi 模块，理由见其模块头）|
 //! | `sync_srv` | blob | 同步服务器地址（wifi 模块）|
 //!
+//! 同步 Bearer token 不占 NVS key：硬编码在 sync 模块
+//! `SYNC_TOKEN` 常量（Maicy 2026-12-25 定，自用不对外）；
+//! 旧版本若留有 `sync_tok` 记录，固件不再读取、直接忽略。
+//!
 //! `settings` 打包与上面几个独立 key 并存是过渡状态：打包里
 //! 的 pin_enabled/wake_target 目前**不是**真相源（PIN 是否
 //! 设置看 pin_hash、唤醒目标看 wake_tgt），打包现阶段只承载

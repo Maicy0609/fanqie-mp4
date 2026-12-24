@@ -56,7 +56,8 @@ use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::wifi::WifiState;
 
 /// 骨架阶段的屏状态：阅读占位页 / 设置页 / Wi-Fi 屏 /
-/// 同步屏 / 服务器地址与 Token 键盘。完整导航状态机
+/// 同步屏 / 服务器地址键盘（token 硬编码，无输入屏）。
+/// 完整导航状态机
 /// （锁屏→主屏→电子书）在 reader-core nav，接入时替换
 /// 这里，不要在此长出第二套导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +69,6 @@ enum Screen {
     Sync,
     /// 服务器地址键盘；`return_to` 决定关键盘后回哪屏。
     ServerKeyboard {
-        return_to: KbReturn,
-    },
-    /// 同步 Token 键盘（掩码）；`return_to` 同上。
-    TokenKeyboard {
         return_to: KbReturn,
     },
 }
@@ -178,8 +175,8 @@ fn main() {
         }
     };
 
-    // --- 同步服务：读 NVS token + 当前服务器地址建配置，
-    // 不联网（手动同步口径，见 sync 模块头）。地址真相源
+    // --- 同步服务：按当前服务器地址建配置（token 硬编码
+    // 常量，见 sync 模块头），不联网。地址真相源
     // 在 WifiService，变更后 refresh_config 同步过来。
     let mut sync_service =
         sync::SyncService::new(wifi_service.as_ref().and_then(|s| s.server_address()));
@@ -403,29 +400,6 @@ fn main() {
                             );
                             last_redraw = Instant::now();
                         }
-                        Screen::TokenKeyboard { return_to } => {
-                            if let Some(keyboard) = sync_service.token_keyboard() {
-                                if let Some(key) = ui::keyboard_tap_at(keyboard, point.x, point.y) {
-                                    if sync_service.press_token_key(key) {
-                                        screen = return_to.screen();
-                                        sync_service.refresh_config(
-                                            wifi_service.as_ref().and_then(|s| s.server_address()),
-                                        );
-                                    } else if let Some(notice) = sync_service.token_notice() {
-                                        log::info!("token keyboard: {notice}");
-                                    }
-                                }
-                            }
-                            render_screen(
-                                &mut display,
-                                screen,
-                                wifi_service.as_ref(),
-                                &device_settings,
-                                current.offset,
-                                &sync_service,
-                            );
-                            last_redraw = Instant::now();
-                        }
                     }
                     // 等手指抬起再处理下一次，避免一次按压连翻多页。
                     // TODO: 正式版做手势识别（点按/滑动）替代这里的阻塞等待。
@@ -537,7 +511,6 @@ fn render_screen(
                 &wifi_label,
                 device_settings.packed.wifi_scan_timeout_secs,
                 wifi_service.and_then(|service| service.server_address()),
-                sync_service.token_saved(),
                 &sync_service.state().message(),
             );
         }
@@ -547,7 +520,6 @@ fn render_screen(
                 "Wi-Fi 不可用",
                 device_settings.packed.wifi_scan_timeout_secs,
                 None,
-                sync_service.token_saved(),
                 &sync_service.state().message(),
             ),
         },
@@ -561,17 +533,6 @@ fn render_screen(
                 wifi_service.and_then(|s| s.server_notice()),
             ),
             None => display.render_reading_placeholder(offset),
-        },
-        Screen::TokenKeyboard { .. } => match sync_service.token_keyboard() {
-            // Token 键盘与 Wi-Fi 密码共用真文字键盘屏（掩码）。
-            Some(keyboard) => display.render_keyboard(
-                "同步 Token",
-                "Token（掩码显示）",
-                "输入同步 Token",
-                keyboard,
-                sync_service.token_notice(),
-            ),
-            None => display.render_sync(sync_service.state()),
         },
     }
     if let Err(e) = display.flush_full_frame() {
@@ -634,16 +595,6 @@ fn handle_settings_tap(
                 }
             } else {
                 Screen::Settings
-            }
-        }
-        Some(ui::SettingsRow::SyncToken) => {
-            log::info!(
-                "settings: open token keyboard (saved={})",
-                sync_service.token_saved()
-            );
-            sync_service.open_token_keyboard();
-            Screen::TokenKeyboard {
-                return_to: KbReturn::Settings,
             }
         }
         Some(ui::SettingsRow::Sync) => {
@@ -737,12 +688,6 @@ fn handle_sync_tap(
             }
             None => Screen::Sync,
         },
-        ui::SyncTap::Token => {
-            sync_service.open_token_keyboard();
-            Screen::TokenKeyboard {
-                return_to: KbReturn::Sync,
-            }
-        }
         ui::SyncTap::Back => Screen::Settings,
     }
 }

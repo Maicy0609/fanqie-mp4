@@ -291,10 +291,10 @@ pub const COLOR_BORDER: u16 = 0xD6BA;
 /// 强调色（选中/按钮底，低饱和陶土色，米白风不抢眼）。
 pub const COLOR_ACCENT: u16 = 0xC2A6;
 
-// ---- 设置页行（Wi-Fi / 扫描时长 / 同步服务器 / Token / 手动同步）----
+// ---- 设置页行（Wi-Fi / 扫描时长 / 同步服务器 / 手动同步）----
 //
 // 设置页完整列表（PIN/深睡唤醒/亮度/字号…）随完整 UI 一起做，
-// 这里先定 Wi-Fi/同步相关五行：行高 LIST_ROW_H 整行可点，
+// 这里先定 Wi-Fi/同步相关四行：行高 LIST_ROW_H 整行可点，
 // 几何与命中供 main 使用，绘制走字库真文字（display 模块）。
 // 扫描时长档位表与步进纯逻辑在 reader-core settings
 // （WIFI_SCAN_TIMEOUT_OPTIONS_SECS，默认 30 秒），这里只定行。
@@ -314,18 +314,15 @@ pub enum SettingsRow {
     WifiScanTimeout,
     /// 同步服务器：显示当前地址，点进英文键盘输入。
     SyncServer,
-    /// 同步 Token：掩码显示已保存与否，点进英文键盘输入。
-    SyncToken,
     /// 手动同步：点进同步屏（进屏不联网，手动点开始）。
     Sync,
 }
 
 /// 设置页 Wi-Fi/同步相关行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 5] = [
+pub const SETTINGS_ROWS: [SettingsRow; 4] = [
     SettingsRow::Wifi,
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
-    SettingsRow::SyncToken,
     SettingsRow::Sync,
 ];
 
@@ -335,7 +332,6 @@ impl SettingsRow {
             SettingsRow::Wifi => "Wi-Fi 网络",
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
-            SettingsRow::SyncToken => "同步 Token",
             SettingsRow::Sync => "手动同步",
         }
     }
@@ -451,9 +447,14 @@ pub fn wifi_tap_at(flow: &WifiFlow, x: u16, y: u16) -> Option<WifiTap> {
 
 // ---- 同步屏命中（几何在 sync-client，这里做语义分发）----
 //
-// 同步屏：状态大横幅 + 四个纵向大按钮（开始同步/服务器
-// 地址/同步 Token/返回），几何与 sim 共用 sync-client 的
-// sync_*_rect，保证画的和点的是同一套。进屏不联网。
+// 同步屏：状态大横幅 + 三个纵向大按钮（开始同步/服务器
+// 地址/返回；token 硬编码、无输入入口，见 sync 模块）。
+// 按钮矩形复用 sync-client 的 sync_button_rect 公式
+// （y = 150 + index*64）取前三个，返回键上移到第 3 位，
+// 画的和点的是同一套。进屏不联网。
+
+/// 同步屏按钮数：开始同步 / 服务器地址 / 返回。
+pub const SYNC_BUTTON_COUNT: usize = 3;
 
 /// 同步屏一次点按的语义，main 按此调 SyncService/WifiService。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,20 +463,17 @@ pub enum SyncTap {
     Start,
     /// 服务器地址（进英文键盘，明文）。
     ServerAddress,
-    /// 同步 Token（进英文键盘，掩码）。
-    Token,
     /// 返回设置页。
     Back,
 }
 
 /// 同步屏命中测试。
 pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
-    (0..sync_client::SYNC_BUTTON_COUNT)
+    (0..SYNC_BUTTON_COUNT)
         .find(|&index| sync_client::sync_button_rect(index).contains(x, y))
         .map(|index| match index {
             0 => SyncTap::Start,
             1 => SyncTap::ServerAddress,
-            2 => SyncTap::Token,
             _ => SyncTap::Back,
         })
 }

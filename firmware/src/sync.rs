@@ -27,11 +27,13 @@
 //!
 //! ## 凭据
 //!
-//! 设备端只存自托管服务的 Bearer token（NVS `reader/
-//! sync_tok`，明文，理由同 Wi-Fi 密码：请求时必须拿出
-//! 原值做 Authorization 头，hash 没法用），**不存番茄
-//! 账号 Cookie**——账号凭证只在服务端。token 绝不进
-//! 日志（sync-client 的 Debug 已脱敏，本层也不打 headers）。
+//! Bearer token **硬编码**在 [`SYNC_TOKEN`] 常量里
+//! （Maicy 2026-12-25 定：自用、不对外、无其它程序，
+//! token 鉴权不管了），不设输入 UI、不存 NVS；服务端
+//! token 变了就改常量重编译。设备端只存自托管服务的
+//! 服务器地址，**不存番茄账号 Cookie**——账号凭证只
+//! 在服务端。token 绝不进日志（sync-client 的 Debug
+//! 已脱敏，本层也不打 headers）。
 
 use std::time::{Duration, Instant};
 
@@ -39,17 +41,17 @@ use embedded_svc::http::client::Client;
 use embedded_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy};
 use esp_idf_svc::io::Write as _;
-use reader_core::keyboard::{TextInput, TextInputOutcome, TextKey};
 use sync_client::{
-    parse_chapter, parse_directory, token_keyboard, validate_token, HttpMethod, HttpRequest,
-    OfflineCache, SyncAction, SyncConfig, SyncFlow, SyncState, ACCOUNT_PACING_MS,
+    parse_chapter, parse_directory, HttpMethod, HttpRequest, OfflineCache, SyncAction, SyncConfig,
+    SyncFlow, SyncState, ACCOUNT_PACING_MS,
 };
 
-use crate::util::Result;
-use crate::wifi::{get_blob, set_blob};
-
-/// 同步 Token 的 NVS key（明文，理由见模块头）。
-const KEY_SYNC_TOKEN: &core::ffi::CStr = c"sync_tok";
+/// 自托管服务的 Bearer token，硬编码（Maicy 2026-12-25
+/// 定：自用、不对外、无其它程序，token 鉴权不管了）。
+/// 服务端 token 变了改这里即可、重编译生效；没有输入
+/// UI，也不存 NVS。仓库里只放占位值，真实 token 不要
+/// 提交进仓库——要用真实值时本地改、本地编译。
+pub const SYNC_TOKEN: &str = "fqtest";
 /// 单请求超时。目录/正文可能慢，15 秒；超时按传输失败
 /// 停住等用户重试，不自动重试（省电+防风控）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -57,16 +59,13 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// 封顶防畸形响应吃光 RAM；超限按传输失败处理。
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// 同步服务：状态机 + 离线缓存 + token 键盘。
+/// 同步服务：状态机 + 离线缓存。
 /// main 持有它；服务器地址真相源在 WifiService（已有
-/// NVS `sync_srv`），地址变更后 main 调 `refresh_config`。
+/// NVS `sync_srv`），地址变更后 main 调 `refresh_config`；
+/// token 是硬编码常量 [`SYNC_TOKEN`]，不经这里流转。
 pub struct SyncService {
     flow: SyncFlow,
     cache: OfflineCache,
-    /// 已保存 token（明文内存副本；不打日志）。
-    token: Option<String>,
-    token_keyboard: Option<TextInput>,
-    token_notice: Option<String>,
     /// 同步屏提示行（未连 Wi-Fi 等本地拦截原因）。
     notice: Option<String>,
     /// 上次 account 请求开始时刻（pacing 1 秒口径）。
@@ -74,22 +73,16 @@ pub struct SyncService {
 }
 
 impl SyncService {
-    /// 构造：读 NVS token、按当前服务器地址建配置。
-    /// 不联网、不开射频。
+    /// 构造：按当前服务器地址建配置（token 用硬编码
+    /// [`SYNC_TOKEN`]）。不联网、不开射频。
     pub fn new(server_address: Option<&str>) -> Self {
-        let token = load_token();
         log::info!(
-            "sync: token {} server {} (manual sync only, no auto network)",
-            if token.is_some() { "saved" } else { "unset" },
+            "sync: server {} (manual sync only, no auto network)",
             server_address.unwrap_or("-")
         );
-        let config = build_config(server_address, token.as_deref());
         Self {
-            flow: SyncFlow::new(config),
+            flow: SyncFlow::new(build_config(server_address)),
             cache: OfflineCache::default(),
-            token,
-            token_keyboard: None,
-            token_notice: None,
             notice: None,
             last_account_at: None,
         }
@@ -103,10 +96,6 @@ impl SyncService {
         self.notice.as_deref()
     }
 
-    pub fn token_saved(&self) -> bool {
-        self.token.is_some()
-    }
-
     /// 离线缓存只读视图（书架 UI 接入时用）。
     /// TODO: 书架 UI 接入后去掉 allow。
     #[allow(dead_code)]
@@ -116,7 +105,7 @@ impl SyncService {
 
     /// 服务器地址变更后重建配置（地址真相源在 WifiService）。
     pub fn refresh_config(&mut self, server_address: Option<&str>) {
-        let config = build_config(server_address, self.token.as_deref());
+        let config = build_config(server_address);
         if !self.flow.set_config(config) {
             log::warn!("sync: config change ignored while sync running");
         }
@@ -134,6 +123,14 @@ impl SyncService {
         if !wifi_connected {
             self.notice = Some(String::from("请先连接 Wi-Fi 再同步"));
             log::info!("sync: start refused, wifi not connected (no auto network)");
+            return;
+        }
+        // 前置校验只剩服务器地址（token 硬编码恒有值）：
+        // 地址未设/不合法时配置为空，这里拦下给准确提示，
+        // 不进状态机（其无配置文案还提 Token）。
+        if self.flow.config().is_none() {
+            self.notice = Some(String::from("请先设置服务器地址"));
+            log::info!("sync: start refused, server address unset");
             return;
         }
         self.notice = None;
@@ -244,76 +241,20 @@ impl SyncService {
         self.flow
             .config()
             .cloned()
-            .ok_or_else(|| String::from("请先设置服务器地址与同步 Token"))
-    }
-
-    // ---- Token 键盘（复用英文键盘，掩码）----
-
-    pub fn token_keyboard(&self) -> Option<&TextInput> {
-        self.token_keyboard.as_ref()
-    }
-
-    pub fn token_notice(&self) -> Option<&str> {
-        self.token_notice.as_deref()
-    }
-
-    pub fn open_token_keyboard(&mut self) {
-        self.token_keyboard = Some(token_keyboard(self.token.as_deref()));
-        self.token_notice = None;
-    }
-
-    /// Token 键盘按键。返回 true 表示键盘已关闭（确认
-    /// 落盘或取消）；确认成功后 main 需调 refresh_config
-    /// 让新 token 生效（地址在 WifiService 手里）。
-    pub fn press_token_key(&mut self, key: TextKey) -> bool {
-        let Some(keyboard) = self.token_keyboard.as_mut() else {
-            return true;
-        };
-        match keyboard.press(key) {
-            TextInputOutcome::Confirmed(text) => match validate_token(&text) {
-                Ok(token) => {
-                    if let Err(e) = save_token(&token) {
-                        log::error!("sync: save token failed: {e:?}");
-                        self.token_notice = Some(String::from("保存失败，请重试"));
-                        self.token_keyboard = Some(token_keyboard(Some(&token)));
-                        return false;
-                    }
-                    log::info!("sync: token saved (value not logged)");
-                    self.token = Some(token);
-                    self.token_keyboard = None;
-                    self.token_notice = None;
-                    true
-                }
-                Err(error) => {
-                    self.token_notice = Some(String::from(error.message()));
-                    self.token_keyboard = Some(token_keyboard(Some(&text)));
-                    false
-                }
-            },
-            TextInputOutcome::Cancelled => {
-                self.token_keyboard = None;
-                self.token_notice = None;
-                true
-            }
-            TextInputOutcome::Editing => {
-                self.token_notice = None;
-                false
-            }
-            TextInputOutcome::Ignored | TextInputOutcome::Invalid(_) => false,
-        }
+            .ok_or_else(|| String::from("请先设置服务器地址"))
     }
 }
 
-fn build_config(server_address: Option<&str>, token: Option<&str>) -> Option<SyncConfig> {
-    match (server_address, token) {
-        (Some(address), Some(token)) => match SyncConfig::new(address, token) {
-            Ok(config) => Some(config),
-            Err(e) => {
-                log::warn!("sync: stored config invalid: {}", e.message());
-                None
-            }
-        },
-        _ => None,
+/// 按服务器地址建配置，token 恒用硬编码 [`SYNC_TOKEN`]。
+/// 地址未设或不合法返回 None（同步前置校验据此拦截）。
+fn build_config(server_address: Option<&str>) -> Option<SyncConfig> {
+    let address = server_address?;
+    match SyncConfig::new(address, SYNC_TOKEN) {
+        Ok(config) => Some(config),
+        Err(e) => {
+            log::warn!("sync: stored config invalid: {}", e.message());
+            None
+        }
     }
 }
 
@@ -376,33 +317,4 @@ fn execute_http(request: &HttpRequest) -> std::result::Result<(u16, Vec<u8>), St
         body.extend_from_slice(&chunk[..read]);
     }
     Ok((status, body))
-}
-
-// ---- NVS token（明文，理由见模块头；blob 读写复用 wifi）----
-
-fn load_token() -> Option<String> {
-    match get_blob(KEY_SYNC_TOKEN) {
-        Ok(Some(bytes)) => match core::str::from_utf8(&bytes) {
-            Ok(text) => match validate_token(text) {
-                Ok(token) => Some(token),
-                Err(_) => {
-                    log::warn!("sync: stored token invalid, ignoring");
-                    None
-                }
-            },
-            Err(_) => {
-                log::warn!("sync: stored token not UTF-8, ignoring");
-                None
-            }
-        },
-        Ok(None) => None,
-        Err(e) => {
-            log::warn!("sync: load token failed: {e:?}");
-            None
-        }
-    }
-}
-
-fn save_token(token: &str) -> Result<()> {
-    set_blob(KEY_SYNC_TOKEN, token.as_bytes())
 }
