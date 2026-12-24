@@ -1,0 +1,892 @@
+//! Screen renderers mirroring the UI spec (docs/ui.md) and the HTML
+//! preview (docs/ui-preview.html): 320x480, paper #f7f3ea, 30px status
+//! bar on top, 48px bottom nav (e-book screens only; lock/home have
+//! none — the home grid *is* the navigation).
+//!
+//! Screen flow: lock (4-digit PIN, skipped entirely when no PIN is
+//! set) -> home (2x2 app grid, 电子书 first, placeholders route to a
+//! 敬请期待 page) -> e-book (书架/阅读/目录/设置). Deep-sleep wake
+//! target is a setting: back to the reading page (default) or back
+//! to the lock screen. See docs/ui.md for the full state table.
+//!
+//! Hard size rules (Maicy, fixed spec — do not shrink):
+//!   * every tappable area is at least 48px tall ("别指望我的手指变成
+//!     fps 训练器");
+//!   * list rows are at least 56px tall;
+//!   * numeric keys are 56x52px with 6px gaps (catalog jump + lock PIN
+//!     share the exact same keypad geometry);
+//!   * home app tiles are 136x136px (at least 120x120) with 16px gaps;
+//!   * reading page-turn hot zones are the left/right thirds of the
+//!     body area (106px each), middle third opens the menu.
+//!
+//! Reading body: 16px font, 19px line height, 8px margins =>
+//! 304px text width = ~19 full-width chars/line, 21 lines/page
+//! (30 top + 21*19 body + 48 bottom = 477 of 480px).
+//!
+//! TODO(reader-core integration): pagination, chapter data and the
+//! numeric-input state machine belong to crates/reader-core (built in
+//! parallel). This module only *draws* placeholder data and exposes
+//! hit-test geometry; it must not assume reader-core's API.
+
+use crate::fb::{
+    rgb, Color, Framebuffer, ACCENT, BORDER, HEIGHT, HIGHLIGHT, INK, MUTED, NAV_BG, PAPER, RULE,
+    SURFACE, WIDTH,
+};
+use crate::font::TextRenderer;
+use crate::layout::Page;
+
+// ---- Shared geometry (docs/ui.md) ------------------------------------
+
+pub const TOP_BAR_H: i32 = 30;
+pub const BOTTOM_NAV_H: i32 = 48;
+pub const MARGIN: f32 = 8.0;
+/// Minimum height of any tappable area.
+pub const MIN_TAP_H: i32 = 48;
+/// Minimum list-row height (bookshelf / chapters / settings).
+pub const LIST_ROW_H: i32 = 56;
+
+/// Reading body font size / line height / lines per page.
+pub const BODY_PX: f32 = 16.0;
+pub const LINE_H: f32 = 19.0;
+pub const LINES_PER_PAGE: usize = 21;
+
+pub fn body_width() -> f32 {
+    WIDTH as f32 - MARGIN * 2.0 // 304px = 19 chars at 16px
+}
+
+pub fn lines_per_page() -> usize {
+    LINES_PER_PAGE
+}
+
+// ---- Page-turn hot zones ---------------------------------------------
+//
+// Left third = previous page, right third = next page, middle third =
+// menu. Zones cover the body area only; taps on the status bar or the
+// bottom nav never turn a page. 320 = 106 + 108 + 106.
+
+// Used by window-mode clicks and (later) firmware touch handling;
+// dead in the default offscreen build.
+#[allow(dead_code)]
+pub const HOT_ZONE_W: i32 = WIDTH as i32 / 3; // 106
+#[allow(dead_code)]
+pub const HOT_NEXT_X: i32 = WIDTH as i32 - HOT_ZONE_W; // 214
+
+#[allow(dead_code)] // window-mode clicks; see HOT_ZONE_W note
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapZone {
+    PrevPage,
+    Menu,
+    NextPage,
+    /// Status bar / bottom nav: handled by their own controls.
+    Chrome,
+}
+
+/// Classify a reading-screen tap at panel coordinates `(x, y)`.
+#[allow(dead_code)] // window-mode clicks; see HOT_ZONE_W note
+pub fn tap_zone(x: i32, y: i32) -> TapZone {
+    if !(TOP_BAR_H..HEIGHT as i32 - BOTTOM_NAV_H).contains(&y) {
+        return TapZone::Chrome;
+    }
+    if x < HOT_ZONE_W {
+        TapZone::PrevPage
+    } else if x >= HOT_NEXT_X {
+        TapZone::NextPage
+    } else {
+        TapZone::Menu
+    }
+}
+
+// ---- Shared chrome ----------------------------------------------------
+
+/// Status bar: title left, time/battery placeholders right.
+/// (Battery is a placeholder: on device the level comes from the
+/// battery pack's own indicator — GPIO5 reads a fake full charge, see
+/// docs/hardware.md. The sim just reserves the space.)
+fn draw_top_bar(fb: &mut Framebuffer, renderer: &TextRenderer, title: &str) {
+    let baseline = 20.0;
+    renderer.draw_text(fb, title, MARGIN, baseline, 13.0, INK);
+    let status = "21:36 · 电量 --%";
+    let w = renderer.text_width(status, 12.0);
+    renderer.draw_text(fb, status, WIDTH as f32 - MARGIN - w, baseline, 12.0, MUTED);
+    fb.hline(0, TOP_BAR_H - 1, WIDTH as i32, RULE);
+}
+
+/// One bottom-nav cell. `active` marks the current screen.
+struct NavCell<'a> {
+    label: &'a str,
+    active: bool,
+}
+
+/// Bottom nav: equal-width cells, each BOTTOM_NAV_H (48px) tall.
+fn draw_bottom_nav(fb: &mut Framebuffer, renderer: &TextRenderer, cells: &[NavCell<'_>]) {
+    let top = HEIGHT as i32 - BOTTOM_NAV_H;
+    fb.fill_rect(0, top, WIDTH as i32, BOTTOM_NAV_H, NAV_BG);
+    fb.hline(0, top, WIDTH as i32, RULE);
+    let cell_w = WIDTH as f32 / cells.len() as f32;
+    for (i, cell) in cells.iter().enumerate() {
+        let x = cell_w * i as f32;
+        if i > 0 {
+            fb.vline(x as i32, top, BOTTOM_NAV_H, RULE);
+        }
+        let color = if cell.active { ACCENT } else { INK };
+        let w = renderer.text_width(cell.label, 15.0);
+        renderer.draw_text(
+            fb,
+            cell.label,
+            x + (cell_w - w) / 2.0,
+            top as f32 + 31.0,
+            15.0,
+            color,
+        );
+    }
+}
+
+// ---- Reading screen ---------------------------------------------------
+
+/// Render one reading page. `page_idx` is 0-based; `total_pages` >= 1.
+pub fn render_page(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    book_title: &str,
+    chapter_title: &str,
+    page: &Page,
+    page_idx: usize,
+    total_pages: usize,
+) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, &format!("{book_title} · {chapter_title}"));
+
+    // Body: first baseline leaves ~1px under the status bar; the last
+    // (21st) baseline lands at 30 + 17 + 20*19 = 427, above the nav.
+    let mut baseline = TOP_BAR_H as f32 + 17.0;
+    for line in page.lines.iter().take(LINES_PER_PAGE) {
+        if !line.is_empty() {
+            renderer.draw_text(fb, line, MARGIN, baseline, BODY_PX, INK);
+        }
+        baseline += LINE_H;
+    }
+
+    // Whole-book progress line directly above the bottom nav.
+    let progress = if total_pages > 0 {
+        (page_idx + 1) as f32 / total_pages as f32
+    } else {
+        0.0
+    };
+    let bar_y = HEIGHT as i32 - BOTTOM_NAV_H - 3;
+    fb.fill_rect(0, bar_y, WIDTH as i32, 3, RULE);
+    fb.fill_rect(0, bar_y, (WIDTH as f32 * progress) as i32, 3, ACCENT);
+
+    // Bottom nav: 主屏 | 书架 | 目录 | progress (display) | 设置.
+    // The progress cell is display-only (it replaces the 阅读 tab on
+    // this screen); the four buttons are 56px wide and 48px tall.
+    // Drawn manually because cell widths differ.
+    let top = HEIGHT as i32 - BOTTOM_NAV_H;
+    fb.fill_rect(0, top, WIDTH as i32, BOTTOM_NAV_H, NAV_BG);
+    fb.hline(0, top, WIDTH as i32, RULE);
+    let cells: [(&str, f32, f32, f32); 5] = [
+        ("主屏", 0.0, 56.0, 15.0),
+        ("书架", 56.0, 56.0, 15.0),
+        ("目录", 112.0, 56.0, 15.0),
+        ("", 168.0, 96.0, 12.0), // progress text, filled below
+        ("设置", 264.0, 56.0, 15.0),
+    ];
+    let progress_text = format!(
+        "第 {} / {} 页 · {:.0}%",
+        page_idx + 1,
+        total_pages,
+        progress * 100.0
+    );
+    for (i, (label, x, w, px)) in cells.iter().enumerate() {
+        if i > 0 {
+            fb.vline(*x as i32, top, BOTTOM_NAV_H, RULE);
+        }
+        let (text, color) = if i == 3 {
+            (progress_text.as_str(), MUTED)
+        } else {
+            (*label, INK)
+        };
+        let tw = renderer.text_width(text, *px);
+        renderer.draw_text(fb, text, x + (w - tw) / 2.0, top as f32 + 31.0, *px, color);
+    }
+}
+
+// ---- Catalog / chapter-jump screen with numeric keypad ----------------
+//
+// Simple numeric input only (digits + backspace + cancel/confirm) for
+// jumping to a chapter. The keypad is 5 columns x 3 rows instead of
+// the usual phone-style 3x4: at >=48px per key, 4 rows plus the input
+// box, chapter list and bottom nav would squeeze the list to 2 rows;
+// 5 columns keeps 3 chapter rows visible. Every key is 56x52px with
+// 6px gaps (5*56 + 4*6 + 2*12 margin = 320).
+//
+// The input *logic* (accumulate digits, clamp to chapter count,
+// confirm/cancel semantics) belongs to reader-core and is being built
+// separately; the sim only draws the placeholder keypad and exposes
+// hit-test geometry. TODO(reader-core integration): feed KeyAction
+// into reader-core's numeric-input state machine once it lands.
+
+pub const KEY_COLS: i32 = 5;
+pub const KEY_W: i32 = 56;
+pub const KEY_H: i32 = 52;
+pub const KEY_GAP: i32 = 6;
+pub const KEYPAD_X: i32 = 12;
+pub const KEYPAD_Y: i32 = 260;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Digit(u8),
+    Backspace,
+    Cancel,
+    Confirm,
+    /// Lock screen only: clear all PIN digits entered so far.
+    Clear,
+}
+
+/// One key's rectangle plus what tapping it means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub action: KeyAction,
+    pub label: &'static str,
+}
+
+/// All 13 keys: `1 2 3 4 5 / 6 7 8 9 0 / 退格 取消(2格) 确认(2格)`.
+pub fn key_rects() -> [KeyRect; 13] {
+    let mut keys = [KeyRect {
+        x: 0,
+        y: 0,
+        w: KEY_W,
+        h: KEY_H,
+        action: KeyAction::Digit(0),
+        label: "",
+    }; 13];
+    let digits: [(u8, &str); 10] = [
+        (1, "1"),
+        (2, "2"),
+        (3, "3"),
+        (4, "4"),
+        (5, "5"),
+        (6, "6"),
+        (7, "7"),
+        (8, "8"),
+        (9, "9"),
+        (0, "0"),
+    ];
+    for (i, (digit, label)) in digits.iter().enumerate() {
+        let col = i as i32 % KEY_COLS;
+        let row = i as i32 / KEY_COLS;
+        keys[i] = KeyRect {
+            x: KEYPAD_X + col * (KEY_W + KEY_GAP),
+            y: KEYPAD_Y + row * (KEY_H + KEY_GAP),
+            w: KEY_W,
+            h: KEY_H,
+            action: KeyAction::Digit(*digit),
+            label,
+        };
+    }
+    let fn_y = KEYPAD_Y + 2 * (KEY_H + KEY_GAP);
+    keys[10] = KeyRect {
+        x: KEYPAD_X,
+        y: fn_y,
+        w: KEY_W,
+        h: KEY_H,
+        action: KeyAction::Backspace,
+        label: "退格",
+    };
+    keys[11] = KeyRect {
+        x: KEYPAD_X + (KEY_W + KEY_GAP),
+        y: fn_y,
+        w: KEY_W * 2 + KEY_GAP,
+        h: KEY_H,
+        action: KeyAction::Cancel,
+        label: "取消",
+    };
+    keys[12] = KeyRect {
+        x: KEYPAD_X + 3 * (KEY_W + KEY_GAP),
+        y: fn_y,
+        w: KEY_W * 2 + KEY_GAP,
+        h: KEY_H,
+        action: KeyAction::Confirm,
+        label: "确认",
+    };
+    keys
+}
+
+/// Hit-test a tap against the keypad; `None` = gap / outside.
+/// Consumed by touch handling once reader-core input logic lands.
+#[allow(dead_code)]
+pub fn key_at(x: i32, y: i32) -> Option<KeyAction> {
+    key_rects()
+        .iter()
+        .find(|k| x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h)
+        .map(|k| k.action)
+}
+
+/// Draw the numeric keypad (placeholder rendering; see module note).
+pub fn draw_keypad(fb: &mut Framebuffer, renderer: &TextRenderer) {
+    draw_keypad_keys(fb, renderer, &key_rects(), false);
+}
+
+/// Draw an arbitrary key set sharing the catalog keypad geometry.
+/// `disabled` greys every key out (lock-screen cooldown: taps ignored
+/// until the countdown ends, docs/ui.md「锁屏冷却」).
+pub fn draw_keypad_keys(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    keys: &[KeyRect],
+    disabled: bool,
+) {
+    for key in keys {
+        let (bg, fg, px) = if disabled {
+            let px = if matches!(key.action, KeyAction::Digit(_)) {
+                20.0
+            } else {
+                16.0
+            };
+            (NAV_BG, MUTED, px)
+        } else {
+            match key.action {
+                KeyAction::Digit(_) => (SURFACE, INK, 20.0),
+                KeyAction::Backspace | KeyAction::Cancel | KeyAction::Clear => (NAV_BG, INK, 16.0),
+                KeyAction::Confirm => (ACCENT, SURFACE, 16.0),
+            }
+        };
+        fb.fill_rect(key.x, key.y, key.w, key.h, bg);
+        fb.stroke_rect(key.x, key.y, key.w, key.h, BORDER);
+        let w = renderer.text_width(key.label, px);
+        renderer.draw_text(
+            fb,
+            key.label,
+            key.x as f32 + (key.w as f32 - w) / 2.0,
+            key.y as f32 + key.h as f32 / 2.0 + px * 0.36,
+            px,
+            fg,
+        );
+    }
+}
+
+/// Catalog screen in jump mode: input box (48px), three chapter rows
+/// (56px each, current highlighted), numeric keypad, bottom nav.
+/// `chapters` are `(number, title)` placeholder rows around the
+/// current chapter; `input` is the digits typed so far.
+pub fn render_catalog_jump(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    book_title: &str,
+    input: &str,
+    total_chapters: usize,
+    chapters: &[(usize, &str)],
+    current_chapter: usize,
+) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, &format!("目录 · {book_title}"));
+
+    // Jump input box: 跳到第 [128] 章        共 256 章
+    let input_y = TOP_BAR_H + 4;
+    fb.fill_rect(
+        MARGIN as i32,
+        input_y,
+        WIDTH as i32 - 16,
+        MIN_TAP_H,
+        SURFACE,
+    );
+    fb.stroke_rect(MARGIN as i32, input_y, WIDTH as i32 - 16, MIN_TAP_H, BORDER);
+    let baseline = input_y as f32 + 32.0;
+    let mut pen = renderer.draw_text(fb, "跳到第 ", MARGIN + 14.0, baseline, 15.0, INK);
+    pen = renderer.draw_text(fb, input, pen, baseline + 3.0, 24.0, ACCENT);
+    renderer.draw_text(fb, " 章", pen, baseline, 15.0, INK);
+    let total = format!("共 {total_chapters} 章");
+    let tw = renderer.text_width(&total, 13.0);
+    renderer.draw_text(
+        fb,
+        &total,
+        WIDTH as f32 - MARGIN - 14.0 - tw,
+        baseline,
+        13.0,
+        MUTED,
+    );
+
+    // Chapter rows around the current chapter.
+    let list_y = input_y + MIN_TAP_H + 4;
+    for (i, (number, title)) in chapters.iter().take(3).enumerate() {
+        let y = list_y + i as i32 * LIST_ROW_H;
+        if *number == current_chapter {
+            fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, HIGHLIGHT);
+        }
+        let row_baseline = y as f32 + 35.0;
+        renderer.draw_text(
+            fb,
+            &format!("第{number}章"),
+            MARGIN + 6.0,
+            row_baseline,
+            13.0,
+            MUTED,
+        );
+        renderer.draw_text(fb, title, MARGIN + 68.0, row_baseline, 16.0, INK);
+        if *number == current_chapter {
+            let tag = "当前";
+            let tw = renderer.text_width(tag, 11.0);
+            let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
+            fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, ACCENT);
+            renderer.draw_text(fb, tag, tag_x as f32 + 8.0, y as f32 + 32.0, 11.0, SURFACE);
+        }
+        fb.hline(0, y + LIST_ROW_H - 1, WIDTH as i32, RULE);
+    }
+
+    draw_keypad(fb, renderer);
+
+    draw_bottom_nav(
+        fb,
+        renderer,
+        &[
+            NavCell {
+                label: "主屏",
+                active: false,
+            },
+            NavCell {
+                label: "书架",
+                active: false,
+            },
+            NavCell {
+                label: "目录",
+                active: true,
+            },
+            NavCell {
+                label: "阅读",
+                active: false,
+            },
+            NavCell {
+                label: "设置",
+                active: false,
+            },
+        ],
+    );
+}
+
+// ---- Lock screen (4-digit PIN) ----------------------------------------
+//
+// Only shown when a PIN has been set in 设置; with no PIN (the
+// default) boot goes straight to the home screen and this screen is
+// skipped entirely. The PIN itself is never stored — only a salted
+// hash — and this is a casual-access barrier, not real encryption
+// (a 4-digit space is tiny; docs/ui.md「锁屏 PIN 规则」).
+//
+// Wrong PIN: dots shake and clear. Escalating cooldown (iPhone-style):
+// from the 3rd consecutive wrong entry the keypad locks for
+// 1min -> 5min -> 10min (capped); during cooldown the keypad is
+// greyed out, taps are ignored, and the remaining time counts down
+// on screen. The wrong-entry count and cooldown state live in NVS so
+// a reboot cannot bypass them; with no reliable RTC the countdown
+// runs on accumulated powered-on time (power-off time does not
+// count). A correct PIN resets the counter. The input/cooldown state
+// machine itself belongs to reader-core/firmware later; the sim only
+// draws placeholder states and exposes hit-test geometry.
+//
+// Layout reuses the catalog keypad geometry exactly (same key_rects
+// positions, KEYPAD_Y included): clock/date/PIN dots live above it,
+// a hint line below. Function row relabels 取消 -> 清空.
+
+pub const PIN_LEN: usize = 4;
+/// PIN dot diameter / center spacing.
+pub const PIN_DOT_D: i32 = 18;
+pub const PIN_DOT_GAP: i32 = 36;
+pub const PIN_DOTS_Y: i32 = 196;
+
+/// Consecutive wrong entries before cooldown starts, and the
+/// cooldown ladder in seconds (3rd wrong -> 1min, 4th -> 5min,
+/// 5th and beyond -> 10min cap). Placeholder constants for the
+/// firmware state machine; the sim only renders the cooldown state.
+// Consumed by the firmware/reader-core state machine later; in the
+// sim they are exercised by unit tests only.
+#[allow(dead_code)]
+pub const COOLDOWN_AFTER_WRONG: u32 = 3;
+#[allow(dead_code)]
+pub const COOLDOWN_LADDER_SECS: [u32; 3] = [60, 300, 600];
+
+/// Cooldown seconds for the `wrong_count`-th consecutive wrong entry
+/// (0 = no cooldown yet). Correct entry resets the count to 0.
+#[allow(dead_code)] // firmware state machine; unit-tested here
+pub fn cooldown_secs(wrong_count: u32) -> u32 {
+    if wrong_count < COOLDOWN_AFTER_WRONG {
+        0
+    } else {
+        let idx = (wrong_count - COOLDOWN_AFTER_WRONG) as usize;
+        COOLDOWN_LADDER_SECS[idx.min(COOLDOWN_LADDER_SECS.len() - 1)]
+    }
+}
+
+/// Lock-screen keys: identical geometry to the catalog keypad, with
+/// the middle function key relabelled 清空 (clear all digits) instead
+/// of 取消. Confirm submits early; entering the 4th digit also
+/// submits automatically (firmware semantics, docs/ui.md).
+pub fn lock_key_rects() -> [KeyRect; 13] {
+    let mut keys = key_rects();
+    keys[11].action = KeyAction::Clear;
+    keys[11].label = "清空";
+    keys
+}
+
+/// Hit-test a tap against the lock keypad; `None` = gap / outside.
+/// During cooldown the firmware ignores taps entirely.
+#[allow(dead_code)]
+pub fn lock_key_at(x: i32, y: i32) -> Option<KeyAction> {
+    lock_key_rects()
+        .iter()
+        .find(|k| x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h)
+        .map(|k| k.action)
+}
+
+fn fill_circle(fb: &mut Framebuffer, cx: i32, cy: i32, r: i32, color: Color) {
+    for y in cy - r..=cy + r {
+        for x in cx - r..=cx + r {
+            if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
+                fb.blend(x, y, color, 1.0);
+            }
+        }
+    }
+}
+
+fn draw_centered(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    text: &str,
+    baseline: f32,
+    px: f32,
+    color: Color,
+) {
+    let w = renderer.text_width(text, px);
+    renderer.draw_text(fb, text, (WIDTH as f32 - w) / 2.0, baseline, px, color);
+}
+
+/// Lock screen placeholder state. `entered` = digits typed so far
+/// (0..=4, dots filled); `error` = just entered a wrong PIN (dots
+/// cleared, red hint — the shake itself is firmware animation);
+/// `cooldown_secs` = Some(remaining) while the keypad is locked out
+/// (greyed keys + countdown line, dots empty).
+pub fn render_lock(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    entered: usize,
+    error: bool,
+    cooldown_secs: Option<u32>,
+) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "已锁定");
+
+    // Clock + date placeholders (real time source TBD, docs/hardware.md).
+    draw_centered(fb, renderer, "21:36", 104.0, 52.0, INK);
+    draw_centered(fb, renderer, "12 月 24 日", 132.0, 15.0, MUTED);
+    draw_centered(fb, renderer, "输入四位数 PIN", 168.0, 16.0, INK);
+
+    // PIN dots: filled accent = entered, hollow ring = empty.
+    let entered = if error || cooldown_secs.is_some() {
+        0
+    } else {
+        entered.min(PIN_LEN)
+    };
+    let first_cx = WIDTH as i32 / 2 - (PIN_LEN as i32 - 1) * PIN_DOT_GAP / 2;
+    for i in 0..PIN_LEN {
+        let cx = first_cx + i as i32 * PIN_DOT_GAP;
+        if i < entered {
+            fill_circle(fb, cx, PIN_DOTS_Y, PIN_DOT_D / 2, ACCENT);
+        } else {
+            fill_circle(fb, cx, PIN_DOTS_Y, PIN_DOT_D / 2, BORDER);
+            fill_circle(fb, cx, PIN_DOTS_Y, PIN_DOT_D / 2 - 2, PAPER);
+        }
+    }
+
+    // Status line between dots and keypad (keypad top = KEYPAD_Y).
+    if let Some(remaining) = cooldown_secs {
+        let text = format!(
+            "输错次数过多，请在 {}:{:02} 后重试",
+            remaining / 60,
+            remaining % 60
+        );
+        draw_centered(fb, renderer, &text, 238.0, 15.0, ACCENT);
+    } else if error {
+        draw_centered(fb, renderer, "密码错误，请重试", 238.0, 15.0, ACCENT);
+    }
+
+    draw_keypad_keys(fb, renderer, &lock_key_rects(), cooldown_secs.is_some());
+
+    // Below-keypad hint (display only, not tappable).
+    let hint = if cooldown_secs.is_some() {
+        "冷却期间键盘禁用，重启不能绕过"
+    } else {
+        "默认无密码时自动跳过本屏"
+    };
+    draw_centered(fb, renderer, hint, 458.0, 13.0, MUTED);
+}
+
+// ---- Home screen (app grid) -------------------------------------------
+//
+// 2x2 grid of big tiles, 136x136px each (spec: at least 120x120),
+// 16px margins and gaps (16 + 136 + 16 + 136 + 16 = 320). First tile
+// is 电子书; the rest are placeholders (2048 etc. reserved) that route
+// to a 敬请期待 page. Tiles come from a static app registry concept:
+// {id, name, glyph, color, enabled} — adding an app means adding a
+// registry entry plus its screen; disabled entries show 敬请期待.
+// The registry/state machine proper belongs to firmware/reader-core
+// later; the sim draws placeholder tiles and exposes hit geometry.
+
+pub const TILE_SIZE: i32 = 136;
+pub const TILE_GAP: i32 = 16;
+pub const TILE_GRID_X: i32 = 16;
+pub const TILE_GRID_Y: i32 = 72;
+
+/// One home-screen app tile (placeholder registry entry).
+pub struct AppTile {
+    pub name: &'static str,
+    pub sub: &'static str,
+    /// Big glyph drawn in the icon block (no image assets on device).
+    pub glyph: &'static str,
+    pub color: Color,
+    /// False = placeholder slot, tapping opens the 敬请期待 page.
+    pub enabled: bool,
+}
+
+pub const HOME_APPS: [AppTile; 4] = [
+    AppTile {
+        name: "电子书",
+        sub: "书架 · 阅读",
+        glyph: "书",
+        color: ACCENT,
+        enabled: true,
+    },
+    AppTile {
+        name: "2048",
+        sub: "敬请期待",
+        glyph: "2",
+        color: rgb(0x4C, 0x64, 0x55),
+        enabled: false,
+    },
+    AppTile {
+        name: "音乐",
+        sub: "敬请期待",
+        glyph: "乐",
+        color: rgb(0x54, 0x62, 0x7E),
+        enabled: false,
+    },
+    AppTile {
+        name: "工具箱",
+        sub: "敬请期待",
+        glyph: "具",
+        color: rgb(0x7A, 0x5C, 0x3E),
+        enabled: false,
+    },
+];
+
+/// Tile rectangles in registry order (row-major 2x2).
+pub fn app_tile_rects() -> [(i32, i32, i32, i32); 4] {
+    let mut rects = [(0, 0, TILE_SIZE, TILE_SIZE); 4];
+    for (i, rect) in rects.iter_mut().enumerate() {
+        let col = i as i32 % 2;
+        let row = i as i32 / 2;
+        rect.0 = TILE_GRID_X + col * (TILE_SIZE + TILE_GAP);
+        rect.1 = TILE_GRID_Y + row * (TILE_SIZE + TILE_GAP);
+    }
+    rects
+}
+
+/// Hit-test a tap against the app grid; returns the registry index.
+/// Consumed by touch handling once the firmware state machine lands.
+#[allow(dead_code)]
+pub fn app_at(x: i32, y: i32) -> Option<usize> {
+    app_tile_rects()
+        .iter()
+        .position(|&(tx, ty, tw, th)| x >= tx && x < tx + tw && y >= ty && y < ty + th)
+}
+
+/// Home screen: status bar + 2x2 app grid + hint line. No bottom nav
+/// (the grid is the navigation; e-book screens return here via the
+/// 主屏 cell in their bottom nav).
+pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
+    fb.clear(PAPER);
+    draw_top_bar(fb, renderer, "主屏");
+
+    for (app, (x, y, w, h)) in HOME_APPS.iter().zip(app_tile_rects()) {
+        fb.fill_rect(x, y, w, h, SURFACE);
+        fb.stroke_rect(x, y, w, h, BORDER);
+        // Icon block: 56x56 color square with a big glyph.
+        let icon = 56;
+        let ix = x + (w - icon) / 2;
+        let iy = y + 16;
+        fb.fill_rect(ix, iy, icon, icon, app.color);
+        let gw = renderer.text_width(app.glyph, 32.0);
+        renderer.draw_text(
+            fb,
+            app.glyph,
+            ix as f32 + (icon as f32 - gw) / 2.0,
+            iy as f32 + 41.0,
+            32.0,
+            SURFACE,
+        );
+        draw_centered_at(fb, renderer, app.name, (x, w), y as f32 + 100.0, 20.0, INK);
+        let sub_color = if app.enabled { MUTED } else { ACCENT };
+        draw_centered_at(
+            fb,
+            renderer,
+            app.sub,
+            (x, w),
+            y as f32 + 124.0,
+            13.0,
+            sub_color,
+        );
+    }
+
+    draw_centered(fb, renderer, "点按方块打开应用", 404.0, 13.0, MUTED);
+}
+
+/// Center text horizontally within `[x, x + w)` (`span` = `(x, w)`).
+fn draw_centered_at(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    text: &str,
+    span: (i32, i32),
+    baseline: f32,
+    px: f32,
+    color: Color,
+) {
+    let (x, w) = span;
+    let tw = renderer.text_width(text, px);
+    renderer.draw_text(
+        fb,
+        text,
+        x as f32 + (w as f32 - tw) / 2.0,
+        baseline,
+        px,
+        color,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_geometry_is_19_by_21() {
+        assert_eq!(body_width(), 304.0);
+        assert_eq!(body_width() / BODY_PX, 19.0); // ~19 chars/line
+        assert_eq!(lines_per_page(), 21);
+        // Top bar + 21 lines + bottom nav fits the 480px panel.
+        assert!(
+            TOP_BAR_H as f32 + LINES_PER_PAGE as f32 * LINE_H + BOTTOM_NAV_H as f32
+                <= HEIGHT as f32
+        );
+    }
+
+    #[test]
+    fn tappable_areas_meet_minimums() {
+        const { assert!(BOTTOM_NAV_H >= MIN_TAP_H) };
+        const { assert!(LIST_ROW_H >= 56) };
+        for key in key_rects() {
+            assert!(key.h >= MIN_TAP_H, "key {:?} too short", key.action);
+            assert!(key.w >= MIN_TAP_H, "key {:?} too narrow", key.action);
+            assert!(key.x >= 0 && key.x + key.w <= WIDTH as i32);
+            assert!(key.y + key.h <= HEIGHT as i32 - BOTTOM_NAV_H);
+        }
+    }
+
+    #[test]
+    fn hot_zones_are_left_and_right_thirds() {
+        assert_eq!(HOT_ZONE_W, 106);
+        assert_eq!(HOT_NEXT_X, 214);
+        let mid_y = HEIGHT as i32 / 2;
+        assert_eq!(tap_zone(0, mid_y), TapZone::PrevPage);
+        assert_eq!(tap_zone(105, mid_y), TapZone::PrevPage);
+        assert_eq!(tap_zone(106, mid_y), TapZone::Menu);
+        assert_eq!(tap_zone(213, mid_y), TapZone::Menu);
+        assert_eq!(tap_zone(214, mid_y), TapZone::NextPage);
+        assert_eq!(tap_zone(319, mid_y), TapZone::NextPage);
+        // Chrome never turns a page.
+        assert_eq!(tap_zone(10, 5), TapZone::Chrome);
+        assert_eq!(tap_zone(310, HEIGHT as i32 - 5), TapZone::Chrome);
+    }
+
+    #[test]
+    fn keypad_hit_testing() {
+        // Center of "1", center of 确认, and a gap between keys.
+        assert_eq!(
+            key_at(KEYPAD_X + KEY_W / 2, KEYPAD_Y + KEY_H / 2),
+            Some(KeyAction::Digit(1))
+        );
+        let confirm = key_rects()[12];
+        assert_eq!(
+            key_at(confirm.x + confirm.w / 2, confirm.y + confirm.h / 2),
+            Some(KeyAction::Confirm)
+        );
+        assert_eq!(
+            key_at(KEYPAD_X + KEY_W + KEY_GAP / 2, KEYPAD_Y + KEY_H / 2),
+            None
+        );
+        assert_eq!(key_at(0, 0), None);
+    }
+
+    #[test]
+    fn lock_keypad_reuses_catalog_geometry() {
+        // Same rectangles as the catalog keypad; only the middle
+        // function key changes meaning （取消 -> 清空）.
+        for (lock, catalog) in lock_key_rects().iter().zip(key_rects().iter()) {
+            assert_eq!(
+                (lock.x, lock.y, lock.w, lock.h),
+                (catalog.x, catalog.y, catalog.w, catalog.h)
+            );
+            assert!(lock.h >= MIN_TAP_H);
+        }
+        assert_eq!(lock_key_rects()[11].action, KeyAction::Clear);
+        assert_eq!(lock_key_rects()[11].label, "清空");
+        assert_eq!(
+            lock_key_at(KEYPAD_X + KEY_W / 2, KEYPAD_Y + KEY_H / 2),
+            Some(KeyAction::Digit(1))
+        );
+        // PIN dots sit between the status bar and the keypad.
+        const { assert!(PIN_DOTS_Y - PIN_DOT_D / 2 > TOP_BAR_H) };
+        const { assert!(PIN_DOTS_Y + PIN_DOT_D / 2 < KEYPAD_Y) };
+    }
+
+    #[test]
+    fn cooldown_ladder_escalates_and_caps() {
+        // First two wrong entries: shake + clear only, no lockout.
+        assert_eq!(cooldown_secs(0), 0);
+        assert_eq!(cooldown_secs(1), 0);
+        assert_eq!(cooldown_secs(2), 0);
+        // From the 3rd: 1min -> 5min -> 10min cap.
+        assert_eq!(cooldown_secs(3), 60);
+        assert_eq!(cooldown_secs(4), 300);
+        assert_eq!(cooldown_secs(5), 600);
+        assert_eq!(cooldown_secs(99), 600);
+    }
+
+    #[test]
+    fn home_tiles_are_big_and_fit() {
+        // Spec: every tile at least 120x120, generous gaps.
+        const { assert!(TILE_SIZE >= 120) };
+        const { assert!(TILE_GAP >= 12) };
+        for (x, y, w, h) in app_tile_rects() {
+            assert_eq!((w, h), (TILE_SIZE, TILE_SIZE));
+            assert!(x >= 0 && x + w <= WIDTH as i32);
+            assert!(y > TOP_BAR_H && y + h < HEIGHT as i32);
+        }
+        // First tile is 电子书 and enabled; the rest are placeholders.
+        assert_eq!(HOME_APPS[0].name, "电子书");
+        assert!(HOME_APPS[0].enabled);
+        assert!(HOME_APPS[1..]
+            .iter()
+            .all(|a| !a.enabled && a.sub == "敬请期待"));
+        // Hit testing: tile centers hit, the gap between tiles misses.
+        for (i, (x, y, w, h)) in app_tile_rects().iter().enumerate() {
+            assert_eq!(app_at(x + w / 2, y + h / 2), Some(i));
+        }
+        assert_eq!(
+            app_at(
+                TILE_GRID_X + TILE_SIZE + TILE_GAP / 2,
+                TILE_GRID_Y + TILE_SIZE / 2
+            ),
+            None
+        );
+        assert_eq!(app_at(0, 0), None);
+    }
+}

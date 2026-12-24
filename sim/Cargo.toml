@@ -1,0 +1,26 @@
+[package]
+name = "fanqie-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop simulator for the fanqie-mp4 reader (320x480 framebuffer, offscreen PNG + optional window)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# Window mode (minifb). Off by default so the simulator builds and runs
+# headless (offscreen PNG rendering) in CI / sandbox environments.
+window = ["dep:minifb"]
+
+[dependencies]
+# Font rasterization (pure Rust, supports TTC collections via index).
+ab_glyph = "0.2"
+minifb = { version = "0.28", optional = true }
+
+# TODO(reader-core integration): once crates/reader-core lands, depend on it
+# for real pagination / chapter detection / bookmark state instead of the
+# placeholder layout in src/layout.rs. Kept commented out so sim builds
+# standalone while reader-core is developed in parallel.
+# reader-core = { path = "../crates/reader-core" }
+
+[profile.release]
+opt-level = 2
