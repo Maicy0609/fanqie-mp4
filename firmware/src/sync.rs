@@ -33,12 +33,12 @@
 //! 账号 Cookie**——账号凭证只在服务端。token 绝不进
 //! 日志（sync-client 的 Debug 已脱敏，本层也不打 headers）。
 
-use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use embedded_svc::http::client::Client;
 use embedded_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy};
+use esp_idf_svc::io::Write as _;
 use reader_core::keyboard::{TextInput, TextInputOutcome, TextKey};
 use sync_client::{
     parse_chapter, parse_directory, token_keyboard, validate_token, HttpMethod, HttpRequest,
@@ -107,6 +107,9 @@ impl SyncService {
         self.token.is_some()
     }
 
+    /// 离线缓存只读视图（书架 UI 接入时用）。
+    /// TODO: 书架 UI 接入后去掉 allow。
+    #[allow(dead_code)]
     pub fn cache(&self) -> &OfflineCache {
         &self.cache
     }
@@ -346,7 +349,6 @@ fn execute_http(request: &HttpRequest) -> std::result::Result<(u16, Vec<u8>), St
             String::from("连不上服务器，请检查地址与 Wi-Fi")
         })?;
     if let Some(body) = &request.body {
-        use std::io::Write as _;
         req.write_all(body).map_err(|e| {
             log::warn!("sync: http write failed: {e:?}");
             String::from("发送请求失败")
