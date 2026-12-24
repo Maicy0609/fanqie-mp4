@@ -1,0 +1,16 @@
+[package]
+name = "reader-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-logic core for the JC3248W535C (ESP32-S3) Fanqie novel reader: CJK pagination, TXT chapter detection, u64 bookmark packing, reading state machine"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["std"]
+# `std` is only a convenience for host-side testing/tooling. The core logic
+# itself never uses std: the crate is `#![no_std]` + `alloc` either way, so
+# `cargo build --no-default-features` must keep passing.
+std = []
+
+[dependencies]
+# Intentionally empty: zero-dependency core logic (no regex, no unicode-width).

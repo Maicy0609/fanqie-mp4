@@ -1,0 +1,82 @@
+//! `reader-core` — pure-logic core for the JC3248W535C (ESP32-S3, 3.5"
+//! 320×480) self-built Fanqie novel reader.
+//!
+//! Everything in this crate is local, deterministic logic with no hardware
+//! and no network access:
+//!
+//! - [`layout`] — Chinese text pagination (full/half width, kinsoku
+//!   line-break rules, paragraph indent) for a 16px font on 320×480.
+//! - [`book`] — TXT chapter detection (hand-written matching, no regex).
+//! - [`bookmark`] — book id + char offset packed into a single `u64`
+//!   (one NVS key, atomic update; see scheme doc §5.4).
+//! - [`state`] — reading / light-sleep / deep-sleep / menu state machine
+//!   (scheme doc §5.3). It only emits [`state::Action`]s; the firmware
+//!   layer executes them against real hardware.
+//! - [`num_input`] — number-only input method for quick chapter jump
+//!   from the table of contents, plus the shared 3×4 keypad geometry
+//!   (big touch targets) for sim/firmware drawing.
+//! - [`glyph`] — missing-glyph fallback: characters the bitmap font
+//!   cannot draw become `□` (or are skipped) and are counted.
+//! - [`encoding`] — TXT decoding seam: BOM handling, fault-tolerant
+//!   UTF-8 cleaning, and the [`encoding::GbkDecoder`] trait the caller
+//!   implements (the GBK table itself stays out of this crate).
+//! - [`pin`] — lock-screen 4-digit PIN: auto-submit keypad entry,
+//!   hash-only storage (deliberately not cryptographic), iPhone-style
+//!   escalating cool-down lockout (3rd failure → 1 min, 4th → 5 min,
+//!   5th+ → 10 min cap) that persists across reboots, and the
+//!   settings set/change/clear flow. Default is *no PIN*: the lock
+//!   screen is skipped until the user sets one.
+//! - [`nav`] — app registry （电子书 + three placeholder slots),
+//!   home-screen 2×2 grid geometry, and the Lock → Home →
+//!   Ebook/Placeholder navigation state machine.
+//! - [`settings`] — device settings packed into one `u64` (PIN
+//!   enabled, deep-sleep [`settings::WakeTarget`], backlight/font
+//!   levels, …) with reserved bits for future options.
+//!
+//! Network sync against the self-hosted `fanqie-api-collection` service is
+//! deliberately *not* in this crate.
+//!
+//! # `no_std`
+//!
+//! The crate is `#![no_std]` + `alloc` unconditionally. The default `std`
+//! feature exists only as a host-testing convenience and enables nothing in
+//! the core logic, so the firmware can depend on this crate with
+//! `default-features = false`.
+//!
+//! All code here is original; no external code was borrowed.
+
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod book;
+pub mod bookmark;
+pub mod encoding;
+pub mod glyph;
+pub mod layout;
+pub mod nav;
+pub mod num_input;
+pub mod pin;
+pub mod settings;
+pub mod state;
+
+pub use book::{parse_book, Book, Chapter};
+pub use bookmark::Bookmark;
+pub use encoding::{
+    decode_txt, DecodedTxt, EncodingHint, GbkDecoder, NoGbkDecoder, TranscodeError,
+};
+pub use glyph::{apply_missing_glyph_fallback, FallbackResult, GlyphSet, MissingGlyphPolicy};
+pub use layout::{paginate, LayoutConfig, Line, Page};
+pub use nav::{
+    app_at, app_entry, layout_app_grid, AppEntry, AppId, IconId, Nav, NavConfig, NavEvent,
+    NavOutcome, Screen, APPS,
+};
+pub use num_input::{layout_keypad, Key, KeypadLayout, NumInput, NumInputOutcome, Rect};
+pub use pin::{
+    LockoutState, PinCredential, PinGate, PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage,
+};
+pub use settings::{Settings, WakeTarget};
+pub use state::{Action, Event, ReadingState, State, StateConfig};
