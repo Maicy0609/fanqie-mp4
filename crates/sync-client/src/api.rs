@@ -33,6 +33,15 @@ pub const ACCOUNT_PACING_MS: u32 = 1_000;
 /// token 由用户自设，128 足够；超限多半是粘错了整串内容。
 pub const MAX_TOKEN_CHARS: usize = 128;
 
+/// 搜索关键词最大字符数。书名/作者名搜索 64 字足够；
+/// 超限多半是误粘了整段文本，本地直接拒绝不发请求。
+pub const MAX_SEARCH_QUERY_CHARS: usize = 64;
+
+/// 搜索小说 tab 的 `tab_type`（fanqie-api-collection
+/// docs/API.md 搜索接口）。设备端只做小说：短剧/视频等
+/// 其它 tab 一律不请求、不解析。
+pub const SEARCH_TAB_NOVEL: u64 = 3;
+
 /// id 合法性上限：文档要求 id 纯数字、为正、≤19 位。
 const MAX_ID_DIGITS: usize = 19;
 /// 进度 `index`（章序号）上限：文档本地校验 ≤10000。
@@ -178,7 +187,7 @@ fn normalize_base_url(input: &str) -> Result<String, ConfigError> {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_DIGITS
         && id.bytes().all(|b| b.is_ascii_digit())
@@ -252,6 +261,23 @@ impl SyncConfig {
             Some(body),
             true,
         )
+    }
+
+    /// 搜索小说：`GET /api/v1/search?query=<urlencoded>&tab_type=3`
+    /// （小说 tab；短剧/视频等其它 tab 设备端不碰）。
+    /// 关键词先校验（见 [`validate_search_query`]）再
+    /// percent-encode；校验失败不发请求。
+    pub fn search_request(&self, query: &str) -> Result<HttpRequest, SyncError> {
+        let query = validate_search_query(query)?;
+        Ok(self.request(
+            HttpMethod::Get,
+            &format!(
+                "/api/v1/search?query={}&tab_type={SEARCH_TAB_NOVEL}",
+                percent_encode(&query)
+            ),
+            None,
+            false,
+        ))
     }
 
     /// 章节目录：`GET /api/v1/books/{book_id}/directory`，
@@ -347,6 +373,8 @@ pub enum SyncError {
     InvalidId,
     /// 进度 index 超界，未发出请求。
     InvalidProgress,
+    /// 搜索关键词不合法（空/含控制字符/超长），未发出请求。
+    InvalidQuery,
     /// HTTP 401：token 不对。
     Unauthorized,
     /// HTTP 403：account 路由关闭或账号写未开启。
@@ -368,6 +396,7 @@ impl SyncError {
         match self {
             SyncError::InvalidId => String::from("书籍编号不合法"),
             SyncError::InvalidProgress => String::from("阅读进度超出范围"),
+            SyncError::InvalidQuery => String::from("请输入搜索关键词（不超过 64 字）"),
             SyncError::Unauthorized => String::from("Token 不对，请检查同步 Token"),
             SyncError::AccountDisabled => String::from("服务端未开启账号功能（或账号写未开启）"),
             SyncError::RateLimited => String::from("同步太频繁，请稍后再试"),
@@ -391,6 +420,65 @@ pub struct ShelfBook {
     pub book_id: String,
     pub title: String,
     pub author: String,
+}
+
+/// 校验并归一搜索关键词：去首尾空白；内部空格保留
+/// （percent-encode 时编码），控制字符与超长拒绝。
+pub fn validate_search_query(input: &str) -> Result<String, SyncError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS
+    {
+        return Err(SyncError::InvalidQuery);
+    }
+    Ok(String::from(trimmed))
+}
+
+/// RFC 3986 percent-encode：unreserved（`A-Za-z0-9-._~`）
+/// 原样，其余按 UTF-8 字节 `%XX`（空格 `%20` 不用 `+`，
+/// 避免服务端把书名里的 `+` 误解）。手写，不引 url 库。
+fn percent_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// 搜索命中的一本小说（容错提取后的最小模型）。
+/// 上游字段缺失时对应 `Option` 为 None，不编造数值；
+/// `title` 缺失时为空串（条目仍保留，靠 book_id 可用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SearchHit {
+    pub book_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub word_count: Option<u64>,
+    pub chapter_count: Option<u64>,
+}
+
+impl SearchHit {
+    /// 转成本地书架条目：未下载、远程章数以搜索结果的
+    /// chapter_count 为初步值（正式更新前仍会查目录刷新）。
+    pub fn to_local_book(&self) -> reader_core::shelf::LocalBook {
+        reader_core::shelf::LocalBook {
+            book_id: self.book_id.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            word_count: self.word_count,
+            chapter_count: self.chapter_count,
+            local_latest_chapter: 0,
+            remote_latest_chapter: self.chapter_count.and_then(|n| u32::try_from(n).ok()),
+        }
+    }
 }
 
 /// 目录一章。`index` 是目录中的位置（0 起）；进度回传的
@@ -568,6 +656,122 @@ pub fn parse_shelf(status: u16, body: &[u8]) -> Result<Vec<ShelfBook>, SyncError
         });
     }
     Ok(books)
+}
+
+/// 只认字符串形态的文本字段（标题/作者）：数字形态不
+/// 字符串化冒充标题；空串/纯空白视为缺失，继续试下一候选名。
+fn field_text(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(String::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+/// 计数字段（字数/章数）：数字或数字字符串双形态，
+/// 容忍千分位逗号与整数值浮点（`123.0`）；负数/非数值
+/// 视为缺失，继续试下一候选名。
+fn field_count(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        match obj.get(key) {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    return Some(v);
+                }
+                if let Some(f) = n.as_f64() {
+                    if f.is_finite() && f >= 0.0 {
+                        return Some(f as u64);
+                    }
+                }
+            }
+            Some(Value::String(s)) => {
+                let cleaned: String = s.trim().chars().filter(|c| *c != ',').collect();
+                if let Ok(v) = cleaned.parse::<u64>() {
+                    return Some(v);
+                }
+                if let Ok(f) = cleaned.parse::<f64>() {
+                    if f.is_finite() && f >= 0.0 {
+                        return Some(f as u64);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 解析搜索响应：容器 `search_tabs[].data[].book_data`
+/// （fanqie-api-collection docs/API.md）。**只取
+/// `tab_type == 3` 的小说 tab**，其它 tab（短剧/视频等）
+/// 与缺 `tab_type` 的 tab 一律忽略，设备端只做小说。
+/// book_data 内字段多候选容错、字符串/数字双形态，
+/// 缺字段为 None；book_id 不合法的条目跳过；同 book_id
+/// 去重保留首次出现。未经真实服务联调验证，联调后收紧。
+pub fn parse_search(status: u16, body: &[u8]) -> Result<Vec<SearchHit>, SyncError> {
+    let value = parse_body(status, body)?;
+    check_business_code(&value)?;
+    let tabs = value
+        .get("data")
+        .and_then(|d| d.get("search_tabs"))
+        .or_else(|| value.get("search_tabs"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| SyncError::Malformed(String::from("search: search_tabs missing")))?;
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for tab in tabs {
+        // tab_type 数字/字符串双形态；缺失或非小说 tab 跳过。
+        if field_count(tab, &["tab_type", "tabType"]) != Some(SEARCH_TAB_NOVEL) {
+            continue;
+        }
+        let Some(entries) = tab.get("data").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            // 文档形状是 {book_data:{..}}；条目本身带 book_id
+            // 时也认（容错，不依赖单一嵌套层级）。
+            let inner = entry.get("book_data").unwrap_or(entry);
+            let Some(book_id) = field_string(inner, &["book_id", "id", "bookId"])
+                .or_else(|| field_string(entry, &["book_id", "id", "bookId"]))
+            else {
+                continue;
+            };
+            if !valid_id(&book_id) || hits.iter().any(|h| h.book_id == book_id) {
+                continue;
+            }
+            hits.push(SearchHit {
+                title: field_text(inner, &["book_name", "title", "name"]).unwrap_or_default(),
+                author: field_text(inner, &["author", "author_name", "authorName"]),
+                word_count: field_count(
+                    inner,
+                    &[
+                        "word_count",
+                        "word_number",
+                        "word_num",
+                        "wordCount",
+                        "total_word_count",
+                    ],
+                ),
+                chapter_count: field_count(
+                    inner,
+                    &[
+                        "chapter_count",
+                        "serial_count",
+                        "chapter_num",
+                        "chapter_number",
+                        "chapterCount",
+                        "total_chapter_count",
+                        "serial_num",
+                    ],
+                ),
+                book_id,
+            });
+        }
+    }
+    Ok(hits)
 }
 
 /// 解析阅读进度列表响应（library progress_list）。
@@ -946,6 +1150,86 @@ mod tests {
             parse_progress_update_ack(200, null_payload),
             Err(SyncError::Business { .. })
         ));
+    }
+
+    #[test]
+    fn search_request_encodes_query_and_pins_novel_tab() {
+        let req = config().search_request(" 斗破 苍穹+1 ").unwrap();
+        assert_eq!(req.method, HttpMethod::Get);
+        assert!(!req.account);
+        assert!(req.body.is_none());
+        // 中文 UTF-8 percent-encode、空格 %20、+ 编码不裸奔。
+        assert_eq!(
+            req.url,
+            "http://192.168.1.10:18921/api/v1/search?query=\
+             %E6%96%97%E7%A0%B4%20%E8%8B%8D%E7%A9%B9%2B1&tab_type=3"
+        );
+        assert_eq!(config().search_request("   "), Err(SyncError::InvalidQuery));
+        assert_eq!(
+            config().search_request("a\tb"),
+            Err(SyncError::InvalidQuery)
+        );
+        let long = "书".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+        assert_eq!(config().search_request(&long), Err(SyncError::InvalidQuery));
+        // unreserved 原样保留。
+        assert_eq!(percent_encode("Az09-._~"), "Az09-._~");
+    }
+
+    #[test]
+    fn parse_search_only_novel_tab_and_tolerates_fields() {
+        // mock 按文档容器构造：search_tabs[].data[].book_data，
+        // 混入短剧 tab（tab_type=1）与无 tab_type 的 tab，
+        // 都必须被忽略；字段名/形态逐条换着测容错。
+        let body = r#"{"code":0,"data":{"search_tabs":[
+            {"tab_type":1,"data":[{"book_data":{"book_id":"999","book_name":"短剧不碰"}}]},
+            {"data":[{"book_data":{"book_id":"888","book_name":"无 tab 类型忽略"}}]},
+            {"tab_type":"3","data":[
+                {"book_data":{"book_id":"111","book_name":"书一","author":"作者甲",
+                              "word_count":"1,234,567","chapter_count":320}},
+                {"book_data":{"book_id":222,"title":"书二","author_name":"作者乙",
+                              "word_number":88000,"serial_count":"45"}},
+                {"book_data":{"book_id":"333","name":"书三"}},
+                {"book_data":{"book_id":"111","book_name":"重复去重"}},
+                {"book_data":{"book_id":"bad","book_name":"跳过"}},
+                {"book_data":{"book_name":"无 id 跳过"}}
+            ]}
+        ]}}"#
+            .as_bytes();
+        let hits = parse_search(200, body).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].title, "书一");
+        assert_eq!(hits[0].author.as_deref(), Some("作者甲"));
+        assert_eq!(hits[0].word_count, Some(1_234_567));
+        assert_eq!(hits[0].chapter_count, Some(320));
+        assert_eq!(hits[1].book_id, "222");
+        assert_eq!(hits[1].word_count, Some(88_000));
+        assert_eq!(hits[1].chapter_count, Some(45));
+        // 缺字段为 None，不编造。
+        assert_eq!(hits[2].author, None);
+        assert_eq!(hits[2].word_count, None);
+        assert_eq!(hits[2].chapter_count, None);
+        // 转本地书架：未下载、远程章数取搜索值。
+        let local = hits[0].to_local_book();
+        assert_eq!(local.local_latest_chapter, 0);
+        assert_eq!(local.remote_latest_chapter, Some(320));
+        assert_eq!(hits[2].to_local_book().remote_latest_chapter, None);
+    }
+
+    #[test]
+    fn parse_search_empty_and_error_shapes() {
+        // 小说 tab 无结果是空列表，不是错误。
+        let body = r#"{"code":0,"data":{"search_tabs":[{"tab_type":3,"data":[]}]}}"#.as_bytes();
+        assert_eq!(parse_search(200, body), Ok(Vec::new()));
+        // 容器缺失是 Malformed；业务码/HTTP 错误照常区分。
+        assert!(matches!(
+            parse_search(200, br#"{"code":0,"data":{}}"#),
+            Err(SyncError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_search(200, br#"{"code":110,"message":"empty"}"#),
+            Err(SyncError::Business { code: 110, .. })
+        ));
+        assert_eq!(parse_search(401, b"{}"), Err(SyncError::Unauthorized));
     }
 
     #[test]

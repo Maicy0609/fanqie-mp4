@@ -42,6 +42,10 @@
 //! - [`wifi`] — Wi-Fi connection flow （手动扫描、扫完关射频、
 //!   选 SSID、输密码、连接中/成功/失败重试） as pure logic that
 //!   emits actions for the firmware radio layer.
+//! - [`shelf`] — local bookshelf model （本地书架）: downloaded vs
+//!   remote chapter counts, pure update planning (pending chapter
+//!   range per book), and the hand-written `FQSHELF/1` TF index
+//!   file format with bad-line tolerance.
 //!
 //! Network sync against the self-hosted `fanqie-api-collection` service is
 //! deliberately *not* in this crate.
@@ -73,6 +77,7 @@ pub mod nav;
 pub mod num_input;
 pub mod pin;
 pub mod settings;
+pub mod shelf;
 pub mod state;
 pub mod wifi;
 
@@ -101,6 +106,9 @@ pub use pin::{
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
     Settings, WakeTarget,
+};
+pub use shelf::{
+    plan_update, LocalBook, Shelf, ShelfAdd, ShelfParse, UpdatePlan, SHELF_INDEX_HEADER,
 };
 pub use state::{Action, Event, ReadingState, State, StateConfig};
 pub use wifi::{

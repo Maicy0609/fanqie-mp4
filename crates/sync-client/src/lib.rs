@@ -16,10 +16,13 @@
 //!
 //! # 分工（同步阻塞，无运行时）
 //!
-//! - 本 crate：请求构造（[`SyncConfig`] 的 `*_request` 方法）、
+//! - 本 crate：请求构造（[`SyncConfig`] 的 `*_request` 方法，
+//!   含小说搜索 `search_request`，只取小说 tab）、
 //!   serde 响应解析、进度冲突策略（[`resolve_progress`]）、
 //!   离线缓存（[`OfflineCache`]）、手动同步状态机
-//!   （[`SyncFlow`]）。无网络、无时钟、无 async 运行时依赖，
+//!   （[`SyncFlow`]）、本地书架一键更新状态机
+//!   （[`UpdateFlow`]：逐本检测→逐章下载、失败保留可重试）。
+//!   无网络、无时钟、无 async 运行时依赖，
 //!   host 上可用 mock 响应完整单测。
 //! - 固件层：用 esp-idf-svc 的**阻塞** HTTP 客户端逐个执行
 //!   状态机产出的 [`HttpRequest`]，把状态码与响应体喂回
@@ -56,14 +59,16 @@ mod flow;
 mod progress;
 
 pub use api::{
-    parse_chapter, parse_directory, parse_progress_list, parse_progress_update_ack, parse_shelf,
-    token_keyboard, validate_token, ChapterContent, ChapterMeta, ConfigError, HttpMethod,
-    HttpRequest, ProgressUpdate, ShelfBook, SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS,
-    MAX_TOKEN_CHARS,
+    parse_chapter, parse_directory, parse_progress_list, parse_progress_update_ack, parse_search,
+    parse_shelf, token_keyboard, validate_search_query, validate_token, ChapterContent,
+    ChapterMeta, ConfigError, HttpMethod, HttpRequest, ProgressUpdate, SearchHit, ShelfBook,
+    SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS,
+    SEARCH_TAB_NOVEL,
 };
 pub use cache::{CachedChapter, OfflineCache, DEFAULT_CHAPTER_CACHE_BYTES};
 pub use flow::{
-    sync_back_button_rect, sync_button_rect, sync_status_banner_rect, SyncAction, SyncFlow,
-    SyncStage, SyncState, SyncSummary, SYNC_BUTTON_COUNT,
+    sync_back_button_rect, sync_button_rect, sync_status_banner_rect, BookUpdateResult, SyncAction,
+    SyncFlow, SyncStage, SyncState, SyncSummary, UpdateAction, UpdateEvent, UpdateFlow,
+    UpdatePhase, UpdateState, UpdateStep, UpdateSummary, SYNC_BUTTON_COUNT,
 };
 pub use progress::{resolve_progress, ConflictDecision, LocalProgress, RemoteProgress};

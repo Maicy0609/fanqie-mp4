@@ -18,6 +18,16 @@
 //! 判定结果（采用服务端/待回传清单）随 Done 一起交给
 //! 调用方落缓存：状态机不直接改 [`OfflineCache`]，避免
 //! 同步中途失败把缓存改一半。书架同理，成功才整体替换。
+//!
+//! # 一键更新（[`UpdateFlow`]）
+//!
+//! 本地书架「一键更新」是另一台独立状态机：逐本查目录
+//! （检测远程章数）→ 逐章下载本地缺失的尾部章节 → 下一本。
+//! 同样手动触发、串行阻塞、失败停住不自动重试；失败/取消
+//! 保留已完成进度，[`UpdateFlow::retry`] 从失败的那一步
+//! 续跑，已下载章节不重下。每章下载完成即以
+//! [`UpdateAction::ChapterReady`] 交给调用方落 TF 卡，
+//! 进度事件（哪本书/第几章/共几章）走 [`UpdateEvent`]。
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -27,9 +37,12 @@ use alloc::vec::Vec;
 
 use reader_core::num_input::Rect;
 
+use reader_core::shelf::LocalBook;
+
 use crate::api::{
-    parse_progress_list, parse_progress_update_ack, parse_shelf, HttpRequest, ProgressUpdate,
-    ShelfBook, SyncConfig, SyncError,
+    parse_chapter, parse_directory, parse_progress_list, parse_progress_update_ack, parse_shelf,
+    valid_id, ChapterContent, ChapterMeta, HttpRequest, ProgressUpdate, ShelfBook, SyncConfig,
+    SyncError,
 };
 use crate::progress::{resolve_progress, ConflictDecision, LocalProgress, RemoteProgress};
 
@@ -341,6 +354,597 @@ impl SyncFlow {
     }
 }
 
+// ---- 一键更新状态机 ----
+
+/// 一键更新进行到哪一步（失败定位与状态文案用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// 逐本查目录、检测远程章数。
+    Checking,
+    /// 逐章下载本地缺失的尾部章节。
+    Downloading,
+}
+
+impl UpdatePhase {
+    pub fn label(&self) -> &'static str {
+        match self {
+            UpdatePhase::Checking => "检测更新",
+            UpdatePhase::Downloading => "下载新章节",
+        }
+    }
+}
+
+/// 一本书在本次一键更新中的结果（汇总与失败保留用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookUpdateResult {
+    pub book_id: String,
+    pub title: String,
+    /// 开始时本地已有章数（连续计数，见 reader-core shelf）。
+    pub local_before: u32,
+    /// 目录检测到的远程总章数；None = 还没检测到这本。
+    pub remote_latest: Option<u32>,
+    /// 本次已下载章节的目录序号（0 起，按下载顺序）。
+    /// 失败时已下载的保留在此，retry 不重下。
+    pub downloaded_chapters: Vec<u32>,
+}
+
+impl BookUpdateResult {
+    pub fn downloaded_count(&self) -> usize {
+        self.downloaded_chapters.len()
+    }
+}
+
+/// 一键更新汇总：几本共几章。Done 时是最终结果，
+/// Failed/Cancelled 时是「已完成部分」的快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateSummary {
+    /// 已完成目录检测的书数。
+    pub books_checked: usize,
+    /// 有新章节下载的书数。
+    pub books_updated: usize,
+    /// 本次共下载章数。
+    pub chapters_downloaded: usize,
+    /// 逐本结果（只含已检测或已有下载的书，书架顺序）。
+    pub per_book: Vec<BookUpdateResult>,
+    /// 输入中 book_id 不合法被跳过的书（不发请求）。
+    pub skipped_book_ids: Vec<String>,
+}
+
+impl UpdateSummary {
+    pub fn message(&self) -> String {
+        format!(
+            "更新完成：检测 {} 本，{} 本有新章节，共下载 {} 章",
+            self.books_checked, self.books_updated, self.chapters_downloaded
+        )
+    }
+}
+
+/// 一键更新状态（UI 按此画横幅与按钮可用性）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Running {
+        phase: UpdatePhase,
+        book_id: String,
+        title: String,
+        /// 第几本（0 起）/ 共几本。
+        book_pos: usize,
+        book_count: usize,
+        /// 正在下载的章目录序号（0 起）；检测阶段为 None。
+        chapter_index: Option<u32>,
+        /// 本书远程总章数；检测完成前为 None。
+        chapter_total: Option<u32>,
+    },
+    Done(UpdateSummary),
+    /// 失败停住（不自动重试）：已完成部分在 summary 里，
+    /// [`UpdateFlow::retry`] 从失败步续跑。
+    Failed {
+        phase: UpdatePhase,
+        book_id: Option<String>,
+        message: String,
+        summary: UpdateSummary,
+    },
+    /// 用户取消：已完成部分保留，[`UpdateFlow::retry`] 可续跑。
+    Cancelled {
+        summary: UpdateSummary,
+    },
+}
+
+impl UpdateState {
+    pub fn message(&self) -> String {
+        match self {
+            UpdateState::Idle => String::from("未更新。点「一键更新」检测并下载新章节"),
+            UpdateState::Running {
+                phase,
+                title,
+                book_pos,
+                book_count,
+                chapter_index,
+                chapter_total,
+                ..
+            } => match (phase, chapter_index, chapter_total) {
+                (UpdatePhase::Downloading, Some(index), Some(total)) => format!(
+                    "更新中（{}/{}）：《{}》第 {} / {} 章…",
+                    book_pos + 1,
+                    book_count,
+                    title,
+                    index + 1,
+                    total
+                ),
+                _ => format!(
+                    "更新中（{}/{}）：{}《{}》…",
+                    book_pos + 1,
+                    book_count,
+                    phase.label(),
+                    title
+                ),
+            },
+            UpdateState::Done(summary) => summary.message(),
+            UpdateState::Failed {
+                message, summary, ..
+            } => format!(
+                "更新失败：{}（已下载 {} 章，可重试续跑）",
+                message, summary.chapters_downloaded
+            ),
+            UpdateState::Cancelled { summary } => format!(
+                "已取消更新（已下载 {} 章，可继续）",
+                summary.chapters_downloaded
+            ),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, UpdateState::Running { .. })
+    }
+}
+
+/// 一键更新进度事件（UI 横幅/日志用；与动作分开，
+/// 事件只报进度、不要求执行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateEvent {
+    /// 开始检测一本书的目录。
+    Checking {
+        book_id: String,
+        title: String,
+        book_pos: usize,
+        book_count: usize,
+    },
+    /// 检测完成：远程共 `remote_latest` 章，待下载 `pending` 章。
+    Checked {
+        book_id: String,
+        title: String,
+        book_pos: usize,
+        book_count: usize,
+        remote_latest: u32,
+        pending: u32,
+    },
+    /// 一章下载完成：哪本书、第几章（`chapter_index` 0 起，
+    /// 本书共 `chapter_total` 章）、本次待下载进度
+    /// `pending_pos`/`pending_total`、累计已下载章数。
+    ChapterProgress {
+        book_id: String,
+        title: String,
+        book_pos: usize,
+        book_count: usize,
+        chapter_index: u32,
+        chapter_total: u32,
+        pending_pos: u32,
+        pending_total: u32,
+        chapters_downloaded_total: usize,
+    },
+    /// 一本书处理完（无新章节时 downloaded 为 0）。
+    BookDone {
+        book_id: String,
+        title: String,
+        book_pos: usize,
+        book_count: usize,
+        downloaded: usize,
+        remote_latest: u32,
+    },
+    /// 全部完成，带最终汇总。
+    Finished { summary: UpdateSummary },
+    /// 失败停住（已完成部分保留在状态机的 summary 里）。
+    Failed {
+        book_id: Option<String>,
+        message: String,
+    },
+}
+
+/// 一键更新产出的动作，固件逐个执行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// 阻塞执行这个 HTTP 请求，响应喂回 `on_response`；
+    /// 传输失败喂 `on_transport_error`。
+    Http(HttpRequest),
+    /// 一章正文已下载：调用方落 TF 卡并推进本地书架的
+    /// `local_latest_chapter` 到 `chapter_index + 1`。
+    /// 状态机在交付后即视为该章完成——调用方必须在喂回
+    /// 下一个响应前完成落盘（阻塞执行天然满足）。
+    ChapterReady {
+        book_id: String,
+        chapter_index: u32,
+        content: ChapterContent,
+    },
+}
+
+/// 状态机每一步的产出：要执行的动作 + 进度事件。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateStep {
+    pub actions: Vec<UpdateAction>,
+    pub events: Vec<UpdateEvent>,
+}
+
+impl UpdateStep {
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.events.is_empty()
+    }
+}
+
+/// 单本书的工作状态（状态机内部游标）。
+struct BookWork {
+    book: LocalBook,
+    remote_latest: Option<u32>,
+    directory: Vec<ChapterMeta>,
+    /// 待下载章节在 directory 中的位置（按顺序）。
+    pending: Vec<usize>,
+    /// pending 中下一个要下载的位置。
+    next_pending: usize,
+    downloaded_chapters: Vec<u32>,
+}
+
+impl BookWork {
+    fn result(&self) -> BookUpdateResult {
+        BookUpdateResult {
+            book_id: self.book.book_id.clone(),
+            title: self.book.title.clone(),
+            local_before: self.book.local_latest_chapter,
+            remote_latest: self.remote_latest,
+            downloaded_chapters: self.downloaded_chapters.clone(),
+        }
+    }
+}
+
+/// 本地书架一键更新状态机：逐本检测 → 逐章下载。
+///
+/// 输入是本地书架快照（[`LocalBook`] 列表，含每本本地已
+/// 下载章数）。**不自动联网**：只有用户手动 `start()` 才
+/// 发请求；失败/取消保留已完成进度，`retry()` 从失败步
+/// 续跑、已下载章节不重下。重复 book_id 去重（保留首次），
+/// book_id 不合法的书跳过并记入汇总 `skipped_book_ids`。
+pub struct UpdateFlow {
+    config: Option<SyncConfig>,
+    state: UpdateState,
+    books: Vec<BookWork>,
+    current: usize,
+    phase: UpdatePhase,
+    skipped_book_ids: Vec<String>,
+}
+
+impl Default for UpdateFlow {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl UpdateFlow {
+    pub fn new(config: Option<SyncConfig>) -> Self {
+        Self {
+            config,
+            state: UpdateState::Idle,
+            books: Vec::new(),
+            current: 0,
+            phase: UpdatePhase::Checking,
+            skipped_book_ids: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &UpdateState {
+        &self.state
+    }
+
+    /// 当前已完成部分的汇总快照（任何状态都可查）。
+    pub fn summary(&self) -> UpdateSummary {
+        let per_book: Vec<BookUpdateResult> = self
+            .books
+            .iter()
+            .filter(|w| w.remote_latest.is_some() || !w.downloaded_chapters.is_empty())
+            .map(BookWork::result)
+            .collect();
+        UpdateSummary {
+            books_checked: self
+                .books
+                .iter()
+                .filter(|w| w.remote_latest.is_some())
+                .count(),
+            books_updated: self
+                .books
+                .iter()
+                .filter(|w| !w.downloaded_chapters.is_empty())
+                .count(),
+            chapters_downloaded: self.books.iter().map(|w| w.downloaded_chapters.len()).sum(),
+            per_book,
+            skipped_book_ids: self.skipped_book_ids.clone(),
+        }
+    }
+
+    /// 设置/更换配置。更新进行中拒绝更换。
+    pub fn set_config(&mut self, config: Option<SyncConfig>) -> bool {
+        if self.state.is_running() {
+            return false;
+        }
+        self.config = config;
+        true
+    }
+
+    /// 用户手动开始一键更新。无配置时进 Failed（游标保留，
+    /// 设置好配置后 `retry()` 续跑）；书单为空直接 Done。
+    /// 进行中重复调用忽略。
+    pub fn start(&mut self, books: Vec<LocalBook>) -> UpdateStep {
+        if self.state.is_running() {
+            return UpdateStep::default();
+        }
+        self.books = Vec::new();
+        self.skipped_book_ids = Vec::new();
+        for book in books {
+            if !valid_id(&book.book_id) {
+                self.skipped_book_ids.push(book.book_id);
+            } else if !self.books.iter().any(|w| w.book.book_id == book.book_id) {
+                self.books.push(BookWork {
+                    book,
+                    remote_latest: None,
+                    directory: Vec::new(),
+                    pending: Vec::new(),
+                    next_pending: 0,
+                    downloaded_chapters: Vec::new(),
+                });
+            }
+        }
+        self.current = 0;
+        self.phase = UpdatePhase::Checking;
+        let mut step = UpdateStep::default();
+        if self.books.is_empty() {
+            self.finish(&mut step);
+            return step;
+        }
+        if self.config.is_none() {
+            self.fail(&mut step, "请先设置服务器地址与同步 Token");
+            return step;
+        }
+        self.issue_current(&mut step);
+        step
+    }
+
+    /// 取消：停在 Cancelled，已完成部分保留，`retry()` 续跑。
+    /// 已发出请求的迟到响应会被 `on_response` 忽略。
+    pub fn cancel(&mut self) -> UpdateStep {
+        if self.state.is_running() {
+            self.state = UpdateState::Cancelled {
+                summary: self.summary(),
+            };
+        }
+        UpdateStep::default()
+    }
+
+    /// 从失败/取消处续跑：检测失败重查同一本目录，
+    /// 下载失败重下同一章，已完成章节不重下。
+    /// 其它状态调用无动作。
+    pub fn retry(&mut self) -> UpdateStep {
+        if !matches!(
+            self.state,
+            UpdateState::Failed { .. } | UpdateState::Cancelled { .. }
+        ) {
+            return UpdateStep::default();
+        }
+        let mut step = UpdateStep::default();
+        if self.current >= self.books.len() {
+            self.finish(&mut step);
+            return step;
+        }
+        if self.config.is_none() {
+            self.fail(&mut step, "请先设置服务器地址与同步 Token");
+            return step;
+        }
+        self.issue_current(&mut step);
+        step
+    }
+
+    /// 固件把 HTTP 响应喂回，返回下一步动作与进度事件。
+    pub fn on_response(&mut self, status: u16, body: &[u8]) -> UpdateStep {
+        if !self.state.is_running() || self.current >= self.books.len() {
+            return UpdateStep::default();
+        }
+        let mut step = UpdateStep::default();
+        match self.phase {
+            UpdatePhase::Checking => match parse_directory(status, body) {
+                Ok(directory) => {
+                    let remote_latest = directory.len() as u32;
+                    let (book_id, title, pending_count) = {
+                        let work = &mut self.books[self.current];
+                        work.remote_latest = Some(remote_latest);
+                        // 待下载 = 目录序号 >= 本地已有章数的尾部；
+                        // 本地比远程还多（远程缩水）时为空，不删本地。
+                        work.pending = directory
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, meta)| meta.index >= work.book.local_latest_chapter)
+                            .map(|(pos, _)| pos)
+                            .collect();
+                        work.directory = directory;
+                        work.next_pending = 0;
+                        (
+                            work.book.book_id.clone(),
+                            work.book.title.clone(),
+                            work.pending.len() as u32,
+                        )
+                    };
+                    step.events.push(UpdateEvent::Checked {
+                        book_id: book_id.clone(),
+                        title: title.clone(),
+                        book_pos: self.current,
+                        book_count: self.books.len(),
+                        remote_latest,
+                        pending: pending_count,
+                    });
+                    if pending_count == 0 {
+                        step.events.push(UpdateEvent::BookDone {
+                            book_id,
+                            title,
+                            book_pos: self.current,
+                            book_count: self.books.len(),
+                            downloaded: 0,
+                            remote_latest,
+                        });
+                        self.current += 1;
+                        self.phase = UpdatePhase::Checking;
+                        self.issue_current(&mut step);
+                    } else {
+                        self.phase = UpdatePhase::Downloading;
+                        self.issue_current(&mut step);
+                    }
+                }
+                Err(e) => self.fail(&mut step, &e.message()),
+            },
+            UpdatePhase::Downloading => {
+                let (book_id, item_id, chapter_index) = {
+                    let work = &self.books[self.current];
+                    let meta = &work.directory[work.pending[work.next_pending]];
+                    (work.book.book_id.clone(), meta.item_id.clone(), meta.index)
+                };
+                match parse_chapter(status, body, &book_id, &item_id) {
+                    Ok(content) => {
+                        let (title, pending_pos, pending_total, chapter_total, downloaded) = {
+                            let work = &mut self.books[self.current];
+                            work.downloaded_chapters.push(chapter_index);
+                            work.next_pending += 1;
+                            (
+                                work.book.title.clone(),
+                                work.next_pending as u32,
+                                work.pending.len() as u32,
+                                work.remote_latest.unwrap_or(0),
+                                work.downloaded_chapters.len(),
+                            )
+                        };
+                        step.actions.push(UpdateAction::ChapterReady {
+                            book_id: book_id.clone(),
+                            chapter_index,
+                            content,
+                        });
+                        step.events.push(UpdateEvent::ChapterProgress {
+                            book_id: book_id.clone(),
+                            title: title.clone(),
+                            book_pos: self.current,
+                            book_count: self.books.len(),
+                            chapter_index,
+                            chapter_total,
+                            pending_pos,
+                            pending_total,
+                            chapters_downloaded_total: self.summary().chapters_downloaded,
+                        });
+                        if (pending_pos as usize) < pending_total as usize {
+                            self.issue_current(&mut step);
+                        } else {
+                            step.events.push(UpdateEvent::BookDone {
+                                book_id,
+                                title,
+                                book_pos: self.current,
+                                book_count: self.books.len(),
+                                downloaded,
+                                remote_latest: chapter_total,
+                            });
+                            self.current += 1;
+                            self.phase = UpdatePhase::Checking;
+                            self.issue_current(&mut step);
+                        }
+                    }
+                    Err(e) => self.fail(&mut step, &e.message()),
+                }
+            }
+        }
+        step
+    }
+
+    /// 传输层失败（连不上/超时等，固件已归类成用户文案）。
+    pub fn on_transport_error(&mut self, message: String) -> UpdateStep {
+        let mut step = UpdateStep::default();
+        if self.state.is_running() {
+            self.fail(&mut step, &SyncError::Transport(message).message());
+        }
+        step
+    }
+
+    /// 发出当前步的请求（检测目录或下载当前章），并把状态
+    /// 置为 Running；无书可处理时收尾 Done。
+    fn issue_current(&mut self, step: &mut UpdateStep) {
+        if self.current >= self.books.len() {
+            self.finish(step);
+            return;
+        }
+        let Some(config) = &self.config else {
+            self.fail(step, "配置已丢失");
+            return;
+        };
+        let work = &self.books[self.current];
+        let book_id = work.book.book_id.clone();
+        let title = work.book.title.clone();
+        let request = match self.phase {
+            UpdatePhase::Checking => {
+                step.events.push(UpdateEvent::Checking {
+                    book_id: book_id.clone(),
+                    title: title.clone(),
+                    book_pos: self.current,
+                    book_count: self.books.len(),
+                });
+                config.directory_request(&book_id)
+            }
+            UpdatePhase::Downloading => {
+                let meta = &work.directory[work.pending[work.next_pending]];
+                config.chapter_request(&book_id, &meta.item_id)
+            }
+        };
+        match request {
+            Ok(request) => {
+                let work = &self.books[self.current];
+                self.state = UpdateState::Running {
+                    phase: self.phase,
+                    book_id,
+                    title,
+                    book_pos: self.current,
+                    book_count: self.books.len(),
+                    chapter_index: match self.phase {
+                        UpdatePhase::Downloading => {
+                            Some(work.directory[work.pending[work.next_pending]].index)
+                        }
+                        UpdatePhase::Checking => None,
+                    },
+                    chapter_total: work.remote_latest,
+                };
+                step.actions.push(UpdateAction::Http(request));
+            }
+            Err(e) => self.fail(step, &e.message()),
+        }
+    }
+
+    fn finish(&mut self, step: &mut UpdateStep) {
+        let summary = self.summary();
+        self.state = UpdateState::Done(summary.clone());
+        step.events.push(UpdateEvent::Finished { summary });
+    }
+
+    fn fail(&mut self, step: &mut UpdateStep, message: &str) {
+        let book_id = self.books.get(self.current).map(|w| w.book.book_id.clone());
+        self.state = UpdateState::Failed {
+            phase: self.phase,
+            book_id: book_id.clone(),
+            message: String::from(message),
+            summary: self.summary(),
+        };
+        step.events.push(UpdateEvent::Failed {
+            book_id,
+            message: String::from(message),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +1051,224 @@ mod tests {
                 assert_eq!(message, "连不上服务器");
             }
             other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    fn update_flow() -> UpdateFlow {
+        UpdateFlow::new(Some(
+            SyncConfig::new("192.168.1.10:18921", "fqtest").unwrap(),
+        ))
+    }
+
+    fn local_book(id: &str, title: &str, local_latest: u32) -> LocalBook {
+        let mut book = LocalBook::new(String::from(id), String::from(title));
+        book.local_latest_chapter = local_latest;
+        book
+    }
+
+    fn directory_body(chapters: u32, item_base: u32) -> Vec<u8> {
+        let items: Vec<String> = (0..chapters)
+            .map(|i| {
+                alloc::format!(
+                    "{{\"item_id\":\"{}\",\"title\":\"第{}章\"}}",
+                    item_base + i,
+                    i + 1
+                )
+            })
+            .collect();
+        alloc::format!(
+            "{{\"code\":0,\"data\":{{\"item_data_list\":[{}]}}}}",
+            items.join(",")
+        )
+        .into_bytes()
+    }
+
+    fn chapter_body(title: &str) -> Vec<u8> {
+        alloc::format!(
+            "{{\"code\":0,\"data\":{{\"title\":\"{title}\",\"content\":\"<p>正文{title}</p>\"}}}}"
+        )
+        .into_bytes()
+    }
+
+    fn http_url(step: &UpdateStep) -> String {
+        match step.actions.iter().find_map(|a| match a {
+            UpdateAction::Http(req) => Some(req.url.clone()),
+            _ => None,
+        }) {
+            Some(url) => url,
+            None => panic!("expected Http action, got {:?}", step.actions),
+        }
+    }
+
+    #[test]
+    fn update_checks_then_downloads_tail_per_book() {
+        let mut flow = update_flow();
+        // 书一本地 2 章、远程 4 章 → 下第 3、4 章；
+        // 书二本地 1 章、远程 1 章 → 无新章节。
+        let step = flow.start(vec![
+            local_book("111", "书一", 2),
+            local_book("222", "书二", 1),
+        ]);
+        assert!(http_url(&step).ends_with("/api/v1/books/111/directory"));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checking {
+                book_pos: 0,
+                book_count: 2,
+                ..
+            }
+        ));
+
+        let step = flow.on_response(200, &directory_body(4, 9001));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checked {
+                remote_latest: 4,
+                pending: 2,
+                ..
+            }
+        ));
+        assert!(http_url(&step).contains("/api/v1/chapters/9003?book_id=111"));
+
+        let step = flow.on_response(200, &chapter_body("第三章"));
+        // 正文交付 + 进度事件（哪本书/第几章/共几章）。
+        assert!(matches!(
+            &step.actions[0],
+            UpdateAction::ChapterReady {
+                chapter_index: 2,
+                content,
+                ..
+            } if content.title == "第三章"
+        ));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::ChapterProgress {
+                chapter_index: 2,
+                chapter_total: 4,
+                pending_pos: 1,
+                pending_total: 2,
+                chapters_downloaded_total: 1,
+                ..
+            }
+        ));
+        assert!(http_url(&step).contains("/api/v1/chapters/9004?book_id=111"));
+
+        let step = flow.on_response(200, &chapter_body("第四章"));
+        assert!(step
+            .events
+            .iter()
+            .any(|e| matches!(e, UpdateEvent::BookDone { downloaded: 2, .. })));
+        // 自动进入下一本检测。
+        assert!(http_url(&step).ends_with("/api/v1/books/222/directory"));
+
+        let step = flow.on_response(200, &directory_body(1, 8001));
+        assert!(step.actions.is_empty());
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.books_checked, 2);
+                assert_eq!(summary.books_updated, 1);
+                assert_eq!(summary.chapters_downloaded, 2);
+                assert_eq!(summary.per_book[0].downloaded_chapters, vec![2, 3]);
+                assert_eq!(summary.per_book[1].downloaded_count(), 0);
+                assert!(summary.message().contains("共下载 2 章"));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_failure_keeps_completed_and_retry_resumes_same_chapter() {
+        let mut flow = update_flow();
+        flow.start(vec![local_book("111", "书一", 0)]);
+        flow.on_response(200, &directory_body(2, 9001));
+        flow.on_response(200, &chapter_body("第一章"));
+        // 第二章下载失败：停住，已下载的第一章保留。
+        let step = flow.on_response(500, b"{}");
+        assert!(step.actions.is_empty());
+        match flow.state() {
+            UpdateState::Failed {
+                phase,
+                summary,
+                message,
+                ..
+            } => {
+                assert_eq!(*phase, UpdatePhase::Downloading);
+                assert_eq!(summary.chapters_downloaded, 1);
+                assert_eq!(summary.per_book[0].downloaded_chapters, vec![0]);
+                assert!(message.contains("500"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // 迟到响应不复活；retry 重下第二章而不是从头来。
+        assert!(flow.on_response(200, &chapter_body("第二章")).is_empty());
+        let step = flow.retry();
+        assert!(http_url(&step).contains("/api/v1/chapters/9002?book_id=111"));
+        flow.on_response(200, &chapter_body("第二章"));
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.chapters_downloaded, 2);
+                assert_eq!(summary.per_book[0].downloaded_chapters, vec![0, 1]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_cancel_and_check_failure_resume() {
+        let mut flow = update_flow();
+        flow.start(vec![local_book("111", "书一", 0)]);
+        // 检测阶段传输失败 → retry 重查目录。
+        flow.on_transport_error(String::from("连不上服务器"));
+        assert!(matches!(
+            flow.state(),
+            UpdateState::Failed {
+                phase: UpdatePhase::Checking,
+                ..
+            }
+        ));
+        let step = flow.retry();
+        assert!(http_url(&step).ends_with("/api/v1/books/111/directory"));
+        flow.on_response(200, &directory_body(1, 9001));
+        // 下载中取消 → Cancelled 保留进度，retry 续下同一章。
+        flow.cancel();
+        assert!(matches!(flow.state(), UpdateState::Cancelled { .. }));
+        assert!(flow.on_response(200, &chapter_body("第一章")).is_empty());
+        let step = flow.retry();
+        assert!(http_url(&step).contains("/api/v1/chapters/9001?book_id=111"));
+        flow.on_response(200, &chapter_body("第一章"));
+        assert!(matches!(flow.state(), UpdateState::Done(_)));
+    }
+
+    #[test]
+    fn update_no_config_empty_and_skipped_books() {
+        // 无配置：Failed 且游标保留，配好后 retry 续跑。
+        let mut flow = UpdateFlow::default();
+        let step = flow.start(vec![local_book("111", "书一", 0)]);
+        assert!(step.actions.is_empty());
+        assert!(matches!(flow.state(), UpdateState::Failed { .. }));
+        assert!(flow.set_config(Some(
+            SyncConfig::new("192.168.1.10:18921", "fqtest").unwrap()
+        )));
+        assert!(http_url(&flow.retry()).ends_with("/api/v1/books/111/directory"));
+
+        // 空书单直接 Done；不合法 id 跳过记账、重复去重。
+        let mut flow = update_flow();
+        flow.start(Vec::new());
+        assert!(matches!(flow.state(), UpdateState::Done(_)));
+        let step = flow.start(vec![
+            local_book("bad", "坏 id", 0),
+            local_book("111", "书一", 0),
+            local_book("111", "书一重复", 0),
+        ]);
+        assert!(http_url(&step).ends_with("/api/v1/books/111/directory"));
+        flow.on_response(200, &directory_body(0, 9001));
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.skipped_book_ids, vec!["bad"]);
+                assert_eq!(summary.books_checked, 1);
+                assert_eq!(summary.chapters_downloaded, 0);
+            }
+            other => panic!("expected Done, got {other:?}"),
         }
     }
 
