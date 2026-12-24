@@ -15,6 +15,8 @@
 //! - [`num_input`] — number-only input method for quick chapter jump
 //!   from the table of contents, plus the shared 3×4 keypad geometry
 //!   (big touch targets) for sim/firmware drawing.
+//! - [`font`] — `FQF1` bitmap-font blob reader (16/20/24px tiers,
+//!   GB2312 subset; binary-search index, `□` fallback + counting).
 //! - [`glyph`] — missing-glyph fallback: characters the bitmap font
 //!   cannot draw become `□` (or are skipped) and are counted.
 //! - [`encoding`] — TXT decoding seam: BOM handling, fault-tolerant
@@ -63,6 +65,7 @@ extern crate std;
 pub mod book;
 pub mod bookmark;
 pub mod encoding;
+pub mod font;
 pub mod glyph;
 pub mod keyboard;
 pub mod layout;
@@ -78,6 +81,7 @@ pub use bookmark::Bookmark;
 pub use encoding::{
     decode_txt, DecodedTxt, EncodingHint, GbkDecoder, NoGbkDecoder, TranscodeError,
 };
+pub use font::{BitmapFont, FontError, Glyph, MissingGlyphCounter};
 pub use glyph::{apply_missing_glyph_fallback, FallbackResult, GlyphSet, MissingGlyphPolicy};
 pub use keyboard::{
     input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,

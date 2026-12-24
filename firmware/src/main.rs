@@ -23,6 +23,7 @@ mod backlight;
 mod board;
 mod bookmark;
 mod display;
+mod font;
 mod power;
 #[cfg(feature = "qemu")]
 mod qemu;
@@ -53,7 +54,7 @@ use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::wifi::WifiState;
 
-/// 骨架阶段的屏状态：阅读占位页 / 设置占位页 / Wi-Fi 屏 /
+/// 骨架阶段的屏状态：阅读占位页 / 设置页 / Wi-Fi 屏 /
 /// 服务器地址键盘。完整导航状态机（锁屏→主屏→电子书）在
 /// reader-core nav，接入时替换这里，不要在此长出第二套导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +168,7 @@ fn main() {
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
     let mut display = match display::Display::new() {
         Ok(mut d) => {
-            d.render_placeholder();
+            d.render_reading_placeholder(current.offset);
             if let Err(e) = d.flush_full_frame() {
                 log::error!("first frame flush failed: {e:?}");
             }
@@ -245,10 +246,16 @@ fn main() {
         if let Some(service) = wifi_service.as_mut() {
             service.tick(delta_ms);
         }
-        // 非阅读屏周期重绘占位色块（扫描已用秒数/连接状态
+        // 非阅读屏周期重绘（扫描已用秒数/连接状态
         // 变化靠它刷新；完整 UI 后改为状态变化才重绘）。
         if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
-            render_screen(&mut display, screen, wifi_service.as_ref());
+            render_screen(
+                &mut display,
+                screen,
+                wifi_service.as_ref(),
+                &device_settings,
+                current.offset,
+            );
             last_redraw = Instant::now();
         }
 
@@ -274,10 +281,16 @@ fn main() {
                                 ui::TapZone::NextPage => Some(1),
                                 ui::TapZone::Menu => {
                                     // TODO: 菜单页（目录/数字跳章/亮度）；
-                                    // 骨架阶段中间热区进设置占位页，
+                                    // 骨架阶段中间热区进设置页，
                                     // Wi-Fi 入口在设置里。
                                     screen = Screen::Settings;
-                                    render_screen(&mut display, screen, wifi_service.as_ref());
+                                    render_screen(
+                                        &mut display,
+                                        screen,
+                                        wifi_service.as_ref(),
+                                        &device_settings,
+                                        current.offset,
+                                    );
                                     last_redraw = Instant::now();
                                     None
                                 }
@@ -290,12 +303,24 @@ fn main() {
                                 &mut device_settings,
                                 wifi_service.as_mut(),
                             );
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                            );
                             last_redraw = Instant::now();
                         }
                         Screen::Wifi => {
                             screen = handle_wifi_tap(point.x, point.y, wifi_service.as_mut());
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                            );
                             last_redraw = Instant::now();
                         }
                         Screen::ServerKeyboard { return_to_wifi } => {
@@ -316,7 +341,13 @@ fn main() {
                                     }
                                 }
                             }
-                            render_screen(&mut display, screen, wifi_service.as_ref());
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                            );
                             last_redraw = Instant::now();
                         }
                     }
@@ -357,7 +388,7 @@ fn main() {
 
             // 顺序（方案书 §5.3/§5.4）：先整帧刷新，后写书签 commit。
             if let Some(d) = display.as_mut() {
-                d.render_placeholder();
+                d.render_reading_placeholder(current.offset);
                 if let Err(e) = d.flush_full_frame() {
                     log::error!("frame flush failed: {e:?}");
                 }
@@ -406,26 +437,48 @@ fn main() {
     }
 }
 
-/// 按当前屏渲染占位色块并整帧刷新。完整 UI（字库/文字）
-/// 接入后替换，见 display 模块各 render_*_placeholder 的 TODO。
+/// 按当前屏渲染真文字界面并整帧刷新（字库见 font 模块：
+/// TF 三档为主、内置 16px 兜底）。
 fn render_screen(
     display: &mut Option<display::Display>,
     screen: Screen,
     wifi_service: Option<&wifi::WifiService>,
+    device_settings: &settings::Settings,
+    offset: u32,
 ) {
     let Some(display) = display.as_mut() else {
         return;
     };
     match screen {
-        Screen::Reading => display.render_placeholder(),
-        Screen::Settings => display.render_settings_placeholder(),
+        Screen::Reading => display.render_reading_placeholder(offset),
+        Screen::Settings => {
+            let wifi_label = wifi_service
+                .and_then(|service| service.flow().connected_ssid())
+                .map(|ssid| format!("已连接 {ssid}"))
+                .unwrap_or_else(|| "未连接".to_string());
+            display.render_settings(
+                &wifi_label,
+                device_settings.packed.wifi_scan_timeout_secs,
+                wifi_service.and_then(|service| service.server_address()),
+            );
+        }
         Screen::Wifi => match wifi_service {
-            Some(service) => display.render_wifi_placeholder(service.flow()),
-            None => display.render_settings_placeholder(),
+            Some(service) => display.render_wifi(service.flow()),
+            None => display.render_settings(
+                "Wi-Fi 不可用",
+                device_settings.packed.wifi_scan_timeout_secs,
+                None,
+            ),
         },
         Screen::ServerKeyboard { .. } => match wifi_service.and_then(|s| s.server_keyboard()) {
-            Some(keyboard) => display.render_keyboard_placeholder(keyboard),
-            None => display.render_settings_placeholder(),
+            Some(keyboard) => display.render_keyboard(
+                "同步服务器",
+                "服务器地址",
+                "如 http://192.168.1.10:18921",
+                keyboard,
+                wifi_service.and_then(|s| s.server_notice()),
+            ),
+            None => display.render_reading_placeholder(offset),
         },
     }
     if let Err(e) = display.flush_full_frame() {
@@ -433,7 +486,7 @@ fn render_screen(
     }
 }
 
-/// 设置占位屏点按：Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
+/// 设置屏点按：Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
 /// 扫描时长行左半减小/右半增大档位并落盘，服务器行进
 /// 键盘，行外区域回阅读屏。返回下一屏。
 fn handle_settings_tap(
