@@ -1381,10 +1381,10 @@ impl Display {
                 SyncState::Done(summary) => (
                     "同步完成",
                     format!(
-                        "书架 {} 本 · 采用服务端进度 {} 本 · 回传 {} 本",
+                        "书架 {} 本 · 采用服务端进度 {} 本 · 保留本地 {} 本",
                         summary.shelf.len(),
                         summary.adopted.len(),
-                        summary.pushed_book_ids.len()
+                        summary.kept_local
                     ),
                 ),
                 SyncState::Failed { stage, message } => {

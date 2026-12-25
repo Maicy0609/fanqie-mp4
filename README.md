@@ -68,7 +68,8 @@ VBUS → D1 → 板内 5V 网 → IP5306 VIN → IP5306 VOUT → 3.3V buck（U3�
 网络同步走作者自托管的
 [Maicy0609/fanqie-api-collection](https://github.com/Maicy0609/fanqie-api-collection)
 （Rust HTTP 服务，跑在自己的设备上，持有番茄账号 Cookie）。
-本设备只做客户端：连 Wi-Fi 后向该服务同步书架、拉取章节、回传阅读进度，
+本设备只做客户端：连 Wi-Fi 后向该服务同步书架、拉取章节与阅读进度
+（进度只读，不做进度写回），
 设备端不保存番茄账号凭证。**具体 API 待对接**——接口面（书架/章节/进度）
 以 fanqie-api-collection 的实际路由为准，联调时再定本文档的同步协议小节；
 离线阅读（TF 卡上的 TXT）不依赖网络。

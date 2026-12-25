@@ -8,11 +8,12 @@
 //! - 业务错误常是 HTTP 200 + body `code != 0`，必须看 body。
 //! - account 路由只接受 JSON body 且 query 必须为空，未知
 //!   字段会被拒绝——所以请求体只放文档声明的字段。
-//! - library / progress-update 的 `cookie` 可省略：服务端
-//!   用管理页已保存的 Cookie 自动填入。设备端因此**不持有
-//!   番茄 Cookie**，请求体里永远不出现 cookie 字段。
-//! - 账号写默认关闭（服务端 `--account-write` 才开），关时
-//!   403；账号操作服务端真串行且两次至少间隔 1 秒，超限
+//! - library 的 `cookie` 可省略：服务端用管理页已保存的
+//!   Cookie 自动填入。设备端因此**不持有番茄 Cookie**，
+//!   请求体里永远不出现 cookie 字段。
+//! - 账号数据只读（书架/进度列表），**不做进度写回**
+//!   （Maicy 2026-12-26 定：本地进度不上传服务端）；
+//!   账号操作服务端真串行且两次至少间隔 1 秒，超限
 //!   429——客户端串行发请求并遵守 [`ACCOUNT_PACING_MS`]。
 
 use alloc::format;
@@ -63,8 +64,6 @@ pub const CHAPTER_BATCH_SIZE: usize = 20;
 
 /// id 合法性上限：文档要求 id 纯数字、为正、≤19 位。
 const MAX_ID_DIGITS: usize = 19;
-/// 进度 `index`（章序号）上限：文档本地校验 ≤10000。
-const MAX_PROGRESS_INDEX: u32 = 10_000;
 
 /// HTTP 方法（本客户端只用 GET/POST）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,62 +380,6 @@ impl SyncConfig {
             false,
         ))
     }
-
-    /// 回传阅读进度：`POST /api/v1/account/fanqie/progress/update`
-    /// （账号写，服务端默认关闭须 `--account-write` 开启；
-    /// 时间戳服务端生成，客户端不传）。
-    pub fn progress_update_request(
-        &self,
-        update: &ProgressUpdate,
-    ) -> Result<HttpRequest, SyncError> {
-        if !valid_id(&update.book_id) || !valid_id(&update.item_id) {
-            return Err(SyncError::InvalidId);
-        }
-        if update.index > MAX_PROGRESS_INDEX {
-            return Err(SyncError::InvalidProgress);
-        }
-        #[derive(Serialize)]
-        struct Body<'a> {
-            book_id: &'a str,
-            item_id: &'a str,
-            index: u32,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            read_progress: Option<u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            genre_type: Option<u64>,
-        }
-        let body = serde_json::to_vec(&Body {
-            book_id: &update.book_id,
-            item_id: &update.item_id,
-            index: update.index,
-            read_progress: update.read_progress,
-            genre_type: update.genre_type,
-        })
-        .unwrap_or_default();
-        Ok(self.request(
-            HttpMethod::Post,
-            "/api/v1/account/fanqie/progress/update",
-            Some(body),
-            true,
-            true,
-        ))
-    }
-}
-
-/// 一次进度回传的参数。`read_progress`/`genre_type` 应透传
-/// 服务端进度行原值（文档实测：read_progress 是独立整数、
-/// 不是章序号；genre_type 随书）。本地新读的书没有原值时
-/// 传 None，由服务端取默认（read_progress=index、
-/// genre_type=1）——该默认与行内原值可能不符，属已知
-/// 口径，见 docs/sync-protocol.md。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProgressUpdate {
-    pub book_id: String,
-    pub item_id: String,
-    /// 章序号（目录中的位置）。
-    pub index: u32,
-    pub read_progress: Option<u64>,
-    pub genre_type: Option<u64>,
 }
 
 /// 同步错误。`message()` 是给用户看的中文短句；细节字段
@@ -445,8 +388,6 @@ pub struct ProgressUpdate {
 pub enum SyncError {
     /// 本地参数不合法（id 非纯数字等），未发出请求。
     InvalidId,
-    /// 进度 index 超界，未发出请求。
-    InvalidProgress,
     /// 搜索关键词不合法（空/含控制字符/超长），未发出请求。
     InvalidQuery,
     /// 批量正文请求不合法（空批或超过批大小上限），
@@ -454,7 +395,7 @@ pub enum SyncError {
     InvalidBatch,
     /// HTTP 401：token 不对。
     Unauthorized,
-    /// HTTP 403：account 路由关闭或账号写未开启。
+    /// HTTP 403：account 路由关闭。
     AccountDisabled,
     /// HTTP 429：账号操作太密（pacing 没守住或服务端限速）。
     RateLimited,
@@ -472,11 +413,10 @@ impl SyncError {
     pub fn message(&self) -> String {
         match self {
             SyncError::InvalidId => String::from("书籍编号不合法"),
-            SyncError::InvalidProgress => String::from("阅读进度超出范围"),
             SyncError::InvalidQuery => String::from("请输入搜索关键词（不超过 64 字）"),
             SyncError::InvalidBatch => String::from("批量下载章节数不合法"),
             SyncError::Unauthorized => String::from("Token 不对，请检查同步 Token"),
-            SyncError::AccountDisabled => String::from("服务端未开启账号功能（或账号写未开启）"),
+            SyncError::AccountDisabled => String::from("服务端未开启账号功能"),
             SyncError::RateLimited => String::from("同步太频繁，请稍后再试"),
             SyncError::Http { status } => format!("服务器返回错误（HTTP {status}）"),
             SyncError::Business { code, message } => {
@@ -509,7 +449,7 @@ pub struct ShelfBook {
     /// 的目录长度）；旧缓存 JSON 无此字段，缺省 None。
     #[serde(default)]
     pub chapter_count: Option<u64>,
-    /// 书架条目 `genre_type` 原值（进度回传透传候选）；
+    /// 书架条目 `genre_type` 原值（只作记录保留）；
     /// 旧缓存 JSON 无此字段，缺省 None。
     #[serde(default)]
     pub genre_type: Option<u64>,
@@ -750,10 +690,9 @@ impl SearchHit {
     }
 }
 
-/// 目录一章。`index` 是目录中的位置（0 起）；进度回传的
-/// index 口径与服务端进度行是否同基数未经联调验证，
-/// 冲突判定优先比 item_id、index 只作相对远近（见
-/// progress 模块）。
+/// 目录一章。`index` 是目录中的位置（0 起）；与服务端
+/// 进度行 index 是否同基数未经联调验证，冲突判定优先
+/// 比 item_id、index 只作相对远近（见 progress 模块）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ChapterMeta {
     pub item_id: String,
@@ -934,7 +873,7 @@ pub fn parse_shelf(status: u16, body: &[u8]) -> Result<Vec<ShelfBook>, SyncError
                 .unwrap_or_default(),
             // 真实条目自带 serial_count/genre_type（字符串
             // 数字），保留下来：章数供书架显示、genre_type
-            // 供进度回传透传，别再丢掉。
+            // 只作记录保留，别再丢掉。
             chapter_count: field_count(inner, &["serial_count", "chapter_count"])
                 .or_else(|| field_count(entry, &["serial_count", "chapter_count"])),
             genre_type: field_u64(inner, &["genre_type"])
@@ -1068,7 +1007,7 @@ pub fn parse_search(status: u16, body: &[u8]) -> Result<Vec<SearchHit>, SyncErro
 }
 
 /// 解析阅读进度列表响应（library progress_list）。
-/// 进度行字段口径见 ACCOUNT-WRITE-API 实测记录：
+/// 进度行字段口径见服务端文档实测记录：
 /// book_id/item_id/index/read_timestamp/genre_type 为字符串
 /// 数字、read_progress 为整数——解析层两种形态都收。
 pub fn parse_progress_list(
@@ -1374,25 +1313,6 @@ pub fn parse_chapters_batch(
     Ok(chapters)
 }
 
-/// 解析进度回传响应：包装 `{code:0, action, upstream_status,
-/// payload}`，payload 是上游 JSON；payload.code != 0 或
-/// payload 为 null+error 都算失败，不能只看 HTTP 200。
-pub fn parse_progress_update_ack(status: u16, body: &[u8]) -> Result<(), SyncError> {
-    let value = parse_body(status, body)?;
-    check_business_code(&value)?;
-    match value.get("payload") {
-        Some(payload) if !payload.is_null() => check_business_code(payload),
-        _ => {
-            let message = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("进度回传未被服务端确认")
-                .to_string();
-            Err(SyncError::Business { code: -1, message })
-        }
-    }
-}
-
 /// HTML/纯文本正文 → 段落列表：`<p>`/`<br>` 切段、去其余
 /// 标签、解常见实体、去首尾空白、丢空段。手写小解析，
 /// 不引 HTML 库（设备端体积）；畸形标签不 panic。
@@ -1515,61 +1435,11 @@ mod tests {
     }
 
     #[test]
-    fn progress_update_request_omits_unknown_fields() {
-        let req = config()
-            .progress_update_request(&ProgressUpdate {
-                book_id: "123".into(),
-                item_id: "456".into(),
-                index: 7,
-                read_progress: Some(42),
-                genre_type: Some(0),
-            })
-            .unwrap();
-        assert_eq!(
-            req.url,
-            "http://192.168.1.10:18921/api/v1/account/fanqie/progress/update"
-        );
-        let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "book_id": "123", "item_id": "456", "index": 7,
-                "read_progress": 42, "genre_type": 0
-            })
-        );
-        // 无原值时不传可选字段，让服务端取默认。
-        let req = config()
-            .progress_update_request(&ProgressUpdate {
-                book_id: "123".into(),
-                item_id: "456".into(),
-                index: 0,
-                read_progress: None,
-                genre_type: None,
-            })
-            .unwrap();
-        let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"book_id": "123", "item_id": "456", "index": 0})
-        );
-    }
-
-    #[test]
     fn invalid_ids_never_become_requests() {
         let cfg = config();
         assert_eq!(cfg.directory_request("12a"), Err(SyncError::InvalidId));
         assert_eq!(cfg.directory_request("0"), Err(SyncError::InvalidId));
         assert_eq!(cfg.chapter_request("1", ""), Err(SyncError::InvalidId));
-        assert_eq!(
-            cfg.progress_update_request(&ProgressUpdate {
-                book_id: "1".into(),
-                item_id: "2".into(),
-                index: 10_001,
-                read_progress: None,
-                genre_type: None,
-            }),
-            Err(SyncError::InvalidProgress)
-        );
     }
 
     #[test]
@@ -1831,25 +1701,6 @@ mod tests {
         let chapter = parse_chapter(200, body, "111", "9001").unwrap();
         assert_eq!(chapter.title, "第一章");
         assert_eq!(chapter.paragraphs, vec!["他说&她笑。", "第二段", "换行。"]);
-    }
-
-    #[test]
-    fn progress_ack_checks_payload_code() {
-        let ok =
-            r#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":0}}"#
-                .as_bytes();
-        assert_eq!(parse_progress_update_ack(200, ok), Ok(()));
-        let bad = r#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":100103,"message":"PARAM_INVALID"}}"#.as_bytes();
-        assert!(matches!(
-            parse_progress_update_ack(200, bad),
-            Err(SyncError::Business { code: 100103, .. })
-        ));
-        let null_payload =
-            r#"{"code":0,"action":"progress_update","upstream_status":0,"payload":null,"error":"down"}"#.as_bytes();
-        assert!(matches!(
-            parse_progress_update_ack(200, null_payload),
-            Err(SyncError::Business { .. })
-        ));
     }
 
     #[test]

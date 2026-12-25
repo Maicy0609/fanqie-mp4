@@ -259,7 +259,8 @@ impl SyncService {
 
     /// Done 时把汇总落进离线缓存并并入本地书架：缓存
     /// 书架整体替换、账号书架（含补齐的书名）合并进本地
-    /// 书架索引落盘、采用服务端进度、回传成功的清 dirty。
+    /// 书架索引落盘、采用服务端进度（本地胜的进度
+    /// 原样保留，不做进度写回、dirty 不清）。
     /// 失败不改缓存（状态机保证失败时不交付汇总）。
     fn apply_done_summary(&mut self) {
         let SyncState::Done(summary) = self.flow.state().clone() else {
@@ -283,11 +284,6 @@ impl SyncService {
         self.cache.shelf = summary.shelf;
         for adopted in summary.adopted {
             self.cache.progress.insert(adopted.book_id.clone(), adopted);
-        }
-        for book_id in &summary.pushed_book_ids {
-            if let Some(progress) = self.cache.progress.get_mut(book_id) {
-                progress.dirty = false;
-            }
         }
         // TODO: 缓存落盘（TF 卡 JSON，OfflineCache::to_json
         // 已备好）随书库 UI 一起接；现在只在 RAM，重启丢失

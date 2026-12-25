@@ -182,8 +182,6 @@ use sync_client::{LocalProgress, SyncConfig, SyncFlow};
 
 const MOCK_SHELF: &[u8] = br#"{"resource":"shelf_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":{"book_shelf_info":[{"book_id":"111","book_name":"A"},{"book_id":"222","book_name":"B"}]}}}"#;
 const MOCK_PROGRESS: &[u8] = br#"{"resource":"progress_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":[{"book_id":"222","item_id":"8001","index":"5","read_progress":9,"read_timestamp":"100","genre_type":"0"}]}}"#;
-const MOCK_ACK: &[u8] =
-    br#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":0}}"#;
 
 fn sync_flow_base() -> SyncFlow {
     SyncFlow::new(Some(
@@ -217,11 +215,11 @@ pub fn sync_flow_running() -> SyncFlow {
     flow
 }
 
-/// 同步完成样本（书架 2 本、采用 1 本、回传 1 本）。
+/// 同步完成样本（书架 2 本、采用 1 本、保留本地 1 本；
+/// 不做进度写回，判定完直接 Done）。
 pub fn sync_flow_done() -> SyncFlow {
     let mut flow = sync_flow_running();
     flow.on_response(200, MOCK_PROGRESS);
-    flow.on_response(200, MOCK_ACK);
     flow
 }
 

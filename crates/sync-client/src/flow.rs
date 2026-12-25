@@ -4,9 +4,9 @@
 //!
 //! ```text
 //! Idle --start()--> FetchingShelf --ok--> TitleEnrich(逐本查目录补书名)
-//!        --> FetchingProgress --ok--> 冲突判定
-//!        --有待回传--> PushingProgress(逐本) --全部完成--> Done(summary)
-//! 书架/进度/回传任一步失败 --> Failed(stage, message)（停住，不自动重试）
+//!        --> FetchingProgress --ok--> 冲突判定 --> Done(summary)
+//! 书架/进度任一步失败 --> Failed(stage, message)（停住，不自动重试）
+//! 进度只读：不做进度写回，本地胜只保留本地、不发请求。
 //! 补书名失败只跳过该本（不阻塞同步，书名下次同步再补）
 //! 任一步 cancel() --> Idle（已拉到的数据保留在结果里）
 //! ```
@@ -16,7 +16,7 @@
 //! 构造与进屏都不发请求，只有用户手动 `start()` 才开始；
 //! 失败不重试、成功不轮询，射频开关归固件（同步结束关）。
 //!
-//! 判定结果（采用服务端/待回传清单）随 Done 一起交给
+//! 判定结果（采用服务端清单/保留本地计数）随 Done 交给
 //! 调用方落缓存：状态机不直接改 [`OfflineCache`]，避免
 //! 同步中途失败把缓存改一半。书架同理，成功才整体替换。
 //!
@@ -67,9 +67,9 @@ use reader_core::num_input::Rect;
 use reader_core::shelf::LocalBook;
 
 use crate::api::{
-    parse_chapter, parse_chapters_batch, parse_directory_info, parse_progress_list,
-    parse_progress_update_ack, parse_shelf, valid_id, ChapterContent, ChapterMeta, HttpRequest,
-    ProgressUpdate, ShelfBook, SyncConfig, SyncError, CHAPTER_BATCH_SIZE,
+    parse_chapter, parse_chapters_batch, parse_directory_info, parse_progress_list, parse_shelf,
+    valid_id, ChapterContent, ChapterMeta, HttpRequest, ShelfBook, SyncConfig, SyncError,
+    CHAPTER_BATCH_SIZE,
 };
 use crate::progress::{resolve_progress, ConflictDecision, LocalProgress, RemoteProgress};
 
@@ -106,7 +106,6 @@ pub enum SyncStage {
     /// 逐本查目录补齐缺失的书名/作者（失败跳过不阻塞）。
     TitleEnrich,
     ProgressList,
-    ProgressPush,
 }
 
 impl SyncStage {
@@ -115,7 +114,6 @@ impl SyncStage {
             SyncStage::Shelf => "拉取书架",
             SyncStage::TitleEnrich => "补齐书名",
             SyncStage::ProgressList => "拉取阅读进度",
-            SyncStage::ProgressPush => "回传阅读进度",
         }
     }
 }
@@ -127,8 +125,9 @@ pub struct SyncSummary {
     pub shelf: Vec<ShelfBook>,
     /// 采用服务端进度的书（写入缓存进度、dirty 清除）。
     pub adopted: Vec<LocalProgress>,
-    /// 已成功回传的 book_id（缓存里清 dirty）。
-    pub pushed_book_ids: Vec<String>,
+    /// 本地胜、保留本地进度的书数（不做进度写回，
+    /// 本地位置与 dirty 原样不动）。
+    pub kept_local: usize,
     /// 两边一致、无需动作的书数。
     pub in_sync: usize,
     /// 本次查目录补齐书名的书数。
@@ -142,10 +141,10 @@ impl SyncSummary {
     /// 状态横幅文案（一眼看懂，不堆数字细节）。
     pub fn message(&self) -> String {
         let mut message = format!(
-            "同步完成：书架 {} 本，采用服务端进度 {} 本，回传 {} 本",
+            "同步完成：书架 {} 本，采用服务端进度 {} 本，保留本地进度 {} 本",
             self.shelf.len(),
             self.adopted.len(),
-            self.pushed_book_ids.len()
+            self.kept_local
         );
         if self.titles_enriched > 0 {
             message.push_str(&format!("，补齐书名 {} 本", self.titles_enriched));
@@ -212,9 +211,7 @@ pub struct SyncFlow {
     known_titles: BTreeMap<String, ShelfBook>,
     /// 待补书名队列（book_id，逐本查目录，串行节流）。
     enrich_queue: Vec<String>,
-    /// 待回传队列（判定后逐本发，串行）。
-    push_queue: Vec<ProgressUpdate>,
-    /// 进行中的汇总（adopted/pushed 累积）。
+    /// 进行中的汇总（adopted/kept_local 累积）。
     summary: SyncSummary,
 }
 
@@ -233,7 +230,6 @@ impl SyncFlow {
             shelf: Vec::new(),
             known_titles: BTreeMap::new(),
             enrich_queue: Vec::new(),
-            push_queue: Vec::new(),
             summary: SyncSummary::default(),
         }
     }
@@ -290,7 +286,6 @@ impl SyncFlow {
             .map(|book| (book.book_id.clone(), book))
             .collect();
         self.enrich_queue = Vec::new();
-        self.push_queue = Vec::new();
         self.summary = SyncSummary::default();
         self.state = SyncState::Running {
             stage: SyncStage::Shelf,
@@ -304,7 +299,6 @@ impl SyncFlow {
         if self.state.is_running() {
             self.state = SyncState::Idle;
             self.enrich_queue.clear();
-            self.push_queue.clear();
         }
     }
 
@@ -324,17 +318,7 @@ impl SyncFlow {
             },
             SyncStage::TitleEnrich => self.on_enrich_response(status, body),
             SyncStage::ProgressList => match parse_progress_list(status, body) {
-                Ok(remote_rows) => self.resolve_and_push(remote_rows),
-                Err(e) => self.fail(stage, &e.message()),
-            },
-            SyncStage::ProgressPush => match parse_progress_update_ack(status, body) {
-                Ok(()) => {
-                    if let Some(done) = self.push_queue.first() {
-                        self.summary.pushed_book_ids.push(done.book_id.clone());
-                    }
-                    self.push_queue.remove(0);
-                    self.next_push_or_done()
-                }
+                Ok(remote_rows) => self.resolve_and_finish(remote_rows),
                 Err(e) => self.fail(stage, &e.message()),
             },
         }
@@ -363,7 +347,6 @@ impl SyncFlow {
             message: String::from(message),
         };
         self.enrich_queue.clear();
-        self.push_queue.clear();
         Vec::new()
     }
 
@@ -459,10 +442,11 @@ impl SyncFlow {
         }
     }
 
-    /// 进度列表到手：逐本判定，生成采用清单与回传队列。
-    /// 判定范围 = 本地有进度 ∪ 服务端有进度行的书；
-    /// 书架里两边都没进度的书不产生动作。
-    fn resolve_and_push(&mut self, remote_rows: Vec<RemoteProgress>) -> Vec<SyncAction> {
+    /// 进度列表到手：逐本判定后直接完成。判定范围 =
+    /// 本地有进度 ∪ 服务端有进度行的书；书架里两边都
+    /// 没进度的书不产生动作。本地胜只计数保留，不做
+    /// 进度写回、不发任何请求。
+    fn resolve_and_finish(&mut self, remote_rows: Vec<RemoteProgress>) -> Vec<SyncAction> {
         let remote: BTreeMap<String, RemoteProgress> = remote_rows
             .into_iter()
             .map(|r| (r.book_id.clone(), r))
@@ -477,23 +461,7 @@ impl SyncFlow {
             let local = self.local.get(&book_id);
             let remote_row = remote.get(&book_id);
             match resolve_progress(local, remote_row) {
-                ConflictDecision::PushLocal => {
-                    if let Some(local) = local {
-                        self.push_queue.push(ProgressUpdate {
-                            book_id: local.book_id.clone(),
-                            item_id: local.item_id.clone(),
-                            index: local.chapter_index,
-                            // 透传原值优先；没有原值时用服务端行
-                            // 的（同书判定下 remote 可能存在）。
-                            read_progress: local
-                                .read_progress
-                                .or_else(|| remote_row.and_then(|r| r.read_progress)),
-                            genre_type: local
-                                .genre_type
-                                .or_else(|| remote_row.and_then(|r| r.genre_type)),
-                        });
-                    }
-                }
+                ConflictDecision::KeepLocal => self.summary.kept_local += 1,
                 ConflictDecision::AdoptRemote => {
                     if let Some(remote_row) = remote_row {
                         self.summary.adopted.push(remote_row.clone().into_local());
@@ -503,26 +471,9 @@ impl SyncFlow {
                 ConflictDecision::NoProgress => {}
             }
         }
-        self.next_push_or_done()
-    }
-
-    fn next_push_or_done(&mut self) -> Vec<SyncAction> {
-        if let Some(next) = self.push_queue.first() {
-            self.state = SyncState::Running {
-                stage: SyncStage::ProgressPush,
-            };
-            match &self.config {
-                Some(config) => match config.progress_update_request(next) {
-                    Ok(request) => vec![SyncAction::Http(request)],
-                    Err(e) => self.fail(SyncStage::ProgressPush, &e.message()),
-                },
-                None => self.fail(SyncStage::ProgressPush, "配置已丢失"),
-            }
-        } else {
-            self.summary.shelf = core::mem::take(&mut self.shelf);
-            self.state = SyncState::Done(core::mem::take(&mut self.summary));
-            Vec::new()
-        }
+        self.summary.shelf = core::mem::take(&mut self.shelf);
+        self.state = SyncState::Done(core::mem::take(&mut self.summary));
+        Vec::new()
     }
 }
 
@@ -1394,8 +1345,6 @@ mod tests {
 
     const SHELF_OK: &[u8] = br#"{"resource":"shelf_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":{"book_shelf_info":[{"book_id":"111","book_name":"A"}]}}}"#;
     const PROGRESS_OK: &[u8] = br#"{"resource":"progress_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":[{"book_id":"222","item_id":"8001","index":"5","read_progress":9,"read_timestamp":"100","genre_type":"0"}]}}"#;
-    const ACK_OK: &[u8] =
-        br#"{"code":0,"action":"progress_update","upstream_status":200,"payload":{"code":0}}"#;
 
     fn flow() -> SyncFlow {
         SyncFlow::new(Some(
@@ -1417,30 +1366,24 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_shelf_progress_push_done() {
+    fn full_sync_shelf_progress_done_without_writeback() {
         let mut flow = flow();
-        // 本地 111 dirty 待回传；服务端 222 只有远端 → 采用。
+        // 本地 111 dirty（本地胜保留）；服务端 222 只有
+        // 远端 → 采用。不做进度写回：判定完直接 Done，
+        // 不产出任何后续请求。
         let actions = flow.start(vec![local("111", "9001", 3, true)]);
         assert_eq!(actions.len(), 1);
         let actions = flow.on_response(200, SHELF_OK);
         assert_eq!(actions.len(), 1);
         let actions = flow.on_response(200, PROGRESS_OK);
-        // 应产出 111 的回传请求。
-        assert_eq!(actions.len(), 1);
-        match &actions[0] {
-            SyncAction::Http(req) => {
-                assert!(req.url.ends_with("/api/v1/account/fanqie/progress/update"));
-                assert!(req.account);
-            }
-        }
-        let actions = flow.on_response(200, ACK_OK);
-        assert!(actions.is_empty());
+        assert!(actions.is_empty(), "进度判定后不许再发请求（无写回）");
         match flow.state() {
             SyncState::Done(summary) => {
                 assert_eq!(summary.shelf.len(), 1);
                 assert_eq!(summary.adopted.len(), 1);
                 assert_eq!(summary.adopted[0].book_id, "222");
-                assert_eq!(summary.pushed_book_ids, vec!["111"]);
+                assert_eq!(summary.kept_local, 1);
+                assert!(summary.message().contains("保留本地进度 1 本"));
             }
             other => panic!("expected Done, got {other:?}"),
         }

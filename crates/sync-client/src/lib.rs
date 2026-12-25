@@ -2,7 +2,8 @@
 //!
 //! 对接对象是用户自托管的 `fanqie-api-collection` HTTP 服务
 //! （跑在用户自己的设备上，持有番茄账号 Cookie）。本设备只做
-//! 客户端：手动触发时同步书架与阅读进度、按需拉目录与章节
+//! 客户端：手动触发时同步书架、拉取阅读进度（只读，
+//! 不做进度写回）、按需拉目录与章节
 //! 正文；**设备端不保存任何番茄账号凭证**，只保存自托管服务
 //! 的地址与 Bearer token。
 //!
@@ -21,7 +22,8 @@
 //!   serde 响应解析、进度冲突策略（[`resolve_progress`]）、
 //!   离线缓存（[`OfflineCache`]）、手动同步状态机
 //!   （[`SyncFlow`]：拉书架→缺书名逐本查目录 `book_info`
-//!   补齐（节流、失败跳过不阻塞）→进度判定回传；补齐结果
+//!   补齐（节流、失败跳过不阻塞）→进度判定（本地胜只
+//!   保留、不上传）；补齐结果
 //!   经 [`merge_shelf_into_local`] 并入本地书架索引持久化）、
 //!   本地书架一键更新状态机
 //!   （[`UpdateFlow`]：逐本检测→分批下载新章节
@@ -68,12 +70,11 @@ mod progress;
 
 pub use api::{
     merge_shelf_into_local, parse_chapter, parse_chapters_batch, parse_directory,
-    parse_directory_info, parse_progress_list, parse_progress_update_ack, parse_search,
-    parse_shelf, token_keyboard, validate_search_query, validate_token, BookInfo, ChapterContent,
-    ChapterMeta, ConfigError, DirectoryInfo, HttpMethod, HttpRequest, ProgressUpdate, SearchHit,
-    ShelfBook, ShelfMergeStats, SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS,
-    CHAPTER_BATCH_SIZE, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS, REQUEST_PACING_MS,
-    SEARCH_TAB_NOVEL,
+    parse_directory_info, parse_progress_list, parse_search, parse_shelf, token_keyboard,
+    validate_search_query, validate_token, BookInfo, ChapterContent, ChapterMeta, ConfigError,
+    DirectoryInfo, HttpMethod, HttpRequest, SearchHit, ShelfBook, ShelfMergeStats, SyncConfig,
+    SyncError, TokenError, ACCOUNT_PACING_MS, CHAPTER_BATCH_SIZE, MAX_SEARCH_QUERY_CHARS,
+    MAX_TOKEN_CHARS, REQUEST_PACING_MS, SEARCH_TAB_NOVEL,
 };
 pub use cache::{CachedChapter, OfflineCache, DEFAULT_CHAPTER_CACHE_BYTES};
 pub use flow::{

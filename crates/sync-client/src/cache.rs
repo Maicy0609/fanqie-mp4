@@ -136,7 +136,9 @@ impl OfflineCache {
         self.chapters.contains_key(&chapter_key(book_id, item_id))
     }
 
-    /// 记录本地阅读位置并标 dirty（等下次手动同步回传）。
+    /// 记录本地阅读位置并标 dirty（下次手动同步时
+    /// 参与冲突判定；不做进度写回，dirty 只在采用
+    /// 服务端进度时清除）。
     /// 这是阅读行为的唯一入口：翻章/翻页都走这里，
     /// dirty 语义才不会漏标。
     pub fn record_reading(
@@ -158,15 +160,6 @@ impl OfflineCache {
         entry.char_offset = char_offset;
         entry.updated_at_secs = now_secs;
         entry.dirty = true;
-    }
-
-    /// 待回传的本地进度（dirty 的书），同步状态机用。
-    pub fn dirty_progress(&self) -> Vec<LocalProgress> {
-        self.progress
-            .values()
-            .filter(|p| p.dirty)
-            .cloned()
-            .collect()
     }
 
     /// 预取计划：从当前章起往后 `count` 章里还没缓存的
@@ -237,12 +230,12 @@ mod tests {
     }
 
     #[test]
-    fn record_reading_marks_dirty_and_preserves_passthrough() {
+    fn record_reading_marks_dirty_and_preserves_recorded_fields() {
         let mut cache = OfflineCache::default();
         cache.record_reading("111", "9001", 3, 120, 1000);
-        let dirty = cache.dirty_progress();
-        assert_eq!(dirty.len(), 1);
-        assert_eq!(dirty[0].char_offset, 120);
+        let entry = &cache.progress["111"];
+        assert!(entry.dirty);
+        assert_eq!(entry.char_offset, 120);
         // 模拟同步采用服务端原值后继续读：原值不能丢。
         cache.progress.get_mut("111").unwrap().read_progress = Some(42);
         cache.progress.get_mut("111").unwrap().dirty = false;
