@@ -232,6 +232,9 @@ pub struct Display {
     /// 当前主题（浅米白/深色，token 在 reader-core theme）。
     /// main 启动时按 settings.dark_mode 设置，设置页切换时更新。
     pub theme: reader_core::Theme,
+    /// 电量估计百分比（None=未校准，顶栏显示占位）。
+    /// main 每次渲染前同步，模型在 reader-core battery。
+    pub battery_percent: Option<u8>,
 }
 
 impl Display {
@@ -258,6 +261,7 @@ impl Display {
                 // TF 时自然降级内置兜底，真文字同路径）。
                 fonts,
                 theme: reader_core::theme::LIGHT,
+                battery_percent: None,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -368,6 +372,7 @@ impl Display {
                 // （降级判定），不能等 Display 建好才加载。
                 fonts,
                 theme: reader_core::theme::LIGHT,
+                battery_percent: None,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -404,6 +409,11 @@ impl Display {
     /// 切换深色/浅色主题（下一次 render 生效，调用方负责重绘）。
     pub fn set_dark_mode(&mut self, dark_mode: bool) {
         self.theme = reader_core::Theme::from_dark_mode(dark_mode);
+    }
+
+    /// 同步电量估计百分比（下一次 render 生效）。
+    pub fn set_battery_percent(&mut self, percent: Option<u8>) {
+        self.battery_percent = percent;
     }
 
     /// 整帧刷新：整宽条带自上而下连续发送（QSPI 唯一正确路径，
@@ -850,7 +860,7 @@ impl Display {
 
     /// 设置页真文字版：七行（锁屏 PIN/深睡唤醒/阅读字号/
     /// Wi-Fi/扫描时长/同步服务器/手动同步，行高 40px，几何
-    /// 在 ui 模块、与命中共用）+ 底部双键（深色模式/返回
+    /// 在 ui 模块、与命中共用）+ 底部三键（深色/充满重置电量/返回
     /// 书架）。字号行右侧三段按钮直选 16/20/24px，选中档
     /// accent 填充；20/24 缺 TF 字库时标题下小字明示回退
     /// 16px（档位保留）。值由 main 传入。token 硬编码、
@@ -924,13 +934,17 @@ impl Display {
         self.draw_button(
             crate::ui::settings_bottom_rect(0),
             if dark_mode {
-                "深色模式：开"
+                "深色：开"
             } else {
-                "深色模式：关"
+                "深色：关"
             },
             dark_mode,
         );
-        self.draw_button(crate::ui::settings_bottom_rect(1), "返回书架", false);
+        // 电量估计校准入口：充满后点按重置为 100%（模型
+        // 与误差口径见 reader-core battery）。按钮文案
+        // 写清动作前提，防误触把估计清零。
+        self.draw_button(crate::ui::settings_bottom_rect(1), "充满重置电量", false);
+        self.draw_button(crate::ui::settings_bottom_rect(2), "返回书架", false);
         // 点按反馈横幅（Wi-Fi/服务器不可用等）：覆盖最后
         // 一行整行，ink 底+on_accent 字与失败横幅同口径，
         // 一眼可见；下一次设置点按由 main 先清掉。
@@ -2387,15 +2401,24 @@ impl Display {
     fn draw_top_bar(&mut self, title: &str) {
         self.fonts
             .draw_text(&mut self.framebuffer, title, 8, 20, 13, self.theme.ink565());
-        let status = "电量 --%";
-        let w = self.fonts.text_width(status, 12);
+        // 电量是估计值（无电量计，reader-core battery）：
+        // 标注「估」不冒充实测；未校准显示占位；低电
+        // （<=20%）accent 色提醒充电。
+        let (status, color) = match self.battery_percent {
+            Some(p) if p <= reader_core::battery::LOW_BATTERY_PERCENT => {
+                (format!("电量估 {p}%"), self.theme.accent565())
+            }
+            Some(p) => (format!("电量估 {p}%"), self.theme.muted565()),
+            None => ("电量 --%".to_string(), self.theme.muted565()),
+        };
+        let w = self.fonts.text_width(&status, 12);
         self.fonts.draw_text(
             &mut self.framebuffer,
-            status,
+            &status,
             i32::from(board::LCD_WIDTH) - 8 - w,
             20,
             12,
-            self.theme.muted565(),
+            color,
         );
         self.framebuffer
             .fill_rect(0, 29, board::LCD_WIDTH, 1, self.theme.border565());

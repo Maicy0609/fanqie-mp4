@@ -4,6 +4,8 @@
 //! Everything in this crate is local, deterministic logic with no hardware
 //! and no network access:
 //!
+//! - [`battery`] — 电量估计（无电量计）：充满校准后按状态
+//!   时长 × 电流参数累计放电量估算百分比，UI 标注「估」。
 //! - [`layout`] — Chinese text pagination (full/half width, kinsoku
 //!   line-break rules, paragraph indent) for a 16px font on 320×480.
 //! - [`book`] — TXT chapter detection (hand-written matching, no regex).
@@ -71,6 +73,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod battery;
 pub mod book;
 pub mod bookmark;
 pub mod encoding;
@@ -89,6 +92,7 @@ pub mod state;
 pub mod theme;
 pub mod wifi;
 
+pub use battery::{BatteryEstimate, PowerState};
 pub use book::{parse_book, Book, Chapter};
 pub use bookmark::{Bookmark, ShelfBookmark};
 pub use encoding::{
