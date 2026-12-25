@@ -39,7 +39,10 @@
 //! （检测远端章数）→ 分批下载本地缺失的尾部章节 → 下一本。
 //! 每本书单次更新最多下载 [`MAX_CHAPTERS_PER_UPDATE`]
 //! 章（Maicy 2026-12-26 定：别全下整本书，100 章够看；
-//! 再点一次更新继续下下一段）。
+//! 再点一次更新继续下下一段）。新书（本地 0 章、远端
+//! 上千章）与已有本地章节的书同一上限；只有用户手动
+//! 「强制下载全部」（`start_with_force_all(.., true)`）
+//! 才不受上限、一次下完远端全部缺失章节。
 //! 下载走批量接口 `GET /api/v1/chapters/batch`，每批至多
 //! [`crate::CHAPTER_BATCH_SIZE`] 章；单章接口只作回退：
 //! 整批失败（传输/业务/形状错误）时本批各章逐章单拉，
@@ -75,6 +78,7 @@ pub const SYNC_BUTTON_COUNT: usize = 4;
 
 /// 一键更新每本书单次最多下载章数（Maicy 2026-12-26）：
 /// 长篇整本上千章不全下，100 章够看，再点更新续下。
+/// 强制下载全部（force_all）不受此上限。
 pub const MAX_CHAPTERS_PER_UPDATE: usize = 100;
 
 /// 同步状态横幅区域（大横幅一眼可见状态，docs/ui.md 口径：
@@ -830,6 +834,10 @@ pub struct UpdateFlow {
     current: usize,
     phase: UpdatePhase,
     skipped_book_ids: Vec<String>,
+    /// 本轮是否强制下载全部：true 时每本待下载不截断
+    /// 到 [`MAX_CHAPTERS_PER_UPDATE`]，远端缺失一次下完。
+    /// start 时定死，retry 续跑沿用本轮口径。
+    force_all: bool,
 }
 
 impl Default for UpdateFlow {
@@ -847,11 +855,17 @@ impl UpdateFlow {
             current: 0,
             phase: UpdatePhase::Checking,
             skipped_book_ids: Vec::new(),
+            force_all: false,
         }
     }
 
     pub fn state(&self) -> &UpdateState {
         &self.state
+    }
+
+    /// 本轮是否强制下载全部（不受单次 100 章上限）。
+    pub fn force_all(&self) -> bool {
+        self.force_all
     }
 
     /// 当前已完成部分的汇总快照（任何状态都可查）。
@@ -888,13 +902,26 @@ impl UpdateFlow {
         true
     }
 
-    /// 用户手动开始一键更新。无配置时进 Failed（游标保留，
-    /// 设置好配置后 `retry()` 续跑）；书单为空直接 Done。
-    /// 进行中重复调用忽略。
+    /// 用户手动开始一键更新（普通更新：每本单次最多
+    /// [`MAX_CHAPTERS_PER_UPDATE`] 章）。无配置时进
+    /// Failed（游标保留，设置好配置后 `retry()` 续跑）；
+    /// 书单为空直接 Done。进行中重复调用忽略。
     pub fn start(&mut self, books: Vec<LocalBook>) -> UpdateStep {
+        self.start_with_force_all(books, false)
+    }
+
+    /// 用户手动开始更新，`force_all` 为真时强制下载
+    /// 全部：每本远端缺失章节一次下完、不受单次
+    /// [`MAX_CHAPTERS_PER_UPDATE`] 章上限（仍逐批
+    /// [`CHAPTER_BATCH_SIZE`] 章串行下载，失败/取消
+    /// 保留已下载、`retry()` 沿用强制口径续跑）。
+    /// 其余语义与 [`Self::start`] 一致；只能由用户
+    /// 明确点选触发，状态机不自动决定强制。
+    pub fn start_with_force_all(&mut self, books: Vec<LocalBook>, force_all: bool) -> UpdateStep {
         if self.state.is_running() {
             return UpdateStep::default();
         }
+        self.force_all = force_all;
         self.books = Vec::new();
         self.skipped_book_ids = Vec::new();
         for book in books {
@@ -1006,15 +1033,22 @@ impl UpdateFlow {
                     let (book_id, title, pending_count) = {
                         let work = &mut self.books[self.current];
                         work.remote_latest = Some(remote_latest);
-                        // 待下载 = 目录序号 >= 本地已有章数的尾部，
-                        // 单次最多 MAX_CHAPTERS_PER_UPDATE 章；
+                        // 待下载 = 目录序号 >= 本地已有章数的尾部；
+                        // 普通更新单次最多 MAX_CHAPTERS_PER_UPDATE
+                        // 章（新书本地 0 章、已有本地章节同一上限），
+                        // 强制下载全部不截断、远端缺失一次下完；
                         // 本地比远端还多（远端缩水）时为空，不删本地。
+                        let cap = if self.force_all {
+                            usize::MAX
+                        } else {
+                            MAX_CHAPTERS_PER_UPDATE
+                        };
                         work.pending = directory
                             .iter()
                             .enumerate()
                             .filter(|(_, meta)| meta.index >= work.book.local_latest_chapter)
                             .map(|(pos, _)| pos)
-                            .take(MAX_CHAPTERS_PER_UPDATE)
+                            .take(cap)
                             .collect();
                         work.directory = directory;
                         work.next_pending = 0;
@@ -1710,6 +1744,30 @@ mod tests {
             .collect()
     }
 
+    /// 驱动批量下载到 Done：按每步 Http 的 item_ids 回
+    /// 批量响应，收集全部交付章序号（单本书场景）。
+    fn drive_batches_to_done(flow: &mut UpdateFlow, mut step: UpdateStep) -> Vec<u32> {
+        let mut delivered = Vec::new();
+        loop {
+            let url = http_url(&step);
+            let ids: Vec<u32> = url
+                .split("item_ids=")
+                .nth(1)
+                .expect("batch url")
+                .split('&')
+                .next()
+                .expect("item_ids value")
+                .split(',')
+                .map(|v| v.parse().expect("numeric item id"))
+                .collect();
+            step = flow.on_response(200, &batch_body(&ids));
+            delivered.extend(ready_indices(&step));
+            if matches!(flow.state(), UpdateState::Done(_)) {
+                return delivered;
+            }
+        }
+    }
+
     #[test]
     fn update_checks_then_downloads_tail_per_book() {
         let mut flow = update_flow();
@@ -1842,7 +1900,7 @@ mod tests {
         // Checked.pending 与交付章数都封顶 100，再点更新续下。
         let mut flow = update_flow();
         flow.start(vec![local_book("111", "长篇", 0)]);
-        let mut step = flow.on_response(200, &directory_body(1496, 9001));
+        let step = flow.on_response(200, &directory_body(1496, 9001));
         assert!(matches!(
             step.events[0],
             UpdateEvent::Checked {
@@ -1851,26 +1909,10 @@ mod tests {
                 ..
             }
         ));
-        let mut delivered = 0usize;
-        loop {
-            let url = http_url(&step);
-            let ids: Vec<u32> = url
-                .split("item_ids=")
-                .nth(1)
-                .expect("batch url")
-                .split('&')
-                .next()
-                .expect("item_ids value")
-                .split(',')
-                .map(|s| s.parse().expect("numeric item id"))
-                .collect();
-            step = flow.on_response(200, &batch_body(&ids));
-            delivered += ready_indices(&step).len();
-            if matches!(flow.state(), UpdateState::Done(_)) {
-                break;
-            }
-        }
-        assert_eq!(delivered, MAX_CHAPTERS_PER_UPDATE);
+        let delivered = drive_batches_to_done(&mut flow, step);
+        assert_eq!(delivered.len(), MAX_CHAPTERS_PER_UPDATE);
+        assert_eq!(delivered[0], 0);
+        assert_eq!(delivered[99], 99);
         match flow.state() {
             UpdateState::Done(summary) => {
                 assert_eq!(summary.chapters_downloaded, 100);
@@ -1879,6 +1921,65 @@ mod tests {
             }
             other => panic!("expected Done, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_caps_existing_local_book_at_100_chapters() {
+        // 已有本地 50 章、远端 300 章：普通更新单次只补
+        // 100 章（第 51..150 章），与新书同一上限。
+        let mut flow = update_flow();
+        assert!(!flow.force_all());
+        flow.start(vec![local_book("111", "长篇", 50)]);
+        let step = flow.on_response(200, &directory_body(300, 9001));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checked {
+                remote_latest: 300,
+                pending: 100,
+                ..
+            }
+        ));
+        let delivered = drive_batches_to_done(&mut flow, step);
+        assert_eq!(delivered, (50..150).collect::<Vec<_>>());
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.chapters_downloaded, 100);
+                assert_eq!(summary.per_book[0].local_before, 50);
+                assert_eq!(summary.per_book[0].remote_latest, Some(300));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_force_all_downloads_every_missing_chapter() {
+        // 强制下载全部：本地 10 章、远端 260 章，一次下完
+        // 缺失的 250 章，不受单次 100 章上限（仍分批走）。
+        let mut flow = update_flow();
+        flow.start_with_force_all(vec![local_book("111", "长篇", 10)], true);
+        assert!(flow.force_all());
+        let step = flow.on_response(200, &directory_body(260, 9001));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checked {
+                remote_latest: 260,
+                pending: 250,
+                ..
+            }
+        ));
+        let delivered = drive_batches_to_done(&mut flow, step);
+        assert_eq!(delivered, (10..260).collect::<Vec<_>>());
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.chapters_downloaded, 250);
+                assert_eq!(summary.per_book[0].downloaded_chapters.len(), 250);
+                assert_eq!(summary.per_book[0].downloaded_chapters[249], 259);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // 下一轮普通 start 复位强制标记，重新守 100 上限。
+        flow.start(vec![local_book("111", "长篇", 260)]);
+        assert!(!flow.force_all());
     }
 
     #[test]
