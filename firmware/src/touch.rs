@@ -54,24 +54,45 @@ pub struct Touch<'d> {
     /// （peripherals.pins.gpio3），用 AnyInputPin 擦除具体类型。
     /// esp-idf-hal 0.48 的 PinDriver 只有生命周期 + MODE 两个
     /// 泛型参数，具体引脚类型在构造时就被擦除了。
-    _int_pin: PinDriver<'d, esp_idf_svc::hal::gpio::Input>,
+    /// new_i2c_only 时为 None（INT 归调用方自己管，见下）。
+    _int_pin: Option<PinDriver<'d, esp_idf_svc::hal::gpio::Input>>,
     last_seen_edges: u32,
 }
 
 impl<'d> Touch<'d> {
     pub fn new(int_pin: esp_idf_svc::hal::gpio::AnyInputPin<'d>) -> Result<Self> {
+        Self::new_inner(Some(int_pin))
+    }
+
+    /// 只初始化 I2C 触摸驱动、不碰 INT 引脚。验收模式专用
+    /// （acceptance 模块自己持有 GPIO3 做边沿计数，I2C 初始化
+    /// 失败不挡 INT 验收）；阅读器 main 不要用这个入口——
+    /// INT 计数/唤醒路径靠 Touch::new 一并装好。此时
+    /// int_edge_count/int_edge_pending 恒为 0/false，不要读。
+    #[cfg(all(feature = "acceptance", not(feature = "qemu")))]
+    pub fn new_i2c_only() -> Result<Self> {
+        Self::new_inner(None)
+    }
+
+    fn new_inner(int_pin: Option<esp_idf_svc::hal::gpio::AnyInputPin<'d>>) -> Result<Self> {
         // --- INT：输入 + 内部上拉 + 下降沿中断计数 ---
         // esp-idf-hal 0.48：上拉在 PinDriver::input 构造时传入，
         // set_pull 已是私有方法。
-        let mut pin = PinDriver::input(int_pin, Pull::Up)?;
-        pin.set_interrupt_type(InterruptType::NegEdge)?;
-        // SAFETY: 回调只做原子计数，无捕获、无阻塞，ISR 安全。
-        unsafe {
-            pin.subscribe(|| {
-                INT_EDGE_COUNT.fetch_add(1, Ordering::Relaxed);
-            })?;
-        }
-        pin.enable_interrupt()?;
+        let pin = match int_pin {
+            Some(int_pin) => {
+                let mut pin = PinDriver::input(int_pin, Pull::Up)?;
+                pin.set_interrupt_type(InterruptType::NegEdge)?;
+                // SAFETY: 回调只做原子计数，无捕获、无阻塞，ISR 安全。
+                unsafe {
+                    pin.subscribe(|| {
+                        INT_EDGE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    })?;
+                }
+                pin.enable_interrupt()?;
+                Some(pin)
+            }
+            None => None,
+        };
 
         unsafe {
             // --- I2C master bus（SDA=4 / SCL=8，注意原理图网名标反，

@@ -22,6 +22,14 @@
 //! 分支 A/B（方案书 §7 验收第 3 项），实测前打开睡眠只会让
 //! 调试时板子「睡死」分不清是真睡还是崩了。
 
+// 验收构建（feature=acceptance）不编译阅读器主流程，阅读器
+// 模块/导入大面积 dead_code 是预期状态；只在该 feature 下
+// 放行，正常/qemu 构建警告口径不变。acceptance 模块自身
+// 仍受 clippy 其它 lint 约束。
+#![cfg_attr(feature = "acceptance", allow(dead_code, unused_imports))]
+
+#[cfg(feature = "acceptance")]
+mod acceptance;
 #[cfg_attr(feature = "qemu", allow(dead_code))]
 mod backlight;
 // board/ui/settings 含骨架阶段先定下来的引脚表、几何常量与
@@ -163,6 +171,17 @@ fn main() {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
+    // 硬件验收模式（docs/acceptance.md）：feature 开时开机
+    // 直接进验收菜单/心跳，永不返回、不进阅读器；关时本行
+    // 不编译，阅读器路径与原来逐行一致。
+    #[cfg(feature = "acceptance")]
+    acceptance::run();
+    #[cfg(not(feature = "acceptance"))]
+    reader_main();
+}
+
+#[cfg(not(feature = "acceptance"))]
+fn reader_main() {
     log::info!(
         "fanqie-mp4 firmware {} starting (JC3248W535C_I_Y, {}x{})",
         env!("CARGO_PKG_VERSION"),
