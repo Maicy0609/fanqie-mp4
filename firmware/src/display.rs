@@ -242,7 +242,7 @@ impl Display {
     /// 帧缓冲与 render_* 与真机共用，flush 走同一条 draw_bitmap
     /// 条带路径；disp_on_off 该驱动返回 NOT_SUPPORTED，见下。
     #[cfg(feature = "qemu")]
-    pub fn new() -> Result<Self> {
+    pub fn new(fonts: crate::font::Fonts) -> Result<Self> {
         unsafe {
             let config = sys::esp_lcd_rgb_qemu_config_t {
                 width: board::LCD_WIDTH as u32,
@@ -254,9 +254,9 @@ impl Display {
             let mut display = Self {
                 panel,
                 framebuffer: FrameBuffer::new()?,
-                // QEMU 无 TF：Fonts::load 读不到文件自然降级
-                // 内置兜底字库，真文字渲染与真机同路径。
-                fonts: crate::font::Fonts::load(),
+                // 字库由 main 在 TF 挂载后加载传入（QEMU 无
+                // TF 时自然降级内置兜底，真文字同路径）。
+                fonts,
                 theme: reader_core::theme::LIGHT,
             };
             display.set_display_on(true)?;
@@ -270,7 +270,7 @@ impl Display {
     }
 
     #[cfg(not(feature = "qemu"))]
-    pub fn new() -> Result<Self> {
+    pub fn new(fonts: crate::font::Fonts) -> Result<Self> {
         if GUITION_INIT_CMDS.0.is_empty() {
             log::warn!(
                 "GUITION_INIT_CMDS is empty (TODO): using component default \
@@ -363,9 +363,10 @@ impl Display {
                 io,
                 panel,
                 framebuffer: FrameBuffer::new()?,
-                // TF 在 main 里先于 Display 挂载，这里读字库文件；
-                // 无卡/无文件时降级内置兜底（font 模块内处理）。
-                fonts: crate::font::Fonts::load(),
+                // 字库由 main 在 TF 挂载后加载传入：恢复阅读
+                // 会话分页前就要知道 20/24 档 TF 字库齐不齐
+                // （降级判定），不能等 Display 建好才加载。
+                fonts,
                 theme: reader_core::theme::LIGHT,
             };
             display.set_display_on(true)?;
@@ -455,7 +456,11 @@ impl Display {
     /// 此章等）以横幅压在正文下部，一眼可见。颜色全走
     /// theme token，深色模式不漏浅色块。左右热区翻页、
     /// 中间热区进书架（main 分发）。
-    pub fn render_reading(&mut self, session: &reader_core::ReadingSession) {
+    pub fn render_reading(
+        &mut self,
+        session: &reader_core::ReadingSession,
+        degraded_tier: Option<reader_core::FontSize>,
+    ) {
         self.framebuffer.fill(self.theme.bg565());
         // 顶栏放不下「书名 · 章节名」时只留章节名，
         // 不截出半截省略号（书名在书架/底栏章数可辨）。
@@ -521,6 +526,41 @@ impl Display {
             12,
             self.theme.muted565(),
         );
+        // 字号降级横幅：20/24 档缺 TF 字库时每页明示回退
+        // 16px、档位保留。版式已少排 3 行给横幅留位
+        // （reading_layout_for_tier），不遮正文；notice
+        // （已是最后一章等）同位优先，降级提示让位一页。
+        if session.notice().is_none() {
+            if let Some(tier) = degraded_tier {
+                let banner = reader_core::Rect::new(8, 396, board::LCD_WIDTH - 16, 56);
+                self.framebuffer.fill_rect(
+                    banner.x,
+                    banner.y,
+                    banner.w,
+                    banner.h,
+                    self.theme.ink565(),
+                );
+                self.framebuffer.stroke_rect(
+                    i32::from(banner.x),
+                    i32::from(banner.y),
+                    i32::from(banner.w),
+                    i32::from(banner.h),
+                    self.theme.accent565(),
+                );
+                self.draw_centered(
+                    &format!("字号 {}px 需 TF 字库 {}", tier.px(), tier.tf_file_name()),
+                    i32::from(banner.y) + 24,
+                    14,
+                    self.theme.on_accent565(),
+                );
+                self.draw_centered(
+                    "已回退 16px 显示 · 档位保留",
+                    i32::from(banner.y) + 44,
+                    14,
+                    self.theme.on_accent565(),
+                );
+            }
+        }
         if let Some(notice) = session.notice() {
             let banner = reader_core::Rect::new(8, 396, board::LCD_WIDTH - 16, 56);
             self.framebuffer
@@ -813,15 +853,20 @@ impl Display {
         }
     }
 
-    /// 设置页真文字版：六行（锁屏 PIN/深睡唤醒/Wi-Fi/扫描
-    /// 时长/同步服务器/手动同步，行高 56px）+ 底部双键
-    /// （深色模式/返回书架），几何在 ui 模块、与命中共用。
-    /// 值由 main 传入。token 硬编码、无设置行（sync 模块）。
+    /// 设置页真文字版：七行（锁屏 PIN/深睡唤醒/阅读字号/
+    /// Wi-Fi/扫描时长/同步服务器/手动同步，行高 48px，几何
+    /// 在 ui 模块、与命中共用）+ 底部双键（深色模式/返回
+    /// 书架）。字号行右侧三段按钮直选 16/20/24px，选中档
+    /// accent 填充；20/24 缺 TF 字库时标题下小字明示回退
+    /// 16px（档位保留）。值由 main 传入。token 硬编码、
+    /// 无设置行（sync 模块）。
     #[allow(clippy::too_many_arguments)] // 设置行值由 main 逐项传入，避免 display 依赖 NVS 设置类型
     pub fn render_settings(
         &mut self,
         pin_label: &str,
         wake_label: &str,
+        font_size: reader_core::FontSize,
+        font_degraded: bool,
         wifi_label: &str,
         scan_timeout_secs: u16,
         server: Option<&str>,
@@ -831,14 +876,6 @@ impl Display {
     ) {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("设置");
-        let values = [
-            pin_label.to_string(),
-            wake_label.to_string(),
-            wifi_label.to_string(),
-            format!("{scan_timeout_secs} 秒（左减右增）"),
-            server.unwrap_or("未设置").to_string(),
-            sync_label.to_string(),
-        ];
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
             self.framebuffer
@@ -850,28 +887,42 @@ impl Display {
                 i32::from(h),
                 self.theme.border565(),
             );
+            if *row == crate::ui::SettingsRow::FontSize {
+                self.render_font_size_row(x, y, font_size, font_degraded);
+                continue;
+            }
+            let value = match row {
+                crate::ui::SettingsRow::Pin => pin_label.to_string(),
+                crate::ui::SettingsRow::WakeTarget => wake_label.to_string(),
+                crate::ui::SettingsRow::Wifi => wifi_label.to_string(),
+                crate::ui::SettingsRow::WifiScanTimeout => {
+                    format!("{scan_timeout_secs} 秒（左减右增）")
+                }
+                crate::ui::SettingsRow::SyncServer => server.unwrap_or("未设置").to_string(),
+                crate::ui::SettingsRow::Sync => sync_label.to_string(),
+                crate::ui::SettingsRow::FontSize => unreachable!("handled above"),
+            };
             // 标题/副标题共用左右 padding：右 padding 24px
             // （ui::SETTINGS_ROW_TEXT_PAD_RIGHT），长副标题
             // 截断后右缘离行框有明确空带，不贴边不溢出。
             let text_max_w = i32::from(w)
                 - i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT)
                 - i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_RIGHT);
-            let title = self.truncate(row.title(), 16, text_max_w);
             self.fonts.draw_text(
                 &mut self.framebuffer,
-                &title,
+                row.title(),
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 24,
-                16,
+                i32::from(y) + 21,
+                15,
                 self.theme.ink565(),
             );
-            let value = self.truncate(&values[index], 13, text_max_w);
+            let value = self.truncate(&value, 12, text_max_w);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &value,
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 46,
-                13,
+                i32::from(y) + 40,
+                12,
                 self.theme.muted565(),
             );
         }
@@ -913,6 +964,76 @@ impl Display {
                     self.theme.on_accent565(),
                 );
             }
+        }
+    }
+
+    /// 字号行：标题 + 状态小字（左）与三段档位按钮（右，
+    /// 57x48px，几何 ui::font_size_segment_rect 与命中共用）。
+    fn render_font_size_row(
+        &mut self,
+        x: u16,
+        y: u16,
+        font_size: reader_core::FontSize,
+        font_degraded: bool,
+    ) {
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            "阅读字号",
+            i32::from(x) + 14,
+            i32::from(y) + 21,
+            15,
+            self.theme.ink565(),
+        );
+        let status = if font_degraded {
+            "需TF·回退16px"
+        } else if font_size == reader_core::FontSize::Px16 {
+            "点选档位"
+        } else {
+            "TF字库已加载"
+        };
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            status,
+            i32::from(x) + 14,
+            i32::from(y) + 40,
+            11,
+            if font_degraded {
+                self.theme.accent565()
+            } else {
+                self.theme.muted565()
+            },
+        );
+        for (index, tier) in reader_core::FontSize::ALL.iter().enumerate() {
+            let rect = crate::ui::font_size_segment_rect(index);
+            let selected = *tier == font_size;
+            let (bg, fg) = if selected {
+                (self.theme.accent565(), self.theme.on_accent565())
+            } else {
+                (self.theme.surface565(), self.theme.ink565())
+            };
+            self.framebuffer
+                .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+            self.framebuffer.stroke_rect(
+                i32::from(rect.x),
+                i32::from(rect.y),
+                i32::from(rect.w),
+                i32::from(rect.h),
+                if selected {
+                    self.theme.accent565()
+                } else {
+                    self.theme.border565()
+                },
+            );
+            let label = format!("{}px", tier.px());
+            let tw = self.fonts.text_width(&label, 15);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                &label,
+                i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
+                i32::from(rect.y) + 30,
+                15,
+                fg,
+            );
         }
     }
 

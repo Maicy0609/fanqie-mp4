@@ -116,12 +116,12 @@ pub use pinyin::{
     PINYIN_ENTRY_COUNT, PINYIN_SYLLABLE_COUNT,
 };
 pub use reading::{
-    reading_layout, split_chapter_text, DownloadChoice, DownloadPrompt, PageTurn, ReadingSession,
-    Resume, READING_FOOTER_BASELINE_PX, READING_LAST_BASELINE_MAX_PX,
+    reading_layout, reading_layout_for_tier, split_chapter_text, DownloadChoice, DownloadPrompt,
+    PageTurn, ReadingSession, Resume, READING_FOOTER_BASELINE_PX, READING_LAST_BASELINE_MAX_PX,
 };
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
-    Settings, WakeTarget,
+    FontSize, Settings, WakeTarget, FONT_SIZE_TIERS_PX,
 };
 pub use shelf::{
     plan_update, LocalBook, Shelf, ShelfAdd, ShelfParse, UpdatePlan, SHELF_INDEX_HEADER,
