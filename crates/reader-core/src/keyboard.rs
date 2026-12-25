@@ -73,25 +73,25 @@ pub fn input_label_rect() -> Rect {
     Rect::new(8, 38, 304, 24)
 }
 
-/// 输入框区域（高 56px，内含明文切换按钮）。
+/// 输入框区域（高 44px，内含明文切换按钮）。
 pub fn input_box_rect() -> Rect {
-    Rect::new(8, 66, 304, 56)
+    Rect::new(8, 60, 304, 44)
 }
 
-/// 输入框右侧「显示/隐藏」按钮（72×48px，满足可点区域硬指标）。
+/// 输入框右侧「显示/隐藏」按钮（64×40px ≈9.8×6.1mm）。
 /// 只有密码模式才绘制/响应；明文模式下这个位置不画按钮。
 pub fn reveal_button_rect() -> Rect {
-    Rect::new(232, 70, 72, 48)
+    Rect::new(240, 62, 64, 40)
 }
 
 /// 输入框下方提示行（Shift 用法等，纯显示）。
 pub fn input_hint_rect() -> Rect {
-    Rect::new(8, 128, 304, 22)
+    Rect::new(8, 112, 304, 22)
 }
 
 /// 提示行下方错误行（如密码太短，纯显示；无错误时留空）。
 pub fn input_error_rect() -> Rect {
-    Rect::new(8, 154, 304, 22)
+    Rect::new(8, 136, 304, 22)
 }
 
 /// 键盘页：字母页 / 常用符号页 / 更多符号页。
@@ -965,10 +965,10 @@ mod tests {
 
     #[test]
     fn input_chrome_geometry_meets_tap_minimums() {
-        // 输入框与明文切换按钮都是可点区域，高 ≥48px；
+        // 输入框与明文切换按钮都是可点区域，高 ≥40px；
         // 键盘不与输入区重叠。
-        assert!(input_box_rect().h >= 48);
-        assert!(reveal_button_rect().h >= 48);
+        assert!(input_box_rect().h >= 40);
+        assert!(reveal_button_rect().h >= 40);
         assert!(reveal_button_rect().y >= input_box_rect().y);
         assert!(reveal_button_rect().bottom() <= input_box_rect().bottom());
         assert!(input_error_rect().bottom() <= keyboard_area().y);

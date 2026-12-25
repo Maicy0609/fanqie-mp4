@@ -1,6 +1,6 @@
 //! Screen renderers mirroring the UI spec (docs/ui.md) and the HTML
 //! preview (docs/ui-preview.html): 320x480, paper #f7f3ea, 30px status
-//! bar on top, 48px bottom nav (e-book screens only; lock/home have
+//! bar on top, 44px bottom nav (e-book screens only; lock/home have
 //! none — the home grid *is* the navigation).
 //!
 //! Screen flow: lock (4-digit PIN, skipped entirely when no PIN is
@@ -9,21 +9,21 @@
 //! target is a setting: back to the reading page (default) or back
 //! to the lock screen. See docs/ui.md for the full state table.
 //!
-//! Hard size rules (Maicy, fixed spec — do not shrink):
-//!   * every tappable area is at least 48px tall ("别指望我的手指变成
-//!     fps 训练器");
-//!   * list rows are at least 56px tall;
+//! Size rules (Maicy 2026-12-26, by physical panel size:
+//! visible ≈73.4×49mm, 1px≈0.153mm):
+//!   * main tappable areas are 40-46px tall (≈6.1-7.0mm);
+//!   * list rows are 40px (44px for two-line shelf rows);
 //!   * numeric keypads are standard phone layout 3x4
 //!     (1 2 3 / 4 5 6 / 7 8 9 / func 0 backspace, 0 centered);
 //!     catalog jump geometry comes from reader-core layout_keypad,
 //!     lock PIN mirrors firmware ui constants;
-//!   * home app tiles are 136x136px (at least 120x120) with 16px gaps;
+//!   * home app tiles are 104x104px with 12px gaps;
 //!   * reading page-turn hot zones are the left/right thirds of the
 //!     body area (106px each), middle third opens the menu.
 //!
 //! Reading body: 16px font, 19px line height, 8px margins =>
 //! 304px text width = ~19 full-width chars/line, 21 lines/page
-//! (30 top + 21*19 body + 48 bottom = 477 of 480px).
+//! (30 top + 21*19 body + 44 bottom = 473 of 480px).
 //!
 //! 英文键盘与 Wi-Fi 屏直接使用 crates/reader-core 的状态机与几何
 //! （`reader_core::keyboard` / `reader_core::wifi`），sim 只负责把
@@ -49,12 +49,12 @@ use crate::layout::Page;
 // ---- Shared geometry (docs/ui.md) ------------------------------------
 
 pub const TOP_BAR_H: i32 = 30;
-pub const BOTTOM_NAV_H: i32 = 48;
+pub const BOTTOM_NAV_H: i32 = 44;
 pub const MARGIN: f32 = 8.0;
 /// Minimum height of any tappable area.
-pub const MIN_TAP_H: i32 = 48;
+pub const MIN_TAP_H: i32 = 40;
 /// Minimum list-row height (bookshelf / chapters / settings).
-pub const LIST_ROW_H: i32 = 56;
+pub const LIST_ROW_H: i32 = 44;
 
 /// Reading body font size / line height / lines per page.
 pub const BODY_PX: f32 = 16.0;
@@ -135,7 +135,7 @@ struct NavCell<'a> {
     active: bool,
 }
 
-/// Bottom nav: equal-width cells, each BOTTOM_NAV_H (48px) tall.
+/// Bottom nav: equal-width cells, each BOTTOM_NAV_H (44px) tall.
 fn draw_bottom_nav(fb: &mut Framebuffer, renderer: &TextRenderer, cells: &[NavCell<'_>]) {
     let top = HEIGHT as i32 - BOTTOM_NAV_H;
     fb.fill_rect(0, top, WIDTH as i32, BOTTOM_NAV_H, fb.theme.nav_bg);
@@ -156,7 +156,7 @@ fn draw_bottom_nav(fb: &mut Framebuffer, renderer: &TextRenderer, cells: &[NavCe
             fb,
             cell.label,
             x + (cell_w - w) / 2.0,
-            top as f32 + 31.0,
+            top as f32 + 28.0,
             15.0,
             color,
         );
@@ -206,7 +206,7 @@ pub fn render_page(
 
     // Bottom nav: 主屏 | 书架 | 目录 | progress (display) | 设置.
     // The progress cell is display-only (it replaces the 阅读 tab on
-    // this screen); the four buttons are 56px wide and 48px tall.
+    // this screen); the four buttons are 56px wide and 44px tall.
     // Drawn manually because cell widths differ.
     let top = HEIGHT as i32 - BOTTOM_NAV_H;
     fb.fill_rect(0, top, WIDTH as i32, BOTTOM_NAV_H, fb.theme.nav_bg);
@@ -234,21 +234,21 @@ pub fn render_page(
             (*label, fb.theme.ink)
         };
         let tw = renderer.text_width(text, *px);
-        renderer.draw_text(fb, text, x + (w - tw) / 2.0, top as f32 + 31.0, *px, color);
+        renderer.draw_text(fb, text, x + (w - tw) / 2.0, top as f32 + 28.0, *px, color);
     }
 }
 
 // ---- Bookshelf screen -------------------------------------------------
 //
-// 7 rows x 56px under the 30px top bar, 48px bottom nav (书架 active):
-// 30 + 7*56 + 48 = 470 of 480px. Each row: title (16px) + author /
-// progress (12px muted) on the right, whole row tappable (>=56px).
+// 9 rows x 44px under the 30px top bar, 44px bottom nav (书架 active):
+// 30 + 9*44 + 44 = 470 of 480px. Each row: title (16px) + author /
+// progress (12px muted), whole row tappable.
 
 /// Render the bookshelf: `books` are (title, author, progress).
 pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&str, &str, &str)]) {
     fb.clear(fb.theme.bg);
     draw_top_bar(fb, renderer, "书架");
-    for (i, (title, author, progress)) in books.iter().take(7).enumerate() {
+    for (i, (title, author, progress)) in books.iter().take(9).enumerate() {
         let y = TOP_BAR_H + i as i32 * LIST_ROW_H;
         if i == 0 {
             fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, fb.theme.highlight);
@@ -258,7 +258,7 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
             fb,
             &title,
             MARGIN + 6.0,
-            y as f32 + 26.0,
+            y as f32 + 22.0,
             16.0,
             fb.theme.ink,
         );
@@ -268,7 +268,7 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
             fb,
             &meta,
             MARGIN + 6.0,
-            y as f32 + 46.0,
+            y as f32 + 38.0,
             12.0,
             fb.theme.muted,
         );
@@ -276,12 +276,12 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
             let tag = "在读";
             let tw = renderer.text_width(tag, 12.0);
             let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
-            fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, fb.theme.accent);
+            fb.fill_rect(tag_x, y + 13, tw as i32 + 16, 18, fb.theme.accent);
             renderer.draw_text(
                 fb,
                 tag,
                 tag_x as f32 + 8.0,
-                y as f32 + 32.0,
+                y as f32 + 26.0,
                 12.0,
                 fb.theme.on_accent,
             );
@@ -319,22 +319,21 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
 // ---- Catalog screens (chapter list + chapter-jump keypad) -------------
 //
 // Firmware directory has two states (docs/ui.md「目录跳章」):
-// list (5 chapter rows/page, tap a row to jump) and jump
+// list (7 chapter rows/page, tap a row to jump) and jump
 // (input box + standard phone keypad). The keypad MUST be the
 // standard phone layout 1 2 3 / 4 5 6 / 7 8 9 / 取消 0 退格
 // with 0 centered, plus a full-width confirm bar — geometry
 // and input logic are reader-core num_input (layout_keypad /
 // NumInput), shared with the firmware; the old sim-only
 // 5-column x 3-row keypad is gone. Two states because a
-// 4-row keypad at >=48px keys plus confirm bar and input box
-// leaves under 2 chapter rows on a 480px panel.
+// 4-row keypad at 64x44px keys plus confirm bar and input box.
 
 /// Jump-state keypad area (mirrors firmware ui::directory_keypad_area).
-pub const KEYPAD_X: i32 = 8;
-pub const KEYPAD_Y: i32 = 124;
-pub const KEYPAD_W: i32 = 304;
-pub const KEYPAD_H: i32 = 348;
-pub const KEY_GAP: i32 = 8;
+pub const KEYPAD_X: i32 = 58;
+pub const KEYPAD_Y: i32 = 104;
+pub const KEYPAD_W: i32 = 204;
+pub const KEYPAD_H: i32 = 240;
+pub const KEY_GAP: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
@@ -439,11 +438,11 @@ pub fn draw_keypad_keys(
             (fb.theme.nav_bg, fb.theme.muted, px)
         } else {
             match key.action {
-                KeyAction::Digit(_) => (fb.theme.surface, fb.theme.ink, 24.0),
+                KeyAction::Digit(_) => (fb.theme.surface, fb.theme.ink, 20.0),
                 KeyAction::Backspace | KeyAction::Cancel | KeyAction::Clear => {
-                    (fb.theme.nav_bg, fb.theme.ink, 17.0)
+                    (fb.theme.nav_bg, fb.theme.ink, 16.0)
                 }
-                KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 17.0),
+                KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 16.0),
             }
         };
         fb.fill_rect(key.x, key.y, key.w, key.h, bg);
@@ -461,8 +460,8 @@ pub fn draw_keypad_keys(
 }
 
 /// Catalog list state (mirrors firmware): action row
-/// （跳章输入/返回阅读/返回书架）, hint line, five chapter
-/// rows (56px, current highlighted), prev/next page buttons.
+/// （跳章输入/返回阅读/返回书架）, hint line, seven chapter
+/// rows (40px, current highlighted), prev/next page buttons.
 /// `chapters` are `(number, title)` rows for this page.
 pub fn render_catalog_list(
     fb: &mut Framebuffer,
@@ -478,21 +477,21 @@ pub fn render_catalog_list(
         draw_big_button(
             fb,
             renderer,
-            CoreRect::new(6 + index as u16 * 106, 36, 100, 56),
+            CoreRect::new(6 + index as u16 * 106, 32, 100, 40),
             label,
             index == 0,
         );
     }
     let hint = format!("本地 {total_chapters} 章 · 当前第 {current_chapter} 章 · 点行跳章");
-    draw_centered(fb, renderer, &hint, 110.0, 13.0, fb.theme.muted);
-    for (i, (number, title)) in chapters.iter().take(5).enumerate() {
-        let y = 118 + i as i32 * (LIST_ROW_H + 6);
+    draw_centered(fb, renderer, &hint, 86.0, 13.0, fb.theme.muted);
+    for (i, (number, title)) in chapters.iter().take(7).enumerate() {
+        let y = 92 + i as i32 * (40 + 6);
         let current = *number == current_chapter;
         fb.fill_rect(
             8,
             y,
             WIDTH as i32 - 16,
-            LIST_ROW_H,
+            40,
             if current {
                 fb.theme.highlight
             } else {
@@ -503,7 +502,7 @@ pub fn render_catalog_list(
             8,
             y,
             WIDTH as i32 - 16,
-            LIST_ROW_H,
+            40,
             if current {
                 fb.theme.accent
             } else {
@@ -511,17 +510,17 @@ pub fn render_catalog_list(
             },
         );
         let row_title = format!("第{number}章 {title}");
-        renderer.draw_text(fb, &row_title, 22.0, y as f32 + 36.0, 16.0, fb.theme.ink);
+        renderer.draw_text(fb, &row_title, 22.0, y as f32 + 27.0, 16.0, fb.theme.ink);
         if current {
             let tag = "当前";
             let tw = renderer.text_width(tag, 12.0);
             let tag_x = WIDTH as i32 - 18 - tw as i32 - 16;
-            fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, fb.theme.accent);
+            fb.fill_rect(tag_x, y + 13, tw as i32 + 16, 18, fb.theme.accent);
             renderer.draw_text(
                 fb,
                 tag,
                 tag_x as f32 + 8.0,
-                y as f32 + 32.0,
+                y as f32 + 26.0,
                 12.0,
                 fb.theme.on_accent,
             );
@@ -530,20 +529,20 @@ pub fn render_catalog_list(
     draw_big_button(
         fb,
         renderer,
-        CoreRect::new(8, 428, 148, MIN_TAP_H as u16),
+        CoreRect::new(8, 416, 148, MIN_TAP_H as u16),
         "上一页",
         false,
     );
     draw_big_button(
         fb,
         renderer,
-        CoreRect::new(164, 428, 148, MIN_TAP_H as u16),
+        CoreRect::new(164, 416, 148, MIN_TAP_H as u16),
         "下一页",
         false,
     );
 }
 
-/// Catalog jump state (mirrors firmware): input box (56px),
+/// Catalog jump state (mirrors firmware): input box (40px),
 /// hint line, standard phone keypad + confirm bar. `input`
 /// is the digits typed so far; out-of-range confirms are
 /// rejected by reader-core NumInput with the buffer kept.
@@ -560,12 +559,12 @@ pub fn render_catalog_jump(
     draw_top_bar(fb, renderer, &format!("目录 · {book_title}"));
 
     // Jump input box: 跳到第 [128] 章        本地共 256 章
-    let input_y = 36;
-    fb.fill_rect(8, input_y, WIDTH as i32 - 16, 56, fb.theme.surface);
-    fb.stroke_rect(8, input_y, WIDTH as i32 - 16, 56, fb.theme.border);
-    let baseline = input_y as f32 + 37.0;
+    let input_y = 32;
+    fb.fill_rect(8, input_y, WIDTH as i32 - 16, 40, fb.theme.surface);
+    fb.stroke_rect(8, input_y, WIDTH as i32 - 16, 40, fb.theme.border);
+    let baseline = input_y as f32 + 27.0;
     let mut pen = renderer.draw_text(fb, "跳到第 ", 22.0, baseline, 16.0, fb.theme.ink);
-    pen = renderer.draw_text(fb, input, pen, baseline + 3.0, 24.0, fb.theme.accent);
+    pen = renderer.draw_text(fb, input, pen, baseline + 2.0, 20.0, fb.theme.accent);
     renderer.draw_text(fb, " 章", pen, baseline, 16.0, fb.theme.ink);
     let total = format!("本地共 {total_chapters} 章");
     let tw = renderer.text_width(&total, 13.0);
@@ -578,7 +577,7 @@ pub fn render_catalog_jump(
         fb.theme.muted,
     );
     let hint = format!("当前第 {current_chapter} 章 · 未下载章不能跳 · 取消回目录列表");
-    draw_centered(fb, renderer, &hint, 116.0, 13.0, fb.theme.muted);
+    draw_centered(fb, renderer, &hint, 92.0, 13.0, fb.theme.muted);
 
     draw_keypad(fb, renderer);
 }
@@ -608,9 +607,9 @@ pub fn render_catalog_jump(
 
 pub const PIN_LEN: usize = 4;
 /// PIN dot diameter / center spacing.
-pub const PIN_DOT_D: i32 = 18;
-pub const PIN_DOT_GAP: i32 = 36;
-pub const PIN_DOTS_Y: i32 = 188;
+pub const PIN_DOT_D: i32 = 14;
+pub const PIN_DOT_GAP: i32 = 30;
+pub const PIN_DOTS_Y: i32 = 176;
 
 /// Consecutive wrong entries before cooldown starts, and the
 /// cooldown ladder in seconds (3rd wrong -> 1min, 4th -> 5min,
@@ -636,11 +635,11 @@ pub fn cooldown_secs(wrong_count: u32) -> u32 {
 }
 
 /// Lock-screen PIN keypad geometry (mirrors firmware ui constants).
-pub const PIN_KEY_W: i32 = 88;
-pub const PIN_KEY_H: i32 = 50;
-pub const PIN_KEY_GAP: i32 = 8;
-pub const PIN_KEYPAD_X: i32 = 20;
-pub const PIN_KEYPAD_Y: i32 = 228;
+pub const PIN_KEY_W: i32 = 64;
+pub const PIN_KEY_H: i32 = 44;
+pub const PIN_KEY_GAP: i32 = 6;
+pub const PIN_KEYPAD_X: i32 = 58;
+pub const PIN_KEYPAD_Y: i32 = 236;
 
 /// Lock-screen keys: standard phone layout, 12 keys
 /// `1 2 3 / 4 5 6 / 7 8 9 / 清空 0 退格`. Entering the 4th digit
@@ -718,9 +717,9 @@ pub fn render_lock(
     draw_top_bar(fb, renderer, "已锁定");
 
     // Clock + date placeholders (real time source TBD, docs/hardware.md).
-    draw_centered(fb, renderer, "21:36", 104.0, 52.0, fb.theme.ink);
-    draw_centered(fb, renderer, "12 月 24 日", 132.0, 15.0, fb.theme.muted);
-    draw_centered(fb, renderer, "输入四位数 PIN", 168.0, 16.0, fb.theme.ink);
+    draw_centered(fb, renderer, "21:36", 96.0, 44.0, fb.theme.ink);
+    draw_centered(fb, renderer, "12 月 24 日", 120.0, 15.0, fb.theme.muted);
+    draw_centered(fb, renderer, "输入四位数 PIN", 148.0, 16.0, fb.theme.ink);
 
     // PIN dots: filled accent = entered, hollow ring = empty.
     let entered = if error || cooldown_secs.is_some() {
@@ -752,7 +751,7 @@ pub fn render_lock(
             fb,
             renderer,
             "密码错误，请重试",
-            220.0,
+            212.0,
             15.0,
             fb.theme.accent,
         );
@@ -766,13 +765,13 @@ pub fn render_lock(
     } else {
         "默认无密码时自动跳过本屏"
     };
-    draw_centered(fb, renderer, hint, 470.0, 13.0, fb.theme.muted);
+    draw_centered(fb, renderer, hint, 462.0, 13.0, fb.theme.muted);
 }
 
 // ---- Home screen (app grid) -------------------------------------------
 //
-// 2x2 grid of big tiles, 136x136px each (spec: at least 120x120),
-// 16px margins and gaps (16 + 136 + 16 + 136 + 16 = 320). First tile
+// 2x2 grid of tiles, 104x104px each, 12px gaps, centred
+// (50 + 104 + 12 + 104 + 50 = 320). First tile
 // is 电子书; the rest are placeholders (2048 etc. reserved) that route
 // to a 敬请期待 page. Tiles come from a static app registry concept:
 // {id, name, glyph, color, enabled} — adding an app means adding a
@@ -780,10 +779,10 @@ pub fn render_lock(
 // The registry/state machine proper belongs to firmware/reader-core
 // later; the sim draws placeholder tiles and exposes hit geometry.
 
-pub const TILE_SIZE: i32 = 136;
-pub const TILE_GAP: i32 = 16;
-pub const TILE_GRID_X: i32 = 16;
-pub const TILE_GRID_Y: i32 = 72;
+pub const TILE_SIZE: i32 = 104;
+pub const TILE_GAP: i32 = 12;
+pub const TILE_GRID_X: i32 = 50;
+pub const TILE_GRID_Y: i32 = 104;
 
 /// One home-screen app tile (placeholder registry entry).
 pub struct AppTile {
@@ -858,18 +857,18 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
     for (app, (x, y, w, h)) in HOME_APPS.iter().zip(app_tile_rects()) {
         fb.fill_rect(x, y, w, h, fb.theme.surface);
         fb.stroke_rect(x, y, w, h, fb.theme.border);
-        // Icon block: 56x56 color square with a big glyph.
-        let icon = 56;
+        // Icon block: 44x44 color square with a glyph.
+        let icon = 44;
         let ix = x + (w - icon) / 2;
-        let iy = y + 16;
+        let iy = y + 10;
         fb.fill_rect(ix, iy, icon, icon, app.color);
-        let gw = renderer.text_width(app.glyph, 32.0);
+        let gw = renderer.text_width(app.glyph, 28.0);
         renderer.draw_text(
             fb,
             app.glyph,
             ix as f32 + (icon as f32 - gw) / 2.0,
-            iy as f32 + 41.0,
-            32.0,
+            iy as f32 + 34.0,
+            28.0,
             fb.theme.on_accent,
         );
         draw_centered_at(
@@ -877,8 +876,8 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             renderer,
             app.name,
             (x, w),
-            y as f32 + 100.0,
-            20.0,
+            y as f32 + 76.0,
+            18.0,
             fb.theme.ink,
         );
         let sub_color = if app.enabled {
@@ -891,7 +890,7 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             renderer,
             app.sub,
             (x, w),
-            y as f32 + 124.0,
+            y as f32 + 96.0,
             13.0,
             sub_color,
         );
@@ -901,7 +900,7 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
         fb,
         renderer,
         "点按方块打开应用",
-        404.0,
+        352.0,
         13.0,
         fb.theme.muted,
     );
@@ -932,7 +931,7 @@ fn draw_centered_at(
 // ---- Wi-Fi / 英文键盘屏（reader-core 逻辑与几何） -------------------
 //
 // 状态机与全部几何来自 reader_core::wifi / reader_core::keyboard，
-// sim 只绘制：列表行高 56px、扫描/底部按钮高 56px、键盘键高 36px（半屏约束）
+// sim 只绘制：列表行高 40px、扫描/底部按钮高 40px、键盘键高 36px（半屏约束）
 // （字母键宽 29px，320 宽下 10 列的取舍见 docs/ui.md「英文键盘」）。
 // 扫描策略在状态机里：不自动扫描、手动扫一次、扫完关射频、
 // 单次上限默认 30 秒（设置可改）、扫描中可取消。绘制时把射频
@@ -973,7 +972,7 @@ fn tail_text(renderer: &TextRenderer, text: &str, px: f32, max_w: f32) -> String
 }
 
 /// 大按钮：primary 用强调色（主操作），否则浅底。高度由调用方
-/// 几何保证 ≥48px，这里只管画。
+/// 几何保证 ≥40px，这里只管画。
 fn draw_big_button(
     fb: &mut Framebuffer,
     renderer: &TextRenderer,
@@ -1035,7 +1034,7 @@ fn draw_signal_bars(fb: &mut Framebuffer, right_x: i32, center_y: i32, bars: u8)
 }
 
 /// Wi-Fi 列表屏：扫描按钮（扫描中变取消+进度）+ 网络列表
-/// （行高 56px，一屏 5 行）+ 底部返回/服务器地址按钮。
+/// （行高 40px，一屏 7 行）+ 底部返回/服务器地址按钮。
 /// 状态来自 reader-core 状态机，sim 不自创状态。
 pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &WifiFlow) {
     fb.clear(fb.theme.bg);
@@ -1417,7 +1416,7 @@ pub fn render_keyboard_screen(
 }
 
 /// Wi-Fi 连接状态屏：连接中/已连接/连接失败共用版式，
-/// 大字状态 + SSID + 说明 + 纵向大按钮（行高 56px）。
+/// 大字状态 + SSID + 说明 + 纵向按钮（行高 40px）。
 pub fn render_wifi_status(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &WifiFlow) {
     fb.clear(fb.theme.bg);
     draw_top_bar(fb, renderer, "Wi-Fi");
@@ -1583,7 +1582,7 @@ mod tests {
     #[test]
     fn tappable_areas_meet_minimums() {
         const { assert!(BOTTOM_NAV_H >= MIN_TAP_H) };
-        const { assert!(LIST_ROW_H >= 56) };
+        const { assert!(LIST_ROW_H >= 40) };
         for key in key_rects() {
             assert!(key.h >= MIN_TAP_H, "key {:?} too short", key.action);
             assert!(key.w >= MIN_TAP_H, "key {:?} too narrow", key.action);
@@ -1745,7 +1744,7 @@ mod tests {
     #[test]
     fn wifi_and_keyboard_geometry_from_reader_core_meets_minimums() {
         // 几何单一出处在 reader-core：键盘半屏约束键高 36、
-        // 键盘区 <=240、列表行高 >=56，sim 与固件共用同一套数。
+        // 键盘区 <=240、列表行高 >=40，sim 与固件共用同一套数。
         assert!(keyboard_area().h <= 240, "键盘区不得超过半屏");
         let input = TextInput::password("");
         for page in [
@@ -1775,7 +1774,7 @@ mod tests {
             }
         }
         for visible in 0..WIFI_VISIBLE_ROWS {
-            assert!(wifi_row_rect(visible).h >= LIST_ROW_H as u16);
+            assert!(wifi_row_rect(visible).h >= MIN_TAP_H as u16);
         }
         assert!(wifi_scan_button_rect().h >= MIN_TAP_H as u16);
     }
@@ -1828,7 +1827,7 @@ mod tests {
         assert!(sync_status_banner_rect().h >= MIN_TAP_H as u16);
         for index in 0..sync_client::SYNC_BUTTON_COUNT {
             let rect = sync_button_rect(index);
-            assert!(rect.h >= LIST_ROW_H as u16, "sync button {index} too short");
+            assert!(rect.h >= MIN_TAP_H as u16, "sync button {index} too short");
             assert!(rect.bottom() <= HEIGHT as u16);
         }
         let renderer = TextRenderer::PlaceholderBoxes;
@@ -1859,9 +1858,9 @@ mod tests {
     }
 
     #[test]
-    fn home_tiles_are_big_and_fit() {
-        // Spec: every tile at least 120x120, generous gaps.
-        const { assert!(TILE_SIZE >= 120) };
+    fn home_tiles_fit_small_ui() {
+        // Spec: every tile 104x104 (≈15.9mm), 12px gaps.
+        const { assert!(TILE_SIZE >= 96) };
         const { assert!(TILE_GAP >= 12) };
         for (x, y, w, h) in app_tile_rects() {
             assert_eq!((w, h), (TILE_SIZE, TILE_SIZE));
