@@ -44,7 +44,9 @@
 //!   emits actions for the firmware radio layer.
 //! - [`reading`] — local-chapter reading session: title/body
 //!   split, pagination, page turns crossing chapter boundaries
-//!   (the caller loads chapter text; this crate does no I/O).
+//!   (the caller loads chapter text; this crate does no I/O),
+//!   and the finished-local download prompt （本地读完、远端
+//!   还有时提醒再下100章/强制下载全部，不自动联网）。
 //! - [`shelf`] — local bookshelf model （本地书架）: downloaded vs
 //!   remote chapter counts, pure update planning (pending chapter
 //!   range per book), and the hand-written `FQSHELF/1` TF index
@@ -113,7 +115,10 @@ pub use pinyin::{
     lookup_candidates, PinyinCandidate, PinyinConfig, PinyinIme, PinyinLookup, PINYIN_CHAR_COUNT,
     PINYIN_ENTRY_COUNT, PINYIN_SYLLABLE_COUNT,
 };
-pub use reading::{reading_layout, split_chapter_text, PageTurn, ReadingSession, Resume};
+pub use reading::{
+    reading_layout, split_chapter_text, DownloadChoice, DownloadPrompt, PageTurn, ReadingSession,
+    Resume,
+};
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
     Settings, WakeTarget,

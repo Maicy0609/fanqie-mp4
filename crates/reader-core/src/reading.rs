@@ -18,6 +18,16 @@
 //!   ([`crate::shelf`]): `local_chapters == N` means chapter
 //!   indices `0..N` are present locally. Turning past the last
 //!   local chapter (or before the first) is a notice, not a wrap.
+//! - Download prompt （读完提醒，Maicy 2026-12-26): turning
+//!   past the last local page while the remote （远端， the
+//!   Fanqie server side) is known to hold more chapters sets
+//!   a [`DownloadPrompt`] instead of only a notice. The prompt
+//!   never downloads anything by itself — the firmware shows
+//!   it and only the user's explicit [`DownloadChoice`]
+//!   （再下100章 / 强制下载全部 / 返回书架 / 继续停留）
+//!   decides; the two download choices map to the sync
+//!   update flow's `force_all` flag. Remote already fully
+//!   downloaded (or unknown) sets no prompt, just a notice.
 //!
 //! All code here is original; no external code was borrowed.
 
@@ -105,6 +115,75 @@ pub enum PageTurn {
     AtEnd,
 }
 
+/// 「本地已读完、远端还有」提醒状态：末页试图进下一章、
+/// 本地无而远端章数已知且更多时由
+/// [`ReadingSession::next_page`] 产生。固件据此弹提醒屏；
+/// 产生提醒本身不联网、不下载，必须用户点选
+/// [`DownloadChoice`] 才走同步更新流程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadPrompt {
+    /// 本地已有章数（连续计数，`0..local_chapters` 在本地）。
+    pub local_chapters: u32,
+    /// 远端总章数（上次目录检测/搜索结果值，恒 > 本地）。
+    pub remote_chapters: u32,
+}
+
+impl DownloadPrompt {
+    /// 远端还差多少章没下到本地。
+    pub fn remaining(&self) -> u32 {
+        self.remote_chapters.saturating_sub(self.local_chapters)
+    }
+
+    /// 提醒屏正文（本地/远端口径一眼可见）。
+    pub fn message(&self, book_title: &str) -> String {
+        format!(
+            "《{}》本地 {} 章 / 远端 {} 章，还差 {} 章",
+            book_title,
+            self.local_chapters,
+            self.remote_chapters,
+            self.remaining()
+        )
+    }
+}
+
+/// 读完提醒屏上用户的点选。两条下载路都走现有同步更新
+/// 流程（Wi-Fi 自动连接等归固件），区别只在是否受单次
+/// 100 章上限；返回书架/继续停留不联网。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadChoice {
+    /// 再下 100 章：普通更新，单次最多补 100 章。
+    Next100,
+    /// 强制下载全部：不受 100 章上限，一次下完远端缺失。
+    ForceAll,
+    /// 返回书架（不下载）。
+    BackToShelf,
+    /// 继续停留在阅读页末页（不下载）。
+    Stay,
+}
+
+impl DownloadChoice {
+    /// 提醒屏按钮文案（固件绘制与命中同一顺序）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            DownloadChoice::Next100 => "再下100章",
+            DownloadChoice::ForceAll => "强制下载全部",
+            DownloadChoice::BackToShelf => "返回书架",
+            DownloadChoice::Stay => "继续停留",
+        }
+    }
+
+    /// 下载路映射到同步更新的 `force_all`：再下100章
+    /// 为 `Some(false)`、强制下载全部为 `Some(true)`；
+    /// 不下载的两条路为 `None`。
+    pub fn force_all(&self) -> Option<bool> {
+        match self {
+            DownloadChoice::Next100 => Some(false),
+            DownloadChoice::ForceAll => Some(true),
+            DownloadChoice::BackToShelf | DownloadChoice::Stay => None,
+        }
+    }
+}
+
 /// One open book being read from local chapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadingSession {
@@ -115,6 +194,12 @@ pub struct ReadingSession {
     book_title: String,
     /// Chapters `0..local_chapters` are present locally.
     local_chapters: u32,
+    /// 远端总章数（书架 `remote_latest_chapter` 快照）；
+    /// `None` = 还没检测过，读完时不弹下载提醒、只提示
+    /// 回书架更新检测（不拿未知章数吓用户点下载）。
+    remote_chapters: Option<u32>,
+    /// 待用户点选的读完下载提醒；见 [`DownloadPrompt`]。
+    download_prompt: Option<DownloadPrompt>,
     chapter_index: u32,
     chapter_title: String,
     pages: Vec<Page>,
@@ -146,6 +231,8 @@ impl ReadingSession {
             book_id,
             book_title,
             local_chapters,
+            remote_chapters: None,
+            download_prompt: None,
             chapter_index,
             chapter_title: String::new(),
             pages: Vec::new(),
@@ -174,6 +261,7 @@ impl ReadingSession {
             Resume::CharOffset(offset) => find_page(&self.pages, offset as usize).unwrap_or(0),
         };
         self.notice = None;
+        self.download_prompt = None;
     }
 
     /// Next page; at a chapter's last page this asks for the
@@ -183,6 +271,7 @@ impl ReadingSession {
         if self.page_index + 1 < self.pages.len() {
             self.page_index += 1;
             self.notice = None;
+            self.download_prompt = None;
             PageTurn::Turned
         } else if self.chapter_index + 1 < self.local_chapters {
             PageTurn::NeedChapter {
@@ -190,10 +279,37 @@ impl ReadingSession {
                 resume: Resume::Start,
             }
         } else {
-            self.notice = Some(format!(
-                "已是本地最后一章（共 {} 章），同步更新可下载新章节",
-                self.local_chapters
-            ));
+            // 本地最后一章末页再往后：远端已知还有更多才
+            // 弹下载提醒（不自动联网，等用户点选）；远端
+            // 已下完只提示已是最新；远端未知提示回书架
+            // 更新检测，不弹提醒。
+            match self.remote_chapters {
+                Some(remote) if remote > self.local_chapters => {
+                    let prompt = DownloadPrompt {
+                        local_chapters: self.local_chapters,
+                        remote_chapters: remote,
+                    };
+                    self.download_prompt = Some(prompt);
+                    self.notice = Some(format!(
+                        "已读完本地最后一章：{}",
+                        prompt.message(&self.book_title)
+                    ));
+                }
+                Some(remote) => {
+                    self.download_prompt = None;
+                    self.notice = Some(format!(
+                        "已是最新：本地 {} 章 / 远端 {} 章",
+                        self.local_chapters, remote
+                    ));
+                }
+                None => {
+                    self.download_prompt = None;
+                    self.notice = Some(format!(
+                        "已是本地最后一章（本地 {} 章，远端章数未知），回书架更新检测",
+                        self.local_chapters
+                    ));
+                }
+            }
             PageTurn::AtEnd
         }
     }
@@ -204,6 +320,7 @@ impl ReadingSession {
         if self.page_index > 0 {
             self.page_index -= 1;
             self.notice = None;
+            self.download_prompt = None;
             PageTurn::Turned
         } else if self.chapter_index > 0 {
             PageTurn::NeedChapter {
@@ -226,6 +343,40 @@ impl ReadingSession {
     /// downloaded more chapters while this book was open).
     pub fn set_local_chapters(&mut self, local_chapters: u32) {
         self.local_chapters = local_chapters;
+        self.drop_stale_prompt();
+    }
+
+    /// Refresh the remote （远端） chapter count from the shelf
+    /// snapshot. `None` = never checked.
+    pub fn set_remote_chapters(&mut self, remote_chapters: Option<u32>) {
+        self.remote_chapters = remote_chapters;
+        self.drop_stale_prompt();
+    }
+
+    /// A prompt is only valid while the remote still holds
+    /// chapters the local side lacks; a download that caught
+    /// up (or a fresher remote count) retires it.
+    fn drop_stale_prompt(&mut self) {
+        if self.download_prompt.is_some()
+            && !matches!(self.remote_chapters, Some(remote) if remote > self.local_chapters)
+        {
+            self.download_prompt = None;
+        }
+    }
+
+    /// 待点选的读完下载提醒（固件弹提醒屏的依据）。
+    pub fn download_prompt(&self) -> Option<DownloadPrompt> {
+        self.download_prompt
+    }
+
+    /// 用户在提醒屏点选：清掉提醒，下载路返回同步更新
+    /// 的 `force_all`（再下100章 `Some(false)`、强制
+    /// 下载全部 `Some(true)`），返回书架/继续停留返回
+    /// `None`（不联网）。无提醒时调用也返回 `None`。
+    pub fn resolve_download_prompt(&mut self, choice: DownloadChoice) -> Option<bool> {
+        self.download_prompt.take()?;
+        self.notice = None;
+        choice.force_all()
     }
 
     /// Bookmark for the current position, for the single-u64
@@ -261,6 +412,10 @@ impl ReadingSession {
 
     pub fn local_chapters(&self) -> u32 {
         self.local_chapters
+    }
+
+    pub fn remote_chapters(&self) -> Option<u32> {
+        self.remote_chapters
     }
 
     pub fn chapter_index(&self) -> u32 {
@@ -404,6 +559,97 @@ mod tests {
         // Still on the last page; repeated turns keep the notice.
         assert_eq!(s.next_page(), PageTurn::AtEnd);
         assert_eq!(s.page_index(), s.page_count() - 1);
+    }
+
+    /// Walk to the last local page, then try to turn past it.
+    fn turn_past_local_end(s: &mut ReadingSession) -> PageTurn {
+        loop {
+            match s.next_page() {
+                PageTurn::Turned => {}
+                PageTurn::NeedChapter { chapter_index, .. } => {
+                    s.load_chapter(chapter_index, &chapter("下一章", 6), Resume::Start);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn finished_local_with_remote_more_prompts_download() {
+        // 本地 2 章、远端 1496 章：读完末页再翻 → 下载
+        // 提醒（本地/远端/还差章数齐全），不自动下载。
+        let mut s = open(2, 0, Resume::Start);
+        s.set_remote_chapters(Some(1496));
+        assert_eq!(s.download_prompt(), None);
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        let prompt = s.download_prompt().expect("prompt set");
+        assert_eq!(prompt.local_chapters, 2);
+        assert_eq!(prompt.remote_chapters, 1496);
+        assert_eq!(prompt.remaining(), 1494);
+        assert!(prompt
+            .message("山外山")
+            .contains("本地 2 章 / 远端 1496 章"));
+        assert!(s.notice().unwrap().contains("远端 1496 章"));
+        // 两条下载路：再下100章守上限、强制下载全部不受限。
+        assert_eq!(
+            s.resolve_download_prompt(DownloadChoice::Next100),
+            Some(false)
+        );
+        assert_eq!(s.download_prompt(), None);
+        assert_eq!(s.next_page(), PageTurn::AtEnd);
+        assert!(s.download_prompt().is_some(), "再翻末页重新提醒");
+        assert_eq!(
+            s.resolve_download_prompt(DownloadChoice::ForceAll),
+            Some(true)
+        );
+        // 不下载的两条路：返回书架/继续停留都不联网。
+        assert_eq!(s.next_page(), PageTurn::AtEnd);
+        assert_eq!(s.resolve_download_prompt(DownloadChoice::Stay), None);
+        assert_eq!(s.next_page(), PageTurn::AtEnd);
+        assert_eq!(s.resolve_download_prompt(DownloadChoice::BackToShelf), None);
+        assert_eq!(s.download_prompt(), None);
+        // 按钮文案与选择一一对应（固件绘制口径）。
+        assert_eq!(DownloadChoice::Next100.label(), "再下100章");
+        assert_eq!(DownloadChoice::ForceAll.label(), "强制下载全部");
+    }
+
+    #[test]
+    fn finished_local_up_to_date_or_unknown_no_prompt() {
+        // 远端已下完（本地=远端）：不提醒，提示已是最新。
+        let mut s = open(1, 0, Resume::Start);
+        s.set_remote_chapters(Some(1));
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        assert_eq!(s.download_prompt(), None);
+        assert!(s.notice().unwrap().contains("已是最新"));
+        assert!(s.notice().unwrap().contains("本地 1 章 / 远端 1 章"));
+        // 远端未知：不弹提醒，提示回书架更新检测。
+        let mut s = open(1, 0, Resume::Start);
+        assert_eq!(s.remote_chapters(), None);
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        assert_eq!(s.download_prompt(), None);
+        assert!(s.notice().unwrap().contains("远端章数未知"));
+        // 远端缩水（本地比远端多）同样不提醒、不删本地。
+        let mut s = open(3, 0, Resume::Start);
+        s.set_remote_chapters(Some(2));
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        assert_eq!(s.download_prompt(), None);
+        assert_eq!(s.local_chapters(), 3);
+    }
+
+    #[test]
+    fn prompt_cleared_by_turning_back_or_catching_up() {
+        let mut s = open(1, 0, Resume::Start);
+        s.set_remote_chapters(Some(10));
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        assert!(s.download_prompt().is_some());
+        // 往回翻一页：提醒作废。
+        assert_eq!(s.prev_page(), PageTurn::Turned);
+        assert_eq!(s.download_prompt(), None);
+        // 下载追平远端后刷新章数：提醒自动退休。
+        assert_eq!(turn_past_local_end(&mut s), PageTurn::AtEnd);
+        assert!(s.download_prompt().is_some());
+        s.set_local_chapters(10);
+        assert_eq!(s.download_prompt(), None);
     }
 
     #[test]
