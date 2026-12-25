@@ -8,14 +8,19 @@
 pub const BOOK_TITLE: &str = "山外山";
 pub const CHAPTER_TITLE: &str = "第一百二十八章 雾桥夜话";
 
-/// Placeholder catalog-jump state (docs/ui-preview.html 目录屏):
-/// digits typed so far, total chapters, rows around the current one.
-/// Real chapter data comes from reader-core later (TODO).
+/// Placeholder catalog state: digits typed so far (jump state),
+/// total chapters, one list page of rows around the current one.
+/// Firmware rows come from local chapter files; sim uses these.
 pub const JUMP_INPUT: &str = "128";
 pub const TOTAL_CHAPTERS: usize = 256;
 pub const CURRENT_CHAPTER: usize = 128;
-pub const CATALOG_ROWS: &[(usize, &str)] =
-    &[(127, "雨夜的驿站"), (128, "雾桥夜话"), (129, "桥那头的人")];
+pub const CATALOG_ROWS: &[(usize, &str)] = &[
+    (126, "山道上的雾"),
+    (127, "雨夜的驿站"),
+    (128, "雾桥夜话"),
+    (129, "桥那头的人"),
+    (130, "临江城的灯"),
+];
 
 /// Placeholder lock-screen state (docs/ui-preview.html 锁屏屏):
 /// digits entered so far, and the remaining cooldown seconds shown

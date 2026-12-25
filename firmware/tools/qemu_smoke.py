@@ -92,9 +92,11 @@ ser.sendall(b"n\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot4-nextpage.ppm"))
 ser.sendall(b"n\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot5-nextchapter.ppm"))
-# 中间热区 m -> 回书架；点「设置」键 (224,64) -> 设置页
+# 中间热区 m -> 目录列表；点「返回书架」(268,64) -> 书架；
+# 点「设置」键 (239,64)（书架六键：搜索/更新/目录/阅读/设置/主屏）-> 设置页
 ser.sendall(b"m\n"); drain(3)
-ser.sendall(b"t 224 64\n"); drain(3)
+ser.sendall(b"t 268 64\n"); drain(3)
+ser.sendall(b"t 239 64\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot6-settings.ppm"))
 ser.sendall(b"help\n"); drain(2)
 

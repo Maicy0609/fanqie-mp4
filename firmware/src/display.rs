@@ -454,7 +454,7 @@ impl Display {
     /// 同源），底栏章/页进度；notice（已是最后一章/本地无
     /// 此章等）以横幅压在正文下部，一眼可见。颜色全走
     /// theme token，深色模式不漏浅色块。左右热区翻页、
-    /// 中间热区进书架（main 分发）。
+    /// 中间热区进目录（main 分发，目录内可返回书架）。
     pub fn render_reading(&mut self, session: &reader_core::ReadingSession) {
         self.framebuffer.fill(self.theme.bg565());
         // 顶栏放不下「书名 · 章节名」时只留章节名，
@@ -500,7 +500,7 @@ impl Display {
             12,
             self.theme.muted565(),
         );
-        let hint = "左右翻页 · 中间书架";
+        let hint = "左右翻页 · 中间目录";
         let hint_w = self.fonts.text_width(hint, 12);
         self.fonts.draw_text(
             &mut self.framebuffer,
@@ -544,12 +544,7 @@ impl Display {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("电子书");
         self.draw_centered("尚未打开书籍", 210, 20, self.theme.ink565());
-        self.draw_centered(
-            "中间点按进书架，点书开始阅读",
-            244,
-            14,
-            self.theme.muted565(),
-        );
+        self.draw_centered("回书架点一本书开始阅读", 244, 14, self.theme.muted565());
         let font_text = if self.fonts.tf_tier_count() > 0 {
             format!("TF 字库 {} 档", self.fonts.tf_tier_count())
         } else {
@@ -1349,7 +1344,7 @@ impl Display {
         );
     }
 
-    /// 本地书架屏：操作行（搜索/更新/阅读/设置/主屏）+
+    /// 本地书架屏：操作行（搜索/更新/目录/阅读/设置/主屏）+
     /// 提示行 + 书列表（书名/作者/本地章数/远端章数，
     /// 行高 64px）+ 翻页行。几何在 ui 模块与命中共用。
     pub fn render_shelf(
@@ -1360,7 +1355,9 @@ impl Display {
     ) {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地书架");
-        for (index, label) in ["搜索", "更新", "阅读", "设置", "主屏"].iter().enumerate()
+        for (index, label) in ["搜索", "更新", "目录", "阅读", "设置", "主屏"]
+            .iter()
+            .enumerate()
         {
             self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
         }
@@ -1424,6 +1421,248 @@ impl Display {
         }
         self.draw_button(crate::ui::library_page_button_rect(0), "上一页", false);
         self.draw_button(crate::ui::library_page_button_rect(1), "下一页", false);
+    }
+
+    /// 目录屏（列表态/跳章态，几何在 ui 模块与命中共用）：
+    /// 只列本地已下载章节，当前章高亮，点行直接跳；
+    /// 跳章态是 reader-core 标准电话键盘（取消 0 退格末行、
+    /// 0 居中）+ 整宽确认栏，越界/空输入的错误文案由
+    /// main 给（notice），输入缓冲保留可退格修改。
+    /// 颜色全走 theme token，深色模式不漏浅色块。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_directory(
+        &mut self,
+        session: &reader_core::ReadingSession,
+        mode: crate::ui::DirectoryMode,
+        page: usize,
+        rows: &[crate::ui::DirectoryRow],
+        input_text: &str,
+        notice: Option<&str>,
+    ) {
+        self.framebuffer.fill(self.theme.bg565());
+        let title = format!("目录 · {}", session.book_title());
+        let title = self.truncate(&title, 13, 232);
+        self.draw_top_bar(&title);
+        let local = session.local_chapters();
+        let remote = session
+            .remote_chapters()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "--".to_string());
+        match mode {
+            crate::ui::DirectoryMode::List => {
+                for (index, label) in ["跳章输入", "返回阅读", "返回书架"].iter().enumerate()
+                {
+                    self.draw_button(crate::ui::directory_action_rect(index), label, index == 0);
+                }
+                let pages = (local as usize)
+                    .div_ceil(crate::ui::DIRECTORY_PAGE_ROWS)
+                    .max(1);
+                let hint = match notice {
+                    Some(text) => text.to_string(),
+                    None => format!(
+                        "本地 {} 章 / 远端 {} 章 · 当前第 {} 章 · 第 {}/{} 页",
+                        local,
+                        remote,
+                        session.chapter_index() + 1,
+                        page + 1,
+                        pages
+                    ),
+                };
+                let hint = self.truncate(&hint, 13, 288);
+                let hint_color = if notice.is_some() {
+                    self.theme.accent565()
+                } else {
+                    self.theme.muted565()
+                };
+                self.draw_centered(&hint, 110, 13, hint_color);
+                if rows.is_empty() {
+                    self.draw_centered("本地无章节", 220, 20, self.theme.ink565());
+                    self.draw_centered("先回书架同步更新下载", 254, 14, self.theme.muted565());
+                }
+                for (visible, row) in rows.iter().enumerate() {
+                    let rect = crate::ui::directory_row_rect(visible);
+                    let current = row.chapter_index == session.chapter_index();
+                    self.framebuffer.fill_rect(
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        if current {
+                            self.theme.highlight565()
+                        } else {
+                            self.theme.surface565()
+                        },
+                    );
+                    self.framebuffer.stroke_rect(
+                        i32::from(rect.x),
+                        i32::from(rect.y),
+                        i32::from(rect.w),
+                        i32::from(rect.h),
+                        if current {
+                            self.theme.accent565()
+                        } else {
+                            self.theme.border565()
+                        },
+                    );
+                    // 行标题已含章号（main 组装：标题自带
+                    // 「第N章」不重复加、没有才补），这里整行画。
+                    let title_max = i32::from(rect.w) - 28 - if current { 52 } else { 0 };
+                    let title = self.truncate(&row.title, 16, title_max);
+                    self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        &title,
+                        i32::from(rect.x) + 14,
+                        i32::from(rect.y) + 36,
+                        16,
+                        self.theme.ink565(),
+                    );
+                    if current {
+                        let tag = "当前";
+                        let tag_w = self.fonts.text_width(tag, 12) + 16;
+                        let tag_x = i32::from(rect.right()) - 10 - tag_w;
+                        self.framebuffer.fill_rect(
+                            tag_x as u16,
+                            rect.y + 19,
+                            tag_w as u16,
+                            18,
+                            self.theme.accent565(),
+                        );
+                        self.fonts.draw_text(
+                            &mut self.framebuffer,
+                            tag,
+                            tag_x + 8,
+                            i32::from(rect.y) + 32,
+                            12,
+                            self.theme.on_accent565(),
+                        );
+                    }
+                }
+                self.draw_button(crate::ui::directory_page_button_rect(0), "上一页", false);
+                self.draw_button(crate::ui::directory_page_button_rect(1), "下一页", false);
+            }
+            crate::ui::DirectoryMode::Jump => {
+                let input = crate::ui::directory_input_rect();
+                self.framebuffer.fill_rect(
+                    input.x,
+                    input.y,
+                    input.w,
+                    input.h,
+                    self.theme.surface565(),
+                );
+                self.framebuffer.stroke_rect(
+                    i32::from(input.x),
+                    i32::from(input.y),
+                    i32::from(input.w),
+                    i32::from(input.h),
+                    self.theme.border565(),
+                );
+                let baseline = i32::from(input.y) + 37;
+                let mut pen = self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    "跳到第 ",
+                    i32::from(input.x) + 14,
+                    baseline,
+                    16,
+                    self.theme.ink565(),
+                );
+                if input_text.is_empty() {
+                    pen = self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        "章号",
+                        pen,
+                        baseline,
+                        16,
+                        self.theme.muted565(),
+                    );
+                } else {
+                    pen = self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        input_text,
+                        pen,
+                        baseline + 3,
+                        24,
+                        self.theme.accent565(),
+                    );
+                }
+                self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    " 章",
+                    pen,
+                    baseline,
+                    16,
+                    self.theme.ink565(),
+                );
+                let total = format!("本地共 {local} 章");
+                let total_w = self.fonts.text_width(&total, 13);
+                self.fonts.draw_text(
+                    &mut self.framebuffer,
+                    &total,
+                    i32::from(input.right()) - 14 - total_w,
+                    baseline,
+                    13,
+                    self.theme.muted565(),
+                );
+                let hint = match notice {
+                    Some(text) => text.to_string(),
+                    None => format!(
+                        "当前第 {} 章 · 远端 {} 章 · 未下载章不能跳",
+                        session.chapter_index() + 1,
+                        remote
+                    ),
+                };
+                let hint = self.truncate(&hint, 13, 288);
+                let hint_color = if notice.is_some() {
+                    self.theme.accent565()
+                } else {
+                    self.theme.muted565()
+                };
+                self.draw_centered(&hint, 116, 13, hint_color);
+                let layout = reader_core::layout_keypad(crate::ui::directory_keypad_area(), 8);
+                for key_rect in layout.iter() {
+                    let (label, primary) = match key_rect.key {
+                        reader_core::Key::Digit(d) => (d.to_string(), false),
+                        reader_core::Key::Cancel => ("取消".to_string(), false),
+                        reader_core::Key::Backspace => ("退格".to_string(), false),
+                        reader_core::Key::Confirm => ("确认跳章".to_string(), true),
+                    };
+                    let rect = key_rect.rect;
+                    let (bg, fg) = if primary {
+                        (self.theme.accent565(), self.theme.on_accent565())
+                    } else if matches!(key_rect.key, reader_core::Key::Digit(_)) {
+                        (self.theme.surface565(), self.theme.ink565())
+                    } else {
+                        (self.theme.nav_bg565(), self.theme.ink565())
+                    };
+                    self.framebuffer
+                        .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+                    self.framebuffer.stroke_rect(
+                        i32::from(rect.x),
+                        i32::from(rect.y),
+                        i32::from(rect.w),
+                        i32::from(rect.h),
+                        if primary {
+                            self.theme.accent565()
+                        } else {
+                            self.theme.border565()
+                        },
+                    );
+                    let px: u8 = if matches!(key_rect.key, reader_core::Key::Digit(_)) {
+                        24
+                    } else {
+                        17
+                    };
+                    let tw = self.fonts.text_width(&label, px);
+                    self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        &label,
+                        i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
+                        i32::from(rect.y) + i32::from(rect.h) / 2 + 8,
+                        px,
+                        fg,
+                    );
+                }
+            }
+        }
     }
 
     /// 搜索结果屏：返回书架 + 提示行 + 结果列表

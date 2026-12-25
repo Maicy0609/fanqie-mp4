@@ -2,7 +2,8 @@
 //!
 //! Renders 320x480 screens exactly as the firmware framebuffer would
 //! hold them: the reading page (default), the catalog chapter-jump
-//! screen with its numeric keypad (`--screen catalog`), the lock
+//! screen (`--screen catalog-list` list state, `--screen catalog`
+//! jump state with standard phone keypad), the lock
 //! screen (`--screen lock`, PIN keypad; `--locked-cooldown` renders
 //! the greyed-out cooldown state), the home app grid
 //! (`--screen home`), the Wi-Fi list/status screens
@@ -37,6 +38,7 @@ enum Screen {
     Reading,
     Shelf,
     Catalog,
+    CatalogList,
     Lock,
     Home,
     Wifi,
@@ -120,11 +122,12 @@ fn parse_args() -> Result<Args, String> {
             "--screen" => {
                 let v = iter
                     .next()
-                    .ok_or("--screen needs reading|shelf|catalog|lock|home|wifi|keyboard|sync")?;
+                    .ok_or("--screen needs reading|shelf|catalog|catalog-list|lock|home|wifi|keyboard|sync")?;
                 args.screen = match v.as_str() {
                     "reading" => Screen::Reading,
                     "shelf" => Screen::Shelf,
                     "catalog" | "jump" => Screen::Catalog,
+                    "catalog-list" => Screen::CatalogList,
                     "lock" => Screen::Lock,
                     "home" => Screen::Home,
                     "wifi" => Screen::Wifi,
@@ -133,7 +136,7 @@ fn parse_args() -> Result<Args, String> {
                     other => {
                         return Err(format!(
                             "invalid --screen value: {other} \
-                             (reading|shelf|catalog|lock|home|wifi|keyboard|sync)"
+                             (reading|shelf|catalog|catalog-list|lock|home|wifi|keyboard|sync)"
                         ))
                     }
                 };
@@ -256,7 +259,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "fanqie-sim — 320x480 reader simulator\n\n\
-                     USAGE:\n  fanqie-sim [--screen reading|shelf|catalog|lock|home|wifi|keyboard|sync] [--png <path>] [--page <n>]\n  \
+                     USAGE:\n  fanqie-sim [--screen reading|shelf|catalog|catalog-list|lock|home|wifi|keyboard|sync] [--png <path>] [--page <n>]\n  \
                      fanqie-sim [--font <path>] [--font-index <n>] [--locked-cooldown]\n  \
                      fanqie-sim [--wifi-state list|scanning|connecting|connected|failed]\n  \
                      fanqie-sim [--keyboard-page letters|symbols|more] [--keyboard-shift off|once|locked]\n  \
@@ -264,8 +267,9 @@ fn parse_args() -> Result<Args, String> {
                      fanqie-sim [--sync-state idle|running|done|failed]\n  \
                      fanqie-sim --window   (requires building with --features window)\n\n\
                      Default: render reading page 1 to ./sim-page.png (offscreen,\n\
-                     headless-safe). --screen catalog renders the chapter-jump\n\
-                     numeric-keypad screen to ./sim-catalog.png; --screen lock the\n\
+                     headless-safe). --screen catalog-list renders the catalog\n\
+                     list to ./sim-catalog-list.png, --screen catalog the jump\n\
+                     keypad screen to ./sim-catalog.png; --screen lock the\n\
                      PIN lock screen to ./sim-lock.png (add --locked-cooldown for\n\
                      the greyed keypad + countdown state, ./sim-lock-cooldown.png);\n\
                      --screen home the app grid to ./sim-home.png; --screen wifi\n\
@@ -323,6 +327,7 @@ fn main() -> ExitCode {
             Screen::Reading => "sim-page.png",
             Screen::Shelf => "sim-shelf.png",
             Screen::Catalog => "sim-catalog.png",
+            Screen::CatalogList => "sim-catalog-list.png",
             Screen::Lock if args.locked_cooldown => "sim-lock-cooldown.png",
             Screen::Lock => "sim-lock.png",
             Screen::Home => "sim-home.png",
@@ -386,7 +391,18 @@ fn main() -> ExitCode {
                 sample::CATALOG_ROWS,
                 sample::CURRENT_CHAPTER,
             );
-            "catalog jump screen (numeric keypad)".to_string()
+            "catalog jump screen (standard phone keypad)".to_string()
+        }
+        Screen::CatalogList => {
+            render::render_catalog_list(
+                &mut fb,
+                &renderer,
+                sample::BOOK_TITLE,
+                sample::TOTAL_CHAPTERS,
+                sample::CATALOG_ROWS,
+                sample::CURRENT_CHAPTER,
+            );
+            "catalog list screen".to_string()
         }
         Screen::Lock => {
             let cooldown = args.locked_cooldown.then_some(sample::LOCK_COOLDOWN_SECS);

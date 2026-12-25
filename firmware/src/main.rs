@@ -64,10 +64,12 @@ use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::keyboard::{TextInput, TextInputConfig, TextKey};
 use reader_core::nav::Screen as NavScreen;
+use reader_core::num_input::InvalidReason;
 use reader_core::wifi::WifiState;
 use reader_core::{
-    AppId, Nav, NavConfig, NavEvent, PageTurn, PinCredential, PinGate, PinOutcome, PinSetup,
-    PinSetupOutcome, PinSetupStage, PinyinConfig, PinyinIme, ReadingSession, Resume,
+    AppId, Nav, NavConfig, NavEvent, NumInput, NumInputOutcome, PageTurn, PinCredential, PinGate,
+    PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage, PinyinConfig, PinyinIme, ReadingSession,
+    Resume,
 };
 
 /// 固件屏状态。顶层流转（锁屏/主屏/占位/电子书入口与返回）
@@ -76,8 +78,11 @@ use reader_core::{
 /// ServerKeyboard/PinManage/PinSetup 子屏，Ebook(Shelf) 细分为
 /// Shelf/Search/SearchResults/Update 子屏，Ebook(Reading) 细分
 /// 为 Reading（本地章节）与 DownloadPrompt（读完下载提醒）。
-/// 子屏之间不惊动 Nav，进出子屏组时才
-/// 喂 NavEvent（OpenSettings/Back 等），保证两边状态不漂移。
+/// 目录屏对应 Nav 的 Toc（阅读中间热区 OpenToc 进入）；
+/// 从书架「目录」键进入时是书架子屏、不惊动 Nav，跳章/
+/// 返回阅读时才喂 OpenBook。子屏之间不惊动 Nav，进出
+/// 子屏组时才喂 NavEvent（OpenSettings/Back 等），保证
+/// 两边状态不漂移。
 /// 不要在此长出第二套顶层导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -88,10 +93,12 @@ enum Screen {
     /// 占位应用「敬请期待」页。
     Placeholder(AppId),
     Reading,
+    /// 目录（章节列表 + 数字键盘跳章两态，状态在 UiState）。
+    Directory,
     /// 读完下载提醒（本地读完、远端还有时由阅读页弹出；
     /// 再下100章/强制下载全部/返回书架/继续停留，不自动联网）。
     DownloadPrompt,
-    /// 本地书架（阅读中间热区进；搜索/更新/设置入口）。
+    /// 本地书架（搜索/更新/目录/阅读/设置/主屏入口）。
     Shelf,
     /// 搜索屏：拼音输入法 + 英文键盘。
     Search,
@@ -131,8 +138,7 @@ impl KbReturn {
     }
 }
 
-/// Nav 顶层屏 → 固件屏。Toc 固件尚无对应屏（目录未接），
-/// 映射到书架兜底，正常流转不会走到。
+/// Nav 顶层屏 → 固件屏（Toc 即目录屏）。
 fn firmware_screen(screen: NavScreen) -> Screen {
     match screen {
         NavScreen::Lock => Screen::Lock,
@@ -140,7 +146,7 @@ fn firmware_screen(screen: NavScreen) -> Screen {
         NavScreen::Placeholder(app) => Screen::Placeholder(app),
         NavScreen::Ebook(reader_core::nav::EbookScreen::Shelf) => Screen::Shelf,
         NavScreen::Ebook(reader_core::nav::EbookScreen::Reading) => Screen::Reading,
-        NavScreen::Ebook(reader_core::nav::EbookScreen::Toc) => Screen::Shelf,
+        NavScreen::Ebook(reader_core::nav::EbookScreen::Toc) => Screen::Directory,
         NavScreen::Ebook(reader_core::nav::EbookScreen::Settings) => Screen::Settings,
     }
 }
@@ -505,10 +511,21 @@ fn main() {
                                 ui::TapZone::PrevPage => Some(-1),
                                 ui::TapZone::NextPage => Some(1),
                                 ui::TapZone::Menu => {
-                                    // 中间热区回本地书架（搜索/更新/
-                                    // 阅读/设置/主屏入口都在书架）。
-                                    nav.handle(NavEvent::Back);
-                                    screen = Screen::Shelf;
+                                    // 中间热区进目录（章节列表/跳章；
+                                    // 目录内有返回阅读/返回书架）。
+                                    // 无打开的书时目录打不开、回书架。
+                                    if reading.is_some() {
+                                        nav.handle(NavEvent::OpenToc);
+                                        screen = open_directory(
+                                            DirectoryOrigin::Reading,
+                                            &sync_service,
+                                            &mut ui_state,
+                                            &mut reading,
+                                        );
+                                    } else {
+                                        nav.handle(NavEvent::Back);
+                                        screen = Screen::Shelf;
+                                    }
                                     render_screen(
                                         &mut display,
                                         screen,
@@ -523,6 +540,31 @@ fn main() {
                                     None
                                 }
                             };
+                        }
+                        Screen::Directory => {
+                            screen = handle_directory_tap(
+                                point.x,
+                                point.y,
+                                &sync_service,
+                                &mut ui_state,
+                                &mut reading,
+                                &mut nav,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                reading.as_ref(),
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            // 跳章/返回阅读后刷帧再落书签（同书架口径）。
+                            if screen == Screen::Reading {
+                                save_reading_bookmark(reading.as_ref());
+                            }
+                            last_redraw = Instant::now();
                         }
                         Screen::DownloadPrompt => {
                             screen = handle_download_prompt_tap(
@@ -902,6 +944,17 @@ fn render_screen(
         Screen::Reading => match reading {
             Some(session) => display.render_reading(session),
             None => display.render_reading_empty(),
+        },
+        Screen::Directory => match (reading, ui_state.directory.as_ref()) {
+            (Some(session), Some(directory)) => display.render_directory(
+                session,
+                directory.mode,
+                directory.page,
+                &directory.rows,
+                &directory.input.text(),
+                directory.notice.as_deref(),
+            ),
+            _ => display.render_reading_empty(),
         },
         Screen::DownloadPrompt => match reading {
             Some(session) => display.render_download_prompt(session),
@@ -1415,6 +1468,8 @@ struct UiState {
     /// 拼音输入法：字母进缓冲，候选点选上屏。
     ime: PinyinIme,
     search_notice: Option<String>,
+    /// 目录屏状态（进目录时按当前书重建，离开不保留）。
+    directory: Option<DirectoryState>,
 }
 
 impl Default for UiState {
@@ -1436,8 +1491,29 @@ impl Default for UiState {
                 ..PinyinConfig::default()
             }),
             search_notice: None,
+            directory: None,
         }
     }
+}
+
+/// 目录屏从哪进的（决定 Nav 事件与返回路径，见 Screen 注释）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectoryOrigin {
+    /// 阅读中间热区（Nav 已 OpenToc 到 Toc）。
+    Reading,
+    /// 书架「目录」键（Nav 仍在 Shelf，目录是书架子屏）。
+    Shelf,
+}
+
+/// 目录屏状态：列表/跳章两态、列表分页、本页行标题缓存、
+/// 跳章数字输入（reader-core NumInput，范围=本地章数）。
+struct DirectoryState {
+    origin: DirectoryOrigin,
+    mode: ui::DirectoryMode,
+    page: usize,
+    rows: Vec<ui::DirectoryRow>,
+    input: NumInput,
+    notice: Option<String>,
 }
 
 fn page_count(total: usize) -> usize {
@@ -1450,7 +1526,7 @@ fn visible_on_page(total: usize, page: usize) -> usize {
         .min(ui::LIBRARY_PAGE_ROWS)
 }
 
-/// 书架屏点按：搜索/更新/阅读/设置/主屏五键 + 点书打开
+/// 书架屏点按：搜索/更新/目录/阅读/设置/主屏六键 + 点书打开
 /// 本地章节阅读 + 列表翻页。
 /// 「更新」先进更新屏选下载方式（进屏不联网）：同步
 /// 更新每本最多 100 章，或强制下载全部；点下载键才
@@ -1482,6 +1558,16 @@ fn handle_shelf_tap(
             let detail = sync_service.update_choice_detail();
             sync_service.set_update_message("一键更新", &detail, false);
             Screen::Update
+        }
+        Some(ui::ShelfTap::Directory) => {
+            if reading.is_some() {
+                // 目录是书架子屏：Nav 不动，跳章/返回阅读
+                // 时才喂 OpenBook（handle_directory_tap）。
+                open_directory(DirectoryOrigin::Shelf, sync_service, ui_state, reading)
+            } else {
+                ui_state.shelf_notice = Some(String::from("尚未打开书籍，点一本书后看目录"));
+                Screen::Shelf
+            }
         }
         Some(ui::ShelfTap::Reading) => {
             if let Some(session) = reading.as_mut() {
@@ -1529,6 +1615,281 @@ fn handle_shelf_tap(
         }
         None => Screen::Shelf,
     }
+}
+
+/// 进目录屏：按当前打开的书重建状态（本地/远端章数以
+/// 书架为准刷新、列表定位到当前章所在页、跳章输入范围
+/// =本地章数、缓冲清空）。无打开的书返回书架（调用方
+/// 已拦，这里兜底不进空目录）。
+fn open_directory(
+    origin: DirectoryOrigin,
+    sync_service: &sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+) -> Screen {
+    let Some(session) = reading.as_mut() else {
+        return Screen::Shelf;
+    };
+    if let Some(book) = sync_service
+        .shelf_books()
+        .iter()
+        .find(|b| b.book_id == session.book_id())
+    {
+        session.set_local_chapters(book.local_latest_chapter);
+        session.set_remote_chapters(book.remote_latest_chapter);
+    }
+    let page = (session.chapter_index() as usize) / ui::DIRECTORY_PAGE_ROWS;
+    log::info!(
+        "directory: open origin={origin:?} book={} chapter={}/{} page={}",
+        session.book_id(),
+        session.chapter_index() + 1,
+        session.local_chapters(),
+        page + 1
+    );
+    ui_state.directory = Some(DirectoryState {
+        origin,
+        mode: ui::DirectoryMode::List,
+        page,
+        rows: Vec::new(),
+        input: NumInput::for_chapters(session.local_chapters()),
+        notice: None,
+    });
+    refresh_directory_rows(sync_service, ui_state, reading.as_ref());
+    Screen::Directory
+}
+
+/// 重读本页章节行标题（读本地章节文件首行；只在进目录/
+/// 翻页时调用并缓存，周期重绘不重读文件）。标题自带
+/// 「第N章」不重复加章号，没有才补；文件缺失明示不画空行。
+fn refresh_directory_rows(
+    sync_service: &sync::SyncService,
+    ui_state: &mut UiState,
+    reading: Option<&ReadingSession>,
+) {
+    let (Some(directory), Some(session)) = (ui_state.directory.as_mut(), reading) else {
+        return;
+    };
+    let start = directory.page * ui::DIRECTORY_PAGE_ROWS;
+    let end = (start + ui::DIRECTORY_PAGE_ROWS).min(session.local_chapters() as usize);
+    directory.rows = (start..end)
+        .map(|index| {
+            let chapter_index = index as u32;
+            let title = match sync_service.load_local_chapter(session.book_id(), chapter_index) {
+                Ok(text) => {
+                    let (title, _) = reader_core::split_chapter_text(&text);
+                    if title.is_empty() {
+                        format!("第{}章（无标题）", chapter_index + 1)
+                    } else if title.starts_with('第') && title.contains('章') {
+                        title
+                    } else {
+                        format!("第{}章 {}", chapter_index + 1, title)
+                    }
+                }
+                Err(_) => format!("第{}章（本地文件缺失）", chapter_index + 1),
+            };
+            ui::DirectoryRow {
+                chapter_index,
+                title,
+            }
+        })
+        .collect();
+}
+
+/// 目录屏点按：列表态点行跳章/翻页/进跳章态/返回；
+/// 跳章态数字键盘喂 NumInput（越界/空/0 拒绝并上屏
+/// 原因、缓冲保留退格修改；取消回列表态）。跳章成功
+/// 加载目标章正文进阅读页，加载失败留在目录明示原因、
+/// 阅读位置不动；跳当前章等于返回阅读保留当前页。
+fn handle_directory_tap(
+    x: u16,
+    y: u16,
+    sync_service: &sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    nav: &mut Nav,
+) -> Screen {
+    let Some(directory) = ui_state.directory.as_ref() else {
+        return Screen::Shelf;
+    };
+    let origin = directory.origin;
+    match directory.mode {
+        ui::DirectoryMode::List => {
+            let visible = directory.rows.len();
+            match ui::directory_list_tap_at(x, y, visible) {
+                Some(ui::DirectoryListTap::JumpInput) => {
+                    if let Some(directory) = ui_state.directory.as_mut() {
+                        directory.mode = ui::DirectoryMode::Jump;
+                        directory.notice = None;
+                        directory.input.clear();
+                    }
+                    Screen::Directory
+                }
+                Some(ui::DirectoryListTap::BackToReading) => {
+                    exit_directory_to_reading(origin, ui_state, nav, false)
+                }
+                Some(ui::DirectoryListTap::BackToShelf) => {
+                    exit_directory_to_shelf(origin, ui_state, nav)
+                }
+                Some(ui::DirectoryListTap::Row(row)) => {
+                    let chapter_index = ui_state
+                        .directory
+                        .as_ref()
+                        .and_then(|d| d.rows.get(row))
+                        .map(|r| r.chapter_index);
+                    match chapter_index {
+                        Some(chapter_index) => jump_to_chapter(
+                            chapter_index,
+                            origin,
+                            sync_service,
+                            ui_state,
+                            reading,
+                            nav,
+                        ),
+                        None => Screen::Directory,
+                    }
+                }
+                Some(ui::DirectoryListTap::PrevPage) => {
+                    if let Some(directory) = ui_state.directory.as_mut() {
+                        directory.page = directory.page.saturating_sub(1);
+                        directory.notice = None;
+                    }
+                    refresh_directory_rows(sync_service, ui_state, reading.as_ref());
+                    Screen::Directory
+                }
+                Some(ui::DirectoryListTap::NextPage) => {
+                    let local = reading.as_ref().map_or(0, |s| s.local_chapters() as usize);
+                    let pages = local.div_ceil(ui::DIRECTORY_PAGE_ROWS).max(1);
+                    if let Some(directory) = ui_state.directory.as_mut() {
+                        directory.page = (directory.page + 1).min(pages - 1);
+                        directory.notice = None;
+                    }
+                    refresh_directory_rows(sync_service, ui_state, reading.as_ref());
+                    Screen::Directory
+                }
+                None => Screen::Directory,
+            }
+        }
+        ui::DirectoryMode::Jump => {
+            let Some(key) = ui::directory_jump_key_at(x, y) else {
+                return Screen::Directory;
+            };
+            let Some(directory) = ui_state.directory.as_mut() else {
+                return Screen::Shelf;
+            };
+            match directory.input.press(key) {
+                NumInputOutcome::Editing => {
+                    directory.notice = None;
+                    Screen::Directory
+                }
+                NumInputOutcome::Ignored => Screen::Directory,
+                NumInputOutcome::Cancelled => {
+                    directory.mode = ui::DirectoryMode::List;
+                    directory.notice = None;
+                    Screen::Directory
+                }
+                NumInputOutcome::Invalid(reason) => {
+                    let local = reading.as_ref().map_or(0, |s| s.local_chapters());
+                    directory.notice = Some(match reason {
+                        InvalidReason::Empty => String::from("请输入章节号再确认"),
+                        InvalidReason::Zero => String::from("章节号从 1 开始，退格修改"),
+                        InvalidReason::OutOfRange { value, total } => {
+                            format!("第{value}章超出本地范围（本地共{total}章），退格修改")
+                        }
+                    });
+                    log::info!("directory: jump rejected reason={reason:?} local={local}");
+                    Screen::Directory
+                }
+                NumInputOutcome::JumpToChapter(chapter) => {
+                    jump_to_chapter(chapter - 1, origin, sync_service, ui_state, reading, nav)
+                }
+            }
+        }
+    }
+}
+
+/// 跳到目标章（0 起下标）：同章直接回阅读保留页；
+/// 异章加载本地正文后 load_chapter 从第一页读。
+/// 加载失败留在目录、notice 明示，位置不动。
+fn jump_to_chapter(
+    chapter_index: u32,
+    origin: DirectoryOrigin,
+    sync_service: &sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    nav: &mut Nav,
+) -> Screen {
+    let Some(session) = reading.as_mut() else {
+        return exit_directory_to_shelf(origin, ui_state, nav);
+    };
+    if chapter_index == session.chapter_index() {
+        log::info!(
+            "directory: jump to current chapter {} (keep page)",
+            chapter_index + 1
+        );
+        return exit_directory_to_reading(origin, ui_state, nav, true);
+    }
+    match sync_service.load_local_chapter(session.book_id(), chapter_index) {
+        Ok(text) => {
+            session.load_chapter(chapter_index, &text, Resume::Start);
+            log::info!(
+                "directory: jumped book={} chapter={}/{} title={}",
+                session.book_id(),
+                session.chapter_index() + 1,
+                session.local_chapters(),
+                session.chapter_title()
+            );
+            exit_directory_to_reading(origin, ui_state, nav, true)
+        }
+        Err(message) => {
+            log::warn!(
+                "directory: jump to chapter {} failed: {message}",
+                chapter_index + 1
+            );
+            if let Some(directory) = ui_state.directory.as_mut() {
+                directory.notice = Some(message);
+            }
+            Screen::Directory
+        }
+    }
+}
+
+/// 离开目录回阅读页并同步 Nav：阅读入口走 TocJump
+/// （跳章）/Back（不跳章），书架入口走 OpenBook。
+fn exit_directory_to_reading(
+    origin: DirectoryOrigin,
+    ui_state: &mut UiState,
+    nav: &mut Nav,
+    jumped: bool,
+) -> Screen {
+    ui_state.directory = None;
+    match origin {
+        DirectoryOrigin::Reading => {
+            nav.handle(if jumped {
+                NavEvent::TocJump
+            } else {
+                NavEvent::Back
+            });
+        }
+        DirectoryOrigin::Shelf => {
+            nav.handle(NavEvent::OpenBook);
+        }
+    }
+    Screen::Reading
+}
+
+/// 离开目录回书架并同步 Nav：阅读入口 Toc→Reading→Shelf
+/// 两级 Back，书架入口 Nav 本就在 Shelf。
+fn exit_directory_to_shelf(
+    origin: DirectoryOrigin,
+    ui_state: &mut UiState,
+    nav: &mut Nav,
+) -> Screen {
+    ui_state.directory = None;
+    if origin == DirectoryOrigin::Reading {
+        nav.handle(NavEvent::Back);
+        nav.handle(NavEvent::Back);
+    }
+    Screen::Shelf
 }
 
 /// 书架点书：打开本地章节进阅读页。无本地章节/章节文件
