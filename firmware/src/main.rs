@@ -908,7 +908,8 @@ fn handle_shelf_tap(
                 // 阅读页尚未接本地章节文件，先如实提示。
                 ui_state.shelf_notice = Some(format!(
                     "《{}》本地 {} 章，阅读页待接",
-                    book.title, book.local_latest_chapter
+                    book.display_title(),
+                    book.local_latest_chapter
                 ));
             }
             Screen::Shelf

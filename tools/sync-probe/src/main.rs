@@ -5,8 +5,13 @@
 //! 依次验证：搜索 → 目录 → chapters/batch 前几章正文 →
 //! 书架（只读）→ 进度读。每步间隔 ≥1s，搜索只发一次。
 //!
-//! 用法：sync-probe [base_url] [token] [query]
+//! 用法：sync-probe [base_url] [token] [query] [--search-only|--shelf-titles]
 //! 默认 base_url=http://127.0.0.1:18921 token=fqtest query=剑来
+//!
+//! `--shelf-titles`：只验证书架书名补齐——拉账号书架
+//! （条目无书名）→ 缺书名的逐本查目录 book_info 补齐
+//! （间隔 ≥1s、失败跳过）→ 合并进本地书架索引格式
+//! 往返验证持久化。全程只读，不写账号。
 //!
 //! 输出只含状态/业务 code/解析字段与响应结构概要
 //! （顶层 keys、数组长度），不打印整包 JSON，
@@ -20,13 +25,20 @@ use sync_client::{HttpMethod, HttpRequest, SyncConfig};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let base = args
-        .get(1)
+    // 位置参数与 --flag 分开，flag 放哪都行。
+    let positional: Vec<&str> = args[1..]
+        .iter()
         .map(String::as_str)
+        .filter(|a| !a.starts_with("--"))
+        .collect();
+    let base = positional
+        .first()
+        .copied()
         .unwrap_or("http://127.0.0.1:18921");
-    let token = args.get(2).map(String::as_str).unwrap_or("fqtest");
-    let query = args.get(3).map(String::as_str).unwrap_or("剑来");
+    let token = positional.get(1).copied().unwrap_or("fqtest");
+    let query = positional.get(2).copied().unwrap_or("剑来");
     let search_only = args.iter().any(|a| a == "--search-only");
+    let shelf_titles = args.iter().any(|a| a == "--shelf-titles");
 
     let cfg = match SyncConfig::new(base, token) {
         Ok(c) => c,
@@ -36,6 +48,10 @@ fn main() {
         }
     };
     println!("[probe] base={} query={query}（只读验证）", cfg.base_url());
+
+    if shelf_titles {
+        std::process::exit(run_shelf_titles(&cfg));
+    }
 
     // 1. 搜索（只发一次）
     let mut book_id: Option<String> = None;
@@ -89,8 +105,18 @@ fn main() {
             Ok(req) => match run(&req) {
                 Ok((status, body)) => {
                     print_head("directory", status, &body);
-                    match sync_client::parse_directory(status, &body) {
-                        Ok(chapters) => {
+                    match sync_client::parse_directory_info(status, &body) {
+                        Ok(directory) => {
+                            let chapters = directory.chapters;
+                            match &directory.book_info {
+                                Some(info) => println!(
+                                    "[directory] book_info 书名={} 作者={} 章数={}",
+                                    info.title.as_deref().unwrap_or("--"),
+                                    info.author.as_deref().unwrap_or("--"),
+                                    info.chapter_count.map_or("--".into(), |n| n.to_string()),
+                                ),
+                                None => println!("[directory] 无 book_info（补书名会跳过）"),
+                            }
                             println!("[directory] 解析成功，{} 章", chapters.len());
                             for ch in chapters.iter().take(3) {
                                 println!(
@@ -241,8 +267,16 @@ fn main() {
                     println!("[shelf] 解析成功，{} 本", books.len());
                     for book in books.iter().take(5) {
                         println!(
-                            "[shelf]   book_id={} 书名={} 作者={}",
-                            book.book_id, book.title, book.author
+                            "[shelf]   book_id={} 书名={} 作者={} 章数={} genre_type={}",
+                            book.book_id,
+                            book.display_title(),
+                            if book.author.is_empty() {
+                                "--"
+                            } else {
+                                &book.author
+                            },
+                            book.chapter_count.map_or("--".into(), |n| n.to_string()),
+                            book.genre_type.map_or("--".into(), |n| n.to_string()),
                         );
                     }
                 }
@@ -308,6 +342,157 @@ fn main() {
     }
 
     println!("[probe] 完成（全程只读）");
+}
+
+/// 书架书名补齐验证（只读）：拉账号书架 → 缺书名的逐本
+/// 查目录 book_info 补齐（间隔 ≥1s、单本失败跳过不阻塞，
+/// 与固件 SyncFlow TitleEnrich 同口径、同一套解析代码）
+/// → 合并进本地书架并做 FQSHELF/1 索引往返，证明补齐
+/// 结果可持久化。返回进程退出码：书架拉取失败为 1，
+/// 补齐部分失败仍为 0（汇总行如实报数）。
+fn run_shelf_titles(cfg: &SyncConfig) -> i32 {
+    let (status, body) = match run(&cfg.shelf_request()) {
+        Ok(pair) => pair,
+        Err(e) => {
+            println!("[shelf-titles] 书架传输失败：{e}");
+            return 1;
+        }
+    };
+    print_head("shelf", status, &body);
+    let mut books = match sync_client::parse_shelf(status, &body) {
+        Ok(books) => books,
+        Err(e) => {
+            println!("[shelf-titles] 书架解析失败：{}", e.message());
+            return 1;
+        }
+    };
+    let missing = books.iter().filter(|b| b.needs_title()).count();
+    println!(
+        "[shelf-titles] 书架 {} 本，缺书名 {} 本，开始逐本查目录补齐（间隔 ≥1s）",
+        books.len(),
+        missing
+    );
+    let mut enriched = 0usize;
+    let mut failed = 0usize;
+    let mut dumped_book_info = false;
+    for book in books.iter_mut() {
+        if !book.needs_title() {
+            println!(
+                "[shelf-titles]   book_id={} 已有书名《{}》作者={} 章数={}",
+                book.book_id,
+                book.title,
+                if book.author.is_empty() {
+                    "--"
+                } else {
+                    &book.author
+                },
+                book.chapter_count.map_or("--".into(), |n| n.to_string()),
+            );
+            continue;
+        }
+        pace();
+        let request = match cfg.directory_request(&book.book_id) {
+            Ok(req) => req,
+            Err(e) => {
+                failed += 1;
+                println!(
+                    "[shelf-titles]   book_id={} 请求构造失败：{}",
+                    book.book_id,
+                    e.message()
+                );
+                continue;
+            }
+        };
+        match run(&request) {
+            Ok((status, body)) => {
+                if !dumped_book_info {
+                    // 首本转储 book_info 结构（keys/类型，
+                    // 书名作者值可见，其余字符串只报长度），
+                    // 联调核对真实字段名。
+                    dump_body("directory", &body, |v| {
+                        v.get("data").and_then(|d| d.get("book_info")).cloned()
+                    });
+                    dumped_book_info = true;
+                }
+                match sync_client::parse_directory_info(status, &body) {
+                    Ok(directory) => {
+                        if book.apply_directory(&directory) {
+                            enriched += 1;
+                            println!(
+                                "[shelf-titles]   book_id={} 补齐《{}》作者={} 目录章数={}",
+                                book.book_id,
+                                book.title,
+                                if book.author.is_empty() {
+                                    "--"
+                                } else {
+                                    &book.author
+                                },
+                                directory.chapters.len(),
+                            );
+                        } else {
+                            failed += 1;
+                            println!(
+                                "[shelf-titles]   book_id={} 目录无可用 book_info，书名仍缺（目录章数={}）",
+                                book.book_id,
+                                directory.chapters.len(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!(
+                            "[shelf-titles]   book_id={} 目录解析失败（跳过）：{}",
+                            book.book_id,
+                            e.message()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!(
+                    "[shelf-titles]   book_id={} 目录传输失败（跳过）：{e}",
+                    book.book_id
+                );
+            }
+        }
+    }
+    println!(
+        "[shelf-titles] 补齐完成：成功 {enriched} 本，失败 {failed} 本，仍缺书名 {} 本",
+        books.iter().filter(|b| b.needs_title()).count()
+    );
+    // 合并进本地书架 + 索引往返：证明补齐结果落
+    // /sdcard/shelf/index.txt 后重启读回仍在。
+    let mut local = reader_core::shelf::Shelf::new();
+    let stats = sync_client::merge_shelf_into_local(&mut local, &books);
+    let index = local.to_index_string();
+    let parsed = reader_core::shelf::Shelf::parse_index(&index);
+    let persisted_titles = parsed
+        .shelf
+        .books()
+        .iter()
+        .filter(|b| !b.needs_title())
+        .count();
+    println!(
+        "[shelf-titles] 本地合并 added={} titles_filled={}；索引往返 header_ok={} 书={} 有书名={}",
+        stats.added,
+        stats.titles_filled,
+        parsed.header_ok,
+        parsed.shelf.len(),
+        persisted_titles,
+    );
+    for book in parsed.shelf.books().iter().take(5) {
+        println!(
+            "[shelf-titles]   索引样例 book_id={} 书名={} 作者={} 远程章数={}",
+            book.book_id,
+            book.display_title(),
+            book.author.as_deref().unwrap_or("--"),
+            book.remote_latest_chapter
+                .map_or("--".into(), |n| n.to_string()),
+        );
+    }
+    println!("[shelf-titles] 完成（全程只读，未写账号）");
+    0
 }
 
 fn pace() {

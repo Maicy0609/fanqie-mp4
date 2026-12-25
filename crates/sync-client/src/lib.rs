@@ -20,7 +20,10 @@
 //!   含小说搜索 `search_request`，只取小说 tab）、
 //!   serde 响应解析、进度冲突策略（[`resolve_progress`]）、
 //!   离线缓存（[`OfflineCache`]）、手动同步状态机
-//!   （[`SyncFlow`]）、本地书架一键更新状态机
+//!   （[`SyncFlow`]：拉书架→缺书名逐本查目录 `book_info`
+//!   补齐（节流、失败跳过不阻塞）→进度判定回传；补齐结果
+//!   经 [`merge_shelf_into_local`] 并入本地书架索引持久化）、
+//!   本地书架一键更新状态机
 //!   （[`UpdateFlow`]：逐本检测→分批下载新章节
 //!   （每批 [`CHAPTER_BATCH_SIZE`] 章走 chapters/batch，
 //!   整批失败/缺章回退单章接口）、失败保留可重试）。
@@ -62,11 +65,13 @@ mod flow;
 mod progress;
 
 pub use api::{
-    parse_chapter, parse_chapters_batch, parse_directory, parse_progress_list,
-    parse_progress_update_ack, parse_search, parse_shelf, token_keyboard, validate_search_query,
-    validate_token, ChapterContent, ChapterMeta, ConfigError, HttpMethod, HttpRequest,
-    ProgressUpdate, SearchHit, ShelfBook, SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS,
-    CHAPTER_BATCH_SIZE, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS, SEARCH_TAB_NOVEL,
+    merge_shelf_into_local, parse_chapter, parse_chapters_batch, parse_directory,
+    parse_directory_info, parse_progress_list, parse_progress_update_ack, parse_search,
+    parse_shelf, token_keyboard, validate_search_query, validate_token, BookInfo, ChapterContent,
+    ChapterMeta, ConfigError, DirectoryInfo, HttpMethod, HttpRequest, ProgressUpdate, SearchHit,
+    ShelfBook, ShelfMergeStats, SyncConfig, SyncError, TokenError, ACCOUNT_PACING_MS,
+    CHAPTER_BATCH_SIZE, MAX_SEARCH_QUERY_CHARS, MAX_TOKEN_CHARS, REQUEST_PACING_MS,
+    SEARCH_TAB_NOVEL,
 };
 pub use cache::{CachedChapter, OfflineCache, DEFAULT_CHAPTER_CACHE_BYTES};
 pub use flow::{

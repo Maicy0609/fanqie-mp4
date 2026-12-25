@@ -29,6 +29,13 @@ use serde_json::Value;
 /// 至少等这么久（固件层执行等待，本层只声明数值）。
 pub const ACCOUNT_PACING_MS: u32 = 1_000;
 
+/// 节流请求（[`HttpRequest::paced`]）的最小开始间隔。
+/// 除 account 路由外，补书名用的目录请求也按同一口径
+/// 节流：逐本补齐 11 本书架书就是 11 次目录请求，不节流
+/// 等于对上游连打；1 秒一本在手动同步里可接受，补齐结果
+/// 落本地索引后下次同步不再重复请求。
+pub const REQUEST_PACING_MS: u32 = ACCOUNT_PACING_MS;
+
 /// Bearer token 最大字符数（英文键盘输入上限）。服务端
 /// token 由用户自设，128 足够；超限多半是粘错了整串内容。
 pub const MAX_TOKEN_CHARS: usize = 128;
@@ -74,8 +81,14 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
-    /// 是否 account 路由（pacing 与串行口径适用）。
+    /// 是否 account 路由（服务端串行+1 秒口径，超限 429）。
     pub account: bool,
+    /// 执行前是否须与上一个节流请求开始时刻至少间隔
+    /// [`REQUEST_PACING_MS`]。account 请求恒为 true；目录
+    /// 请求也为 true（补书名逐本查目录不能连打上游）。
+    /// 正文批量/单章/搜索为 false（一键更新的下载节奏
+    /// 不被目录节流拖慢）。等待由固件/host 工具执行。
+    pub paced: bool,
 }
 
 /// 同步服务配置：地址 + Bearer token。
@@ -229,6 +242,7 @@ impl SyncConfig {
         path: &str,
         body: Option<Vec<u8>>,
         account: bool,
+        paced: bool,
     ) -> HttpRequest {
         let mut headers = vec![(
             String::from("Authorization"),
@@ -246,6 +260,9 @@ impl SyncConfig {
             headers,
             body,
             account,
+            // account 路由恒节流，调用方传 paced 只为目录
+            // 这类非 account 但同样不能连打的请求。
+            paced: paced || account,
         }
     }
 
@@ -272,6 +289,7 @@ impl SyncConfig {
             "/api/v1/account/fanqie/library",
             Some(body),
             true,
+            true,
         )
     }
 
@@ -289,11 +307,15 @@ impl SyncConfig {
             ),
             None,
             false,
+            false,
         ))
     }
 
     /// 章节目录：`GET /api/v1/books/{book_id}/directory`，
-    /// 响应 `data.item_data_list[]`。
+    /// 响应 `data.item_data_list[]` + `data.book_info`
+    /// （书名/作者，补账号书架缺失的书名用，见
+    /// [`parse_directory_info`]）。请求带节流标记
+    /// （`paced`），逐本补齐时固件间隔 ≥1 秒。
     pub fn directory_request(&self, book_id: &str) -> Result<HttpRequest, SyncError> {
         if !valid_id(book_id) {
             return Err(SyncError::InvalidId);
@@ -303,6 +325,8 @@ impl SyncConfig {
             &format!("/api/v1/books/{book_id}/directory"),
             None,
             false,
+            // 目录请求节流：补书名逐本查目录，间隔 ≥1s。
+            true,
         ))
     }
 
@@ -319,6 +343,7 @@ impl SyncConfig {
             HttpMethod::Get,
             &format!("/api/v1/chapters/{item_id}?book_id={book_id}"),
             None,
+            false,
             false,
         ))
     }
@@ -352,6 +377,7 @@ impl SyncConfig {
                 item_ids.join(",")
             ),
             None,
+            false,
             false,
         ))
     }
@@ -391,6 +417,7 @@ impl SyncConfig {
             HttpMethod::Post,
             "/api/v1/account/fanqie/progress/update",
             Some(body),
+            true,
             true,
         ))
     }
@@ -466,11 +493,192 @@ impl SyncError {
 }
 
 /// 书架一本书（容错提取后的最小模型；标题/作者可能缺失）。
+///
+/// 真实账号书架条目（2026-12-26 联调）只有
+/// `book_id/serial_count/genre_type`、无书名作者，故
+/// `title`/`author` 为空是常态而非异常：同步流程随后逐本
+/// 查目录 `book_info` 补齐（见 flow 模块 TitleEnrich 阶段），
+/// 补齐结果并入本地书架索引持久化，下次同步先用本地已知
+/// 书名、不重复请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ShelfBook {
     pub book_id: String,
     pub title: String,
     pub author: String,
+    /// 远程总章数（书架条目 `serial_count` 或目录补齐时
+    /// 的目录长度）；旧缓存 JSON 无此字段，缺省 None。
+    #[serde(default)]
+    pub chapter_count: Option<u64>,
+    /// 书架条目 `genre_type` 原值（进度回传透传候选）；
+    /// 旧缓存 JSON 无此字段，缺省 None。
+    #[serde(default)]
+    pub genre_type: Option<u64>,
+}
+
+impl ShelfBook {
+    /// 是否还缺书名（需要查目录补齐）。
+    pub fn needs_title(&self) -> bool {
+        self.title.trim().is_empty()
+    }
+
+    /// 显示用书名：已知用真书名，缺失回退标注过的
+    /// book_id（与 reader-core `LocalBook::display_title`
+    /// 同一口径，书架行永不空白）。
+    pub fn display_title(&self) -> String {
+        if self.needs_title() {
+            format!("（书名待补）{}", self.book_id)
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// 用目录 `book_info` 补缺失的书名/作者/章数，只填
+    /// 空缺、不覆盖已知值。`book_info` 带 book_id 且与本
+    /// 书不一致时整份拒绝（防服务端串书把书名安错本）。
+    /// 返回书名是否由缺失变为已知。
+    pub fn apply_book_info(&mut self, info: &BookInfo) -> bool {
+        if let Some(id) = &info.book_id {
+            if id != &self.book_id {
+                return false;
+            }
+        }
+        let had_title = !self.needs_title();
+        if self.needs_title() {
+            if let Some(title) = &info.title {
+                self.title = title.clone();
+            }
+        }
+        if self.author.trim().is_empty() {
+            if let Some(author) = &info.author {
+                self.author = author.clone();
+            }
+        }
+        if self.chapter_count.is_none() {
+            self.chapter_count = info.chapter_count;
+        }
+        !had_title && !self.needs_title()
+    }
+
+    /// 用一次目录响应补齐：优先 `book_info` 的书名/作者，
+    /// 章数以目录实际长度为准顺带刷新（一次请求同时拿到
+    /// 书名与章数，不再单独查）。返回书名是否补齐。
+    pub fn apply_directory(&mut self, directory: &DirectoryInfo) -> bool {
+        let filled = directory
+            .book_info
+            .as_ref()
+            .is_some_and(|info| self.apply_book_info(info));
+        if !directory.chapters.is_empty() {
+            self.chapter_count = Some(directory.chapters.len() as u64);
+        }
+        filled
+    }
+}
+
+impl From<&reader_core::shelf::LocalBook> for ShelfBook {
+    /// 本地书架条目 → 已知书名清单（同步时先用本地索引里
+    /// 已补齐的书名，避免重复查目录）。
+    fn from(book: &reader_core::shelf::LocalBook) -> Self {
+        Self {
+            book_id: book.book_id.clone(),
+            title: book.title.clone(),
+            author: book.author.clone().unwrap_or_default(),
+            chapter_count: book.chapter_count,
+            genre_type: None,
+        }
+    }
+}
+
+/// 目录响应里的书籍元信息（`data.book_info`）：补账号
+/// 书架缺失的书名/作者用。字段全可选、容错提取，缺失
+/// 不编造；`book_id` 在场时用于防串书校验。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+pub struct BookInfo {
+    pub book_id: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub word_count: Option<u64>,
+    pub chapter_count: Option<u64>,
+}
+
+/// 一次目录响应的完整解析：章节列表 + 书籍元信息。
+/// 一键更新与补书名共用同一次目录请求。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectoryInfo {
+    pub chapters: Vec<ChapterMeta>,
+    pub book_info: Option<BookInfo>,
+}
+
+/// 账号书架并入本地书架的结果计数（固件日志/汇总用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShelfMergeStats {
+    /// 本地原本没有、本次新增的书数。
+    pub added: usize,
+    /// 本地已有但缺书名、本次补齐的书数。
+    pub titles_filled: usize,
+    /// 本地书架是否有任何变化（决定是否回写索引落盘）。
+    pub changed: bool,
+}
+
+/// 把账号书架（书名已在同步流程中尽量补齐）并入本地
+/// 书架：新书加入（本地已下载章数从 0 起、远程章数以
+/// 条目章数为准），已有书只补缺失的书名/作者并刷新
+/// 远程章数，**绝不**动本地已下载进度、**绝不**删除
+/// 本地有而账号书架没有的书（搜索手动加入的书与账号
+/// 书架是并集关系）。调用方在 `changed` 时把本地索引
+/// 写回 TF 卡，补齐的书名由此持久化。
+pub fn merge_shelf_into_local(
+    local: &mut reader_core::shelf::Shelf,
+    remote: &[ShelfBook],
+) -> ShelfMergeStats {
+    let mut stats = ShelfMergeStats::default();
+    for book in remote {
+        match local.get_mut(&book.book_id) {
+            Some(existing) => {
+                let had_title = !existing.needs_title();
+                let mut changed = existing.fill_missing_metadata(
+                    Some(book.title.as_str()),
+                    Some(book.author.as_str()),
+                    None,
+                    book.chapter_count,
+                );
+                // 章数是会增长的远程事实：以本次条目为准刷新
+                // （fill_missing 只填空缺，刷新在这里做）。
+                if let Some(count) = book.chapter_count {
+                    if existing.chapter_count != Some(count) {
+                        existing.chapter_count = Some(count);
+                        changed = true;
+                    }
+                    if let Ok(remote_latest) = u32::try_from(count) {
+                        if existing.remote_latest_chapter != Some(remote_latest) {
+                            existing.remote_latest_chapter = Some(remote_latest);
+                            changed = true;
+                        }
+                    }
+                }
+                if !had_title && !existing.needs_title() {
+                    stats.titles_filled += 1;
+                }
+                stats.changed |= changed;
+            }
+            None => {
+                let mut entry =
+                    reader_core::shelf::LocalBook::new(book.book_id.clone(), book.title.clone());
+                entry.author = if book.author.trim().is_empty() {
+                    None
+                } else {
+                    Some(book.author.clone())
+                };
+                entry.chapter_count = book.chapter_count;
+                entry.remote_latest_chapter =
+                    book.chapter_count.and_then(|n| u32::try_from(n).ok());
+                if local.add(entry) == reader_core::shelf::ShelfAdd::Added {
+                    stats.added += 1;
+                    stats.changed = true;
+                }
+            }
+        }
+    }
+    stats
 }
 
 /// 校验并归一搜索关键词：去首尾空白；内部空格保留
@@ -517,6 +725,16 @@ pub struct SearchHit {
 }
 
 impl SearchHit {
+    /// 显示用书名：缺失回退标注过的 book_id（与书架
+    /// `display_title` 同一口径）。
+    pub fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            format!("（书名待补）{}", self.book_id)
+        } else {
+            self.title.clone()
+        }
+    }
+
     /// 转成本地书架条目：未下载、远程章数以搜索结果的
     /// chapter_count 为初步值（正式更新前仍会查目录刷新）。
     pub fn to_local_book(&self) -> reader_core::shelf::LocalBook {
@@ -700,12 +918,27 @@ pub fn parse_shelf(status: u16, body: &[u8]) -> Result<Vec<ShelfBook>, SyncError
         else {
             continue;
         };
-        if !valid_id(&book_id) {
+        if !valid_id(&book_id) || books.iter().any(|b: &ShelfBook| b.book_id == book_id) {
+            // 重复条目保留首次：否则补书名会重复查同一本
+            // 目录、本地合并也会重复计数。
             continue;
         }
         books.push(ShelfBook {
-            title: field_string(inner, &["book_name", "title", "name"]).unwrap_or_default(),
-            author: field_string(inner, &["author", "author_name"]).unwrap_or_default(),
+            // 书名/作者只认字符串形态（数字不冒充标题）；
+            // 真实条目无这两字段，为空串等目录补齐。
+            title: field_text(inner, &["book_name", "title", "name"])
+                .or_else(|| field_text(entry, &["book_name", "title", "name"]))
+                .unwrap_or_default(),
+            author: field_text(inner, &["author", "author_name"])
+                .or_else(|| field_text(entry, &["author", "author_name"]))
+                .unwrap_or_default(),
+            // 真实条目自带 serial_count/genre_type（字符串
+            // 数字），保留下来：章数供书架显示、genre_type
+            // 供进度回传透传，别再丢掉。
+            chapter_count: field_count(inner, &["serial_count", "chapter_count"])
+                .or_else(|| field_count(entry, &["serial_count", "chapter_count"])),
+            genre_type: field_u64(inner, &["genre_type"])
+                .or_else(|| field_u64(entry, &["genre_type"])),
             book_id,
         });
     }
@@ -871,12 +1104,48 @@ pub fn parse_progress_list(
     Ok(rows)
 }
 
-/// 解析目录响应：`data.item_data_list[]`（文档声明形状）。
-pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, SyncError> {
+/// 从一个 JSON 对象容错提取 [`BookInfo`]。字段名按搜索
+/// 联调同口径多候选（`book_name/author/word_number/
+/// serial_count`，字符串/数字双形态）；一个可用字段都
+/// 没有时返回 None，不拿空壳冒充补齐成功。
+fn parse_book_info(obj: &Value) -> Option<BookInfo> {
+    // book_data 可能是数组（搜索联调形状），取首元素。
+    let obj = match obj {
+        Value::Array(items) => items.first()?,
+        other => other,
+    };
+    if !obj.is_object() {
+        return None;
+    }
+    let info = BookInfo {
+        book_id: field_string(obj, &["book_id", "id", "bookId"]).filter(|id| valid_id(id)),
+        title: field_text(obj, &["book_name", "title", "name"]),
+        author: field_text(obj, &["author", "author_name", "authorName"]),
+        word_count: field_count(obj, &["word_count", "word_number", "word_num", "wordCount"]),
+        chapter_count: field_count(
+            obj,
+            &["chapter_count", "serial_count", "chapter_num", "serial_num"],
+        ),
+    };
+    if info.title.is_none() && info.author.is_none() && info.book_id.is_none() {
+        None
+    } else {
+        Some(info)
+    }
+}
+
+/// 解析目录响应（完整版）：`data.item_data_list[]` 章节
+/// 列表 + `data.book_info` 书籍元信息。账号书架条目无
+/// 书名作者，补齐就靠这里的 `book_info`（一次目录请求
+/// 顺带拿到章数）；`book_info` 缺失/形状不对只让
+/// `book_info` 为 None，章节列表照常交付——补书名失败
+/// 不拖垮目录本身。容器容错：`data.book_info` 优先，
+/// 其次 `data.book_data`、顶层 `book_info`。
+pub fn parse_directory_info(status: u16, body: &[u8]) -> Result<DirectoryInfo, SyncError> {
     let value = parse_body(status, body)?;
     check_business_code(&value)?;
-    let entries = value
-        .get("data")
+    let data = value.get("data");
+    let entries = data
         .and_then(|d| d.get("item_data_list"))
         .and_then(Value::as_array)
         .ok_or_else(|| SyncError::Malformed(String::from("directory: item_data_list missing")))?;
@@ -894,7 +1163,20 @@ pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, Syn
             index: pos as u32,
         });
     }
-    Ok(chapters)
+    let book_info = data
+        .and_then(|d| d.get("book_info").or_else(|| d.get("book_data")))
+        .or_else(|| value.get("book_info"))
+        .and_then(parse_book_info);
+    Ok(DirectoryInfo {
+        chapters,
+        book_info,
+    })
+}
+
+/// 解析目录响应：只要章节列表时用（[`parse_directory_info`]
+/// 的薄封装，旧调用方不改）。
+pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, SyncError> {
+    Ok(parse_directory_info(status, body)?.chapters)
 }
 
 /// 解析单章正文响应。正文容器文档未逐字段声明，按上游
@@ -1203,6 +1485,17 @@ mod tests {
             "http://192.168.1.10:18921/api/v1/account/fanqie/library"
         );
         assert!(req.account);
+        assert!(req.paced, "account 请求必须节流");
+        // 目录请求同样节流（补书名逐本查不能连打），
+        // 正文批量不节流（一键更新下载节奏）。
+        assert!(config().directory_request("111").unwrap().paced);
+        assert!(!config().directory_request("111").unwrap().account);
+        assert!(
+            !config()
+                .chapters_batch_request("111", &["9001"])
+                .unwrap()
+                .paced
+        );
         assert!(req
             .headers
             .contains(&("Authorization".into(), "Bearer fqtest".into())));
@@ -1324,6 +1617,187 @@ mod tests {
         let chapters = parse_directory(200, body).unwrap();
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].index, 1);
+        // 无 book_info 时完整版照常给章节、book_info 为 None
+        // （补书名失败不拖垮目录）。
+        let info = parse_directory_info(200, body).unwrap();
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.book_info, None);
+    }
+
+    #[test]
+    fn parse_shelf_real_shape_has_no_title_but_keeps_counts() {
+        // 2026-12-26 真实联调形状：payload.data.
+        // book_shelf_info_all[]，条目只有 book_id/
+        // serial_count/genre_type（字符串数字），无书名作者。
+        let body = r#"{"resource":"shelf_list","device_id":"d","upstream_status":200,
+            "payload":{"code":0,"data":{"book_shelf_info_all":[
+                {"book_id":"7123456789012345678","serial_count":"1200","genre_type":"1"},
+                {"book_id":"222","serial_count":34,"genre_type":0}
+            ]}}}"#
+            .as_bytes();
+        let books = parse_shelf(200, body).unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books[0].needs_title());
+        assert_eq!(books[0].display_title(), "（书名待补）7123456789012345678");
+        assert_eq!(books[0].chapter_count, Some(1200));
+        assert_eq!(books[0].genre_type, Some(1));
+        assert_eq!(books[1].chapter_count, Some(34));
+        assert_eq!(books[1].genre_type, Some(0));
+    }
+
+    #[test]
+    fn parse_directory_info_extracts_book_info() {
+        // 目录 book_info 补书名/作者（字段名与搜索联调同
+        // 口径：book_name/author/word_number/serial_count
+        // 字符串形态）；章节列表同一次请求顺带拿到。
+        let body = r#"{"code":0,"data":{
+            "book_info":{"book_id":"111","book_name":"剑来","author":"烽火戏诸侯",
+                         "word_number":"9000000","serial_count":"1200"},
+            "item_data_list":[
+                {"item_id":"9001","title":"第一章"},
+                {"item_id":"9002","title":"第二章"}
+            ]}}"#
+            .as_bytes();
+        let info = parse_directory_info(200, body).unwrap();
+        assert_eq!(info.chapters.len(), 2);
+        let book_info = info.book_info.unwrap();
+        assert_eq!(book_info.title.as_deref(), Some("剑来"));
+        assert_eq!(book_info.author.as_deref(), Some("烽火戏诸侯"));
+        assert_eq!(book_info.word_count, Some(9_000_000));
+        assert_eq!(book_info.chapter_count, Some(1200));
+
+        // book_data 数组形态（搜索联调形状）也认。
+        let body = r#"{"code":0,"data":{
+            "book_data":[{"book_id":"111","book_name":"剑来","author":"烽火戏诸侯"}],
+            "item_data_list":[{"item_id":"9001","title":"第一章"}]}}"#
+            .as_bytes();
+        let info = parse_directory_info(200, body).unwrap();
+        assert_eq!(info.book_info.unwrap().title.as_deref(), Some("剑来"));
+    }
+
+    #[test]
+    fn apply_directory_fills_title_author_and_chapter_count() {
+        let mut book = ShelfBook {
+            book_id: "111".into(),
+            title: String::new(),
+            author: String::new(),
+            chapter_count: Some(1199),
+            genre_type: Some(1),
+        };
+        let directory = DirectoryInfo {
+            chapters: vec![
+                ChapterMeta {
+                    item_id: "9001".into(),
+                    title: "第一章".into(),
+                    index: 0,
+                },
+                ChapterMeta {
+                    item_id: "9002".into(),
+                    title: "第二章".into(),
+                    index: 1,
+                },
+            ],
+            book_info: Some(BookInfo {
+                book_id: Some("111".into()),
+                title: Some("剑来".into()),
+                author: Some("烽火戏诸侯".into()),
+                word_count: None,
+                chapter_count: Some(1200),
+            }),
+        };
+        assert!(book.apply_directory(&directory));
+        assert_eq!(book.title, "剑来");
+        assert_eq!(book.author, "烽火戏诸侯");
+        // 章数以目录实际长度为准刷新（一次请求顺带章数）。
+        assert_eq!(book.chapter_count, Some(2));
+        assert_eq!(book.display_title(), "剑来");
+
+        // 串书的 book_info（book_id 不一致）整份拒绝，
+        // 已知书名也不被覆盖。
+        let wrong = BookInfo {
+            book_id: Some("999".into()),
+            title: Some("别人的书".into()),
+            author: Some("别人".into()),
+            ..BookInfo::default()
+        };
+        assert!(!book.apply_book_info(&wrong));
+        assert_eq!(book.title, "剑来");
+    }
+
+    #[test]
+    fn merge_shelf_into_local_persists_titles_without_clobbering() {
+        use reader_core::shelf::{LocalBook, Shelf};
+        let mut local = Shelf::new();
+        // 本地已有：搜索加入、已下载 5 章、书名已知。
+        let mut known = LocalBook::new("111".into(), "剑来".into());
+        known.local_latest_chapter = 5;
+        local.add(known);
+        // 本地已有但缺书名（上次同步补齐失败）。
+        local.add(LocalBook::new("222".into(), String::new()));
+        // 本地独有（搜索加入、账号书架没有）：合并不能删。
+        local.add(LocalBook::new("333".into(), "本地独有".into()));
+
+        let remote = vec![
+            ShelfBook {
+                book_id: "111".into(),
+                title: "剑来（目录名）".into(),
+                author: "烽火戏诸侯".into(),
+                chapter_count: Some(1200),
+                genre_type: Some(1),
+            },
+            ShelfBook {
+                book_id: "222".into(),
+                title: "雾桥夜话集".into(),
+                author: "林晚舟".into(),
+                chapter_count: Some(34),
+                genre_type: Some(1),
+            },
+            ShelfBook {
+                book_id: "444".into(),
+                title: String::new(),
+                author: String::new(),
+                chapter_count: Some(7),
+                genre_type: None,
+            },
+        ];
+        let stats = merge_shelf_into_local(&mut local, &remote);
+        assert_eq!(stats.added, 1);
+        assert_eq!(stats.titles_filled, 1);
+        assert!(stats.changed);
+        // 已知书名不覆盖、已下载进度不动、远程章数刷新。
+        let book = local.get("111").unwrap();
+        assert_eq!(book.title, "剑来");
+        assert_eq!(book.local_latest_chapter, 5);
+        assert_eq!(book.remote_latest_chapter, Some(1200));
+        assert_eq!(book.author.as_deref(), Some("烽火戏诸侯"));
+        // 缺书名的被补齐；新书加入（书名仍缺则显示回退）；
+        // 本地独有书保留。
+        assert_eq!(local.get("222").unwrap().title, "雾桥夜话集");
+        assert_eq!(local.get("444").unwrap().display_title(), "（书名待补）444");
+        assert!(local.contains("333"));
+        assert_eq!(local.len(), 4);
+        // 补齐结果进 TF 索引格式、重启读回仍在（持久化）。
+        let parsed = Shelf::parse_index(&local.to_index_string());
+        assert_eq!(parsed.shelf.get("222").unwrap().title, "雾桥夜话集");
+        assert_eq!(
+            parsed.shelf.get("222").unwrap().author.as_deref(),
+            Some("林晚舟")
+        );
+        // 再合并同一份：无变化（下次同步不重复写索引）。
+        let stats = merge_shelf_into_local(&mut local, &remote);
+        assert!(!stats.changed);
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.titles_filled, 0);
+    }
+
+    #[test]
+    fn shelf_book_old_cache_json_defaults_new_fields() {
+        // 旧版离线缓存 JSON 无 chapter_count/genre_type，
+        // 反序列化必须兼容（缺省 None），不能整缓存报废。
+        let book: ShelfBook =
+            serde_json::from_str(r#"{"book_id":"111","title":"书一","author":"甲"}"#).unwrap();
+        assert_eq!(book.chapter_count, None);
+        assert_eq!(book.genre_type, None);
     }
 
     #[test]

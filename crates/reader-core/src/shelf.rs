@@ -128,6 +128,64 @@ impl LocalBook {
     pub fn is_up_to_date(&self) -> bool {
         matches!(self.remote_latest_chapter, Some(remote) if remote <= self.local_latest_chapter)
     }
+
+    /// True when no usable title is known yet. Account-shelf
+    /// entries from the sync service carry only
+    /// `book_id`/`serial_count`/`genre_type` (2026-12-26
+    /// real-service check), so a book merged from there starts
+    /// title-less until a directory `book_info` lookup fills it.
+    pub fn needs_title(&self) -> bool {
+        self.title.trim().is_empty()
+    }
+
+    /// Title for display: the real title when known, otherwise
+    /// the `book_id` explicitly marked as title-pending, so the
+    /// shelf row is still identifiable (and never a blank row
+    /// or a bare "（无书名）" that hides which book it is).
+    pub fn display_title(&self) -> String {
+        if self.needs_title() {
+            format!("（书名待补）{}", self.book_id)
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// Fill in metadata that is still missing (title/author/
+    /// counts) without clobbering anything already known:
+    /// a title the user got from search must not be replaced
+    /// by a later directory lookup, and empty/blank candidates
+    /// never count as filling. Returns true when something
+    /// changed (caller persists the index then).
+    pub fn fill_missing_metadata(
+        &mut self,
+        title: Option<&str>,
+        author: Option<&str>,
+        word_count: Option<u64>,
+        chapter_count: Option<u64>,
+    ) -> bool {
+        let mut changed = false;
+        if self.needs_title() {
+            if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                self.title = String::from(title);
+                changed = true;
+            }
+        }
+        if self.author.as_deref().is_none_or(|a| a.trim().is_empty()) {
+            if let Some(author) = author.map(str::trim).filter(|a| !a.is_empty()) {
+                self.author = Some(String::from(author));
+                changed = true;
+            }
+        }
+        if self.word_count.is_none() && word_count.is_some() {
+            self.word_count = word_count;
+            changed = true;
+        }
+        if self.chapter_count.is_none() && chapter_count.is_some() {
+            self.chapter_count = chapter_count;
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// Pure update plan: local count vs remote count → pending
@@ -240,6 +298,25 @@ impl Shelf {
                 book.remote_latest_chapter = Some(remote_latest_chapter);
                 true
             }
+            None => false,
+        }
+    }
+
+    /// Fill missing metadata for one book (see
+    /// [`LocalBook::fill_missing_metadata`]). Returns true when
+    /// the book exists and something changed; the caller then
+    /// rewrites the TF index so enriched titles survive reboot
+    /// and are not re-fetched on the next sync.
+    pub fn fill_missing_metadata(
+        &mut self,
+        book_id: &str,
+        title: Option<&str>,
+        author: Option<&str>,
+        word_count: Option<u64>,
+        chapter_count: Option<u64>,
+    ) -> bool {
+        match self.get_mut(book_id) {
+            Some(book) => book.fill_missing_metadata(title, author, word_count, chapter_count),
             None => false,
         }
     }
@@ -612,6 +689,51 @@ mod tests {
         let parsed = Shelf::parse_index("# note\r\nFQSHELF/1\r\n111\t0\t-\t-\t-\t书\t\r\n");
         assert!(parsed.header_ok);
         assert_eq!(parsed.shelf.len(), 1);
+    }
+
+    #[test]
+    fn missing_title_falls_back_to_marked_book_id() {
+        let mut book = LocalBook::new(String::from("7123456789012345678"), String::new());
+        assert!(book.needs_title());
+        assert_eq!(book.display_title(), "（书名待补）7123456789012345678");
+        // Whitespace-only is still missing, not a title.
+        book.title = String::from("  ");
+        assert!(book.needs_title());
+        book.title = String::from("剑来");
+        assert!(!book.needs_title());
+        assert_eq!(book.display_title(), "剑来");
+    }
+
+    #[test]
+    fn fill_missing_metadata_never_clobbers_known_values() {
+        let mut shelf = Shelf::new();
+        shelf.add(LocalBook::new(String::from("111"), String::new()));
+        // Directory book_info fills title/author/counts once…
+        assert!(shelf.fill_missing_metadata(
+            "111",
+            Some(" 剑来 "),
+            Some("烽火戏诸侯"),
+            Some(9_000_000),
+            Some(1200),
+        ));
+        let book = shelf.get("111").unwrap();
+        assert_eq!(book.title, "剑来");
+        assert_eq!(book.author.as_deref(), Some("烽火戏诸侯"));
+        assert_eq!(book.chapter_count, Some(1200));
+        // …and a later lookup cannot replace known values or
+        // blank them out.
+        assert!(!shelf.fill_missing_metadata("111", Some("别的名字"), Some(""), None, Some(9)));
+        assert_eq!(shelf.get("111").unwrap().title, "剑来");
+        assert_eq!(shelf.get("111").unwrap().chapter_count, Some(1200));
+        // Unknown book: no-op, no panic.
+        assert!(!shelf.fill_missing_metadata("nope", Some("x"), None, None, None));
+        // Enriched title persists through the TF index format.
+        let parsed = Shelf::parse_index(&shelf.to_index_string());
+        assert_eq!(parsed.shelf.get("111").unwrap().title, "剑来");
+        assert_eq!(
+            parsed.shelf.get("111").unwrap().author.as_deref(),
+            Some("烽火戏诸侯")
+        );
     }
 
     #[test]
