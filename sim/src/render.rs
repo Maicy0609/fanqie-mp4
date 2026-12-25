@@ -604,15 +604,15 @@ pub fn render_catalog_jump(
 // machine itself belongs to reader-core/firmware later; the sim only
 // draws placeholder states and exposes hit-test geometry.
 //
-// Layout reuses the catalog keypad geometry exactly (same key_rects
-// positions, KEYPAD_Y included): clock/date/PIN dots live above it,
-// a hint line below. Function row relabels 取消 -> 清空.
+// Layout is the standard phone keypad (3 cols x 4 rows:
+// 1 2 3 / 4 5 6 / 7 8 9 / 清空 0 退格), same geometry as firmware
+// ui::pin_keypad_keys; clock/date/PIN dots live above it, hint below.
 
 pub const PIN_LEN: usize = 4;
 /// PIN dot diameter / center spacing.
 pub const PIN_DOT_D: i32 = 18;
 pub const PIN_DOT_GAP: i32 = 36;
-pub const PIN_DOTS_Y: i32 = 196;
+pub const PIN_DOTS_Y: i32 = 188;
 
 /// Consecutive wrong entries before cooldown starts, and the
 /// cooldown ladder in seconds (3rd wrong -> 1min, 4th -> 5min,
@@ -637,15 +637,39 @@ pub fn cooldown_secs(wrong_count: u32) -> u32 {
     }
 }
 
-/// Lock-screen keys: identical geometry to the catalog keypad, with
-/// the middle function key relabelled 清空 (clear all digits) instead
-/// of 取消. Confirm submits early; entering the 4th digit also
-/// submits automatically (firmware semantics, docs/ui.md).
-pub fn lock_key_rects() -> [KeyRect; 13] {
-    let mut keys = key_rects();
-    keys[11].action = KeyAction::Clear;
-    keys[11].label = "清空";
-    keys
+/// Lock-screen PIN keypad geometry (mirrors firmware ui constants).
+pub const PIN_KEY_W: i32 = 88;
+pub const PIN_KEY_H: i32 = 50;
+pub const PIN_KEY_GAP: i32 = 8;
+pub const PIN_KEYPAD_X: i32 = 20;
+pub const PIN_KEYPAD_Y: i32 = 228;
+
+/// Lock-screen keys: standard phone layout, 12 keys
+/// `1 2 3 / 4 5 6 / 7 8 9 / 清空 0 退格`. Entering the 4th digit
+/// submits automatically; there is no confirm key.
+pub fn lock_key_rects() -> [KeyRect; 12] {
+    let cell = |col: i32, row: i32, action: KeyAction, label: &'static str| KeyRect {
+        x: PIN_KEYPAD_X + col * (PIN_KEY_W + PIN_KEY_GAP),
+        y: PIN_KEYPAD_Y + row * (PIN_KEY_H + PIN_KEY_GAP),
+        w: PIN_KEY_W,
+        h: PIN_KEY_H,
+        action,
+        label,
+    };
+    [
+        cell(0, 0, KeyAction::Digit(1), "1"),
+        cell(1, 0, KeyAction::Digit(2), "2"),
+        cell(2, 0, KeyAction::Digit(3), "3"),
+        cell(0, 1, KeyAction::Digit(4), "4"),
+        cell(1, 1, KeyAction::Digit(5), "5"),
+        cell(2, 1, KeyAction::Digit(6), "6"),
+        cell(0, 2, KeyAction::Digit(7), "7"),
+        cell(1, 2, KeyAction::Digit(8), "8"),
+        cell(2, 2, KeyAction::Digit(9), "9"),
+        cell(0, 3, KeyAction::Clear, "清空"),
+        cell(1, 3, KeyAction::Digit(0), "0"),
+        cell(2, 3, KeyAction::Backspace, "退格"),
+    ]
 }
 
 /// Hit-test a tap against the lock keypad; `None` = gap / outside.
@@ -724,13 +748,13 @@ pub fn render_lock(
             remaining / 60,
             remaining % 60
         );
-        draw_centered(fb, renderer, &text, 238.0, 15.0, fb.theme.accent);
+        draw_centered(fb, renderer, &text, 220.0, 15.0, fb.theme.accent);
     } else if error {
         draw_centered(
             fb,
             renderer,
             "密码错误，请重试",
-            238.0,
+            220.0,
             15.0,
             fb.theme.accent,
         );
@@ -744,7 +768,7 @@ pub fn render_lock(
     } else {
         "默认无密码时自动跳过本屏"
     };
-    draw_centered(fb, renderer, hint, 458.0, 13.0, fb.theme.muted);
+    draw_centered(fb, renderer, hint, 470.0, 13.0, fb.theme.muted);
 }
 
 // ---- Home screen (app grid) -------------------------------------------
@@ -1606,25 +1630,50 @@ mod tests {
     }
 
     #[test]
-    fn lock_keypad_reuses_catalog_geometry() {
-        // Same rectangles as the catalog keypad; only the middle
-        // function key changes meaning （取消 -> 清空）.
-        for (lock, catalog) in lock_key_rects().iter().zip(key_rects().iter()) {
-            assert_eq!(
-                (lock.x, lock.y, lock.w, lock.h),
-                (catalog.x, catalog.y, catalog.w, catalog.h)
-            );
-            assert!(lock.h >= MIN_TAP_H);
-        }
-        assert_eq!(lock_key_rects()[11].action, KeyAction::Clear);
-        assert_eq!(lock_key_rects()[11].label, "清空");
+    fn lock_keypad_is_standard_phone_layout() {
+        // 3 cols x 4 rows: 1 2 3 / 4 5 6 / 7 8 9 / 清空 0 退格.
+        let keys = lock_key_rects();
+        let labels: Vec<&str> = keys.iter().map(|k| k.label).collect();
         assert_eq!(
-            lock_key_at(KEYPAD_X + KEY_W / 2, KEYPAD_Y + KEY_H / 2),
+            labels,
+            ["1", "2", "3", "4", "5", "6", "7", "8", "9", "清空", "0", "退格"]
+        );
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                key.x,
+                PIN_KEYPAD_X + (i as i32 % 3) * (PIN_KEY_W + PIN_KEY_GAP)
+            );
+            assert_eq!(
+                key.y,
+                PIN_KEYPAD_Y + (i as i32 / 3) * (PIN_KEY_H + PIN_KEY_GAP)
+            );
+            assert!(key.w >= MIN_TAP_H && key.h >= MIN_TAP_H);
+            assert!(key.x >= 0 && key.x + key.w <= WIDTH as i32);
+            assert!(key.y + key.h <= HEIGHT as i32);
+        }
+        assert_eq!(keys[9].action, KeyAction::Clear);
+        assert_eq!(keys[10].action, KeyAction::Digit(0));
+        assert_eq!(keys[11].action, KeyAction::Backspace);
+        assert_eq!(
+            lock_key_at(PIN_KEYPAD_X + PIN_KEY_W / 2, PIN_KEYPAD_Y + PIN_KEY_H / 2),
             Some(KeyAction::Digit(1))
+        );
+        // 0 sits bottom-center; gap between keys does not hit.
+        let zero = keys[10];
+        assert_eq!(
+            lock_key_at(zero.x + zero.w / 2, zero.y + zero.h / 2),
+            Some(KeyAction::Digit(0))
+        );
+        assert_eq!(
+            lock_key_at(
+                PIN_KEYPAD_X + PIN_KEY_W + PIN_KEY_GAP / 2,
+                PIN_KEYPAD_Y + PIN_KEY_H / 2
+            ),
+            None
         );
         // PIN dots sit between the status bar and the keypad.
         const { assert!(PIN_DOTS_Y - PIN_DOT_D / 2 > TOP_BAR_H) };
-        const { assert!(PIN_DOTS_Y + PIN_DOT_D / 2 < KEYPAD_Y) };
+        const { assert!(PIN_DOTS_Y + PIN_DOT_D / 2 < PIN_KEYPAD_Y) };
     }
 
     #[test]

@@ -196,7 +196,7 @@
     display: flex; align-items: center; justify-content: center;
   }
 
-  /* ===== 锁屏：时钟 + PIN 圆点 + 复用数字键盘（y=260，与目录屏同几何） ===== */
+  /* ===== 锁屏：时钟 + PIN 圆点 + 标准电话键盘 3 列x4 行（每键 88x50px，间距 8px） ===== */
   .lock-clock { text-align: center; font-size: 52px; font-weight: 700; margin-top: 20px; line-height: 1.15; }
   .lock-date { text-align: center; font-size: 15px; color: #8a8374; margin-top: 4px; }
   .lock-prompt { text-align: center; font-size: 16px; margin-top: 14px; }
@@ -213,9 +213,10 @@
     4%, 8% { transform: translateX(6px); }
   }
   .pin-dots.shake { animation: pin-shake 3s ease-in-out infinite; }
-  .lock-hint { position: absolute; top: 196px; left: 0; right: 0; text-align: center; font-size: 15px; color: #b54a32; }
-  .lock-keypad { position: absolute; top: 230px; left: 0; right: 0; }
-  .lock-keypad .keypad { margin-top: 0; }
+  .lock-hint { position: absolute; top: 172px; left: 0; right: 0; text-align: center; font-size: 15px; color: #b54a32; }
+  .lock-keypad { position: absolute; top: 198px; left: 0; right: 0; }
+  .lock-keypad .keypad { margin: 0 20px; grid-template-columns: repeat(3, 88px); gap: 8px; }
+  .lock-keypad .key { height: 50px; }
   /* 冷却期：键盘置灰禁用 */
   .key.disabled { background: #efe8d8; color: #8a8374; border-color: #d8cfba; }
   .lock-bottom-hint {
@@ -374,17 +375,18 @@
         <div class="lock-hint">密码错误，请重试</div>
         <div class="lock-keypad">
         <div class="keypad">
-          <div class="key">1</div><div class="key">2</div><div class="key">3</div><div class="key">4</div><div class="key">5</div>
-          <div class="key">6</div><div class="key">7</div><div class="key">8</div><div class="key">9</div><div class="key">0</div>
-          <div class="key fn">退格</div><div class="key fn span2">清空</div><div class="key span2 confirm">确认</div>
+          <div class="key">1</div><div class="key">2</div><div class="key">3</div>
+          <div class="key">4</div><div class="key">5</div><div class="key">6</div>
+          <div class="key">7</div><div class="key">8</div><div class="key">9</div>
+          <div class="key fn">清空</div><div class="key">0</div><div class="key fn">退格</div>
         </div>
         </div>
         <div class="lock-bottom-hint">默认无密码时自动跳过本屏</div>
       </div>
     </div>
-    <figcaption><b>锁屏</b>：四位数 PIN，数字键盘复用目录跳章的 only-number
-    几何（5 列×3 行、每键 56×52px，功能行改为退格 / 清空 / 确认；输满四位
-    自动校验，确认键亦可提交）。图中为<b>输错瞬间</b>：圆点抖动并清空、
+    <figcaption><b>锁屏</b>：四位数 PIN，标准电话键盘排布
+    （3 列×4 行、每键 88×50px，末行清空 / 0 / 退格；输满四位
+    自动校验，不设确认键）。图中为<b>输错瞬间</b>：圆点抖动并清空、
     红字提示；输入中圆点逐个填满。输对进主屏。<b>默认无密码，本屏自动
     跳过</b>（开机直达主屏），在设置里设了 PIN 后才启用；PIN 只存加盐
     hash、不做真加密（见 ui.md）。</figcaption>
@@ -402,9 +404,10 @@
         <div class="lock-hint">输错次数过多，请在 0:47 后重试</div>
         <div class="lock-keypad">
         <div class="keypad">
-          <div class="key disabled">1</div><div class="key disabled">2</div><div class="key disabled">3</div><div class="key disabled">4</div><div class="key disabled">5</div>
-          <div class="key disabled">6</div><div class="key disabled">7</div><div class="key disabled">8</div><div class="key disabled">9</div><div class="key disabled">0</div>
-          <div class="key fn disabled">退格</div><div class="key fn span2 disabled">清空</div><div class="key span2 confirm disabled">确认</div>
+          <div class="key disabled">1</div><div class="key disabled">2</div><div class="key disabled">3</div>
+          <div class="key disabled">4</div><div class="key disabled">5</div><div class="key disabled">6</div>
+          <div class="key disabled">7</div><div class="key disabled">8</div><div class="key disabled">9</div>
+          <div class="key fn disabled">清空</div><div class="key disabled">0</div><div class="key fn disabled">退格</div>
         </div>
         </div>
         <div class="lock-bottom-hint">冷却期间键盘禁用，重启不能绕过</div>

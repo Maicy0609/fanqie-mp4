@@ -652,7 +652,7 @@ impl Display {
         }
         if let Some(status) = status {
             let text = self.truncate(status, 15, 288);
-            self.draw_centered(&text, 238, 15, self.theme.accent565());
+            self.draw_centered(&text, 220, 15, self.theme.accent565());
         }
         for key in crate::ui::pin_keypad_keys(middle_label) {
             let (bg, fg) = if keypad_disabled {
@@ -660,9 +660,6 @@ impl Display {
             } else {
                 match key.key {
                     reader_core::Key::Digit(_) => (self.theme.surface565(), self.theme.ink565()),
-                    reader_core::Key::Confirm => {
-                        (self.theme.accent565(), self.theme.on_accent565())
-                    }
                     _ => (self.theme.nav_bg565(), self.theme.ink565()),
                 }
             };
@@ -690,7 +687,7 @@ impl Display {
                 fg,
             );
         }
-        self.draw_centered(hint, 458, 13, self.theme.muted565());
+        self.draw_centered(hint, 470, 13, self.theme.muted565());
     }
 
     /// 主屏：2×2 应用方格（注册表与几何在 reader-core nav，

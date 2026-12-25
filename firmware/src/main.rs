@@ -975,8 +975,7 @@ fn persist_lockout(ui_state: &UiState, device_settings: &mut settings::Settings,
 
 /// 锁屏点按：数字键盘喂 PinGate。输对进主屏并清错误计数；
 /// 输错圆点抖动 + 清空 + 红字，计数与冷却立即落盘；冷却期
-/// 键盘置灰、点按只刷新倒计时。确认键不提交未满四位输入
-/// （输满自动校验），点按给提示而不是无反馈。
+/// 键盘置灰、点按只刷新倒计时。输满四位自动校验，无确认键。
 fn handle_lock_tap(
     x: u16,
     y: u16,
@@ -989,10 +988,6 @@ fn handle_lock_tap(
     let Some(key) = ui::pin_key_at("清空", x, y) else {
         return Screen::Lock;
     };
-    if key == reader_core::Key::Confirm && !ui_state.pin_gate.is_locked(now_ms) {
-        ui_state.lock_error = Some(String::from("输满四位数自动解锁"));
-        return Screen::Lock;
-    }
     match ui_state.pin_gate.press(key, now_ms) {
         PinOutcome::Unlock => {
             ui_state.lock_error = None;
@@ -1085,10 +1080,6 @@ fn handle_pin_setup_tap(
     let Some(key) = ui::pin_key_at("取消", x, y) else {
         return Screen::PinSetup;
     };
-    if key == reader_core::Key::Confirm {
-        ui_state.pin_setup_error = Some(String::from("输满四位数自动确认"));
-        return Screen::PinSetup;
-    }
     let Some(setup) = ui_state.pin_setup.as_mut() else {
         return Screen::Settings;
     };

@@ -181,13 +181,13 @@ pub const BODY_LINE_HEIGHT_MIN: u16 = 28;
 
 // ---- 锁屏 / PIN 设置数字键盘 ----
 //
-// 复用 sim 定稿几何（docs/ui.md）：5 列 × 3 行、每键 56×52px、
-// 间距 6px、起始 (12, 260)，行序 1..5 / 6..0 /
-// 退格·清空（或取消，占 2 格）·确认（占 2 格）。
-// 输满四位自动校验（reader-core PinGate/PinSetup 口径），确认键
-// 不提交未满四位的输入，点按只给提示。冷却阶梯 1→5→10 分钟
-// 封顶、错误计数与剩余冷却存 NVS 的判定全在 reader-core pin，
-// 这里不复制常量。
+// 标准电话键盘排布（Maicy 定）：3 列 × 4 行，
+//   1 2 3 / 4 5 6 / 7 8 9 / 清空（或取消） 0 退格
+// 每键 88×50px、间距 8px、起始 (20, 228)，键盘区高
+// 4×50+3×8=224px，底边 452，底部小字在 470 基线。
+// 输满四位自动校验（reader-core PinGate/PinSetup 口径），
+// 不设确认键。冷却阶梯 1→5→10 分钟封顶、错误计数与
+// 剩余冷却存 NVS 的判定全在 reader-core pin，这里不复制常量。
 
 /// PIN 位数：四位（与 reader_core::pin::PIN_LEN 一致，绘制圆点用）。
 pub const PIN_LEN: usize = reader_core::pin::PIN_LEN;
@@ -195,13 +195,13 @@ pub const PIN_LEN: usize = reader_core::pin::PIN_LEN;
 /// （见 settings 模块口径）。
 pub const PIN_SHAKE_AMPLITUDE_PX: i32 = 8;
 
-pub const PIN_KEY_W: u16 = 56;
-pub const PIN_KEY_H: u16 = 52;
-pub const PIN_KEY_GAP: u16 = 6;
-pub const PIN_KEYPAD_X: u16 = 12;
-pub const PIN_KEYPAD_Y: u16 = 260;
-/// PIN 圆点中心 y（键盘上方状态行之下）。
-pub const PIN_DOTS_Y: i32 = 196;
+pub const PIN_KEY_W: u16 = 88;
+pub const PIN_KEY_H: u16 = 50;
+pub const PIN_KEY_GAP: u16 = 8;
+pub const PIN_KEYPAD_X: u16 = 20;
+pub const PIN_KEYPAD_Y: u16 = 228;
+/// PIN 圆点中心 y（键盘上方状态行之上）。
+pub const PIN_DOTS_Y: i32 = 188;
 pub const PIN_DOT_R: i32 = 9;
 pub const PIN_DOT_GAP: i32 = 36;
 
@@ -213,56 +213,44 @@ pub struct PinKey {
     pub rect: Rect,
 }
 
-/// PIN 键盘 13 键。`middle_label` 区分锁屏「清空」（清掉已输入）
+/// PIN 键盘 12 键。`middle_label` 区分锁屏「清空」（清掉已输入）
 /// 与 PIN 设置「取消」（放弃整个流程）：两者语义同为 Key::Cancel，
-/// 区别在 PinGate（清缓冲）与 PinSetup（放弃）的处理。
-pub fn pin_keypad_keys(middle_label: &'static str) -> [PinKey; 13] {
-    let digit = |index: usize, d: u8, label: &'static str| PinKey {
-        key: reader_core::Key::Digit(d),
-        label,
-        rect: Rect::new(
-            PIN_KEYPAD_X + (index % 5) as u16 * (PIN_KEY_W + PIN_KEY_GAP),
-            PIN_KEYPAD_Y + (index / 5) as u16 * (PIN_KEY_H + PIN_KEY_GAP),
+/// 区别在 PinGate（清缓冲）与 PinSetup（放弃）的处理，位置同在
+/// 末行左格（电话键盘左下空格位）。
+pub fn pin_keypad_keys(middle_label: &'static str) -> [PinKey; 12] {
+    let cell = |col: u16, row: u16| {
+        Rect::new(
+            PIN_KEYPAD_X + col * (PIN_KEY_W + PIN_KEY_GAP),
+            PIN_KEYPAD_Y + row * (PIN_KEY_H + PIN_KEY_GAP),
             PIN_KEY_W,
             PIN_KEY_H,
-        ),
+        )
     };
-    let fn_y = PIN_KEYPAD_Y + 2 * (PIN_KEY_H + PIN_KEY_GAP);
+    let digit = |col: u16, row: u16, d: u8, label: &'static str| PinKey {
+        key: reader_core::Key::Digit(d),
+        label,
+        rect: cell(col, row),
+    };
     [
-        digit(0, 1, "1"),
-        digit(1, 2, "2"),
-        digit(2, 3, "3"),
-        digit(3, 4, "4"),
-        digit(4, 5, "5"),
-        digit(5, 6, "6"),
-        digit(6, 7, "7"),
-        digit(7, 8, "8"),
-        digit(8, 9, "9"),
-        digit(9, 0, "0"),
-        PinKey {
-            key: reader_core::Key::Backspace,
-            label: "退格",
-            rect: Rect::new(PIN_KEYPAD_X, fn_y, PIN_KEY_W, PIN_KEY_H),
-        },
+        digit(0, 0, 1, "1"),
+        digit(1, 0, 2, "2"),
+        digit(2, 0, 3, "3"),
+        digit(0, 1, 4, "4"),
+        digit(1, 1, 5, "5"),
+        digit(2, 1, 6, "6"),
+        digit(0, 2, 7, "7"),
+        digit(1, 2, 8, "8"),
+        digit(2, 2, 9, "9"),
         PinKey {
             key: reader_core::Key::Cancel,
             label: middle_label,
-            rect: Rect::new(
-                PIN_KEYPAD_X + (PIN_KEY_W + PIN_KEY_GAP),
-                fn_y,
-                PIN_KEY_W * 2 + PIN_KEY_GAP,
-                PIN_KEY_H,
-            ),
+            rect: cell(0, 3),
         },
+        digit(1, 3, 0, "0"),
         PinKey {
-            key: reader_core::Key::Confirm,
-            label: "确认",
-            rect: Rect::new(
-                PIN_KEYPAD_X + 3 * (PIN_KEY_W + PIN_KEY_GAP),
-                fn_y,
-                PIN_KEY_W * 2 + PIN_KEY_GAP,
-                PIN_KEY_H,
-            ),
+            key: reader_core::Key::Backspace,
+            label: "退格",
+            rect: cell(2, 3),
         },
     ]
 }
