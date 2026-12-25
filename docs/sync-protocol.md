@@ -43,8 +43,8 @@ scheme 时客户端补 `http://`）。鉴权一律
 | 读账号书架 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"shelf_list"}`，query 必须为空 | 包装 `{resource, device_id, upstream_status, payload}`；上游失败时 `payload:null` + `error`，HTTP 仍 200 | 账号只读采集默认开启；`--no-account-routes` 关闭后 403 |
 | 读阅读进度 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"progress_list"}` | 同上包装；进度行字段 `book_id/item_id/index/read_timestamp/genre_type` 为字符串数字、`read_progress` 为整数（实测记录） | 同上 |
 | 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`） | 默认开启（Bearer 必填） |
-| 批量正文 | `GET /api/v1/chapters/batch?item_ids=<逗号分隔>` | 无 body；一键更新 20 章/批（`books/batch` 不用），批量失败/缺章才回退单章接口 | 容器形状待联调，解析层容错多容器（见 sync-client `parse_chapters_batch`）；响应体约 100-300KB | 同上 |
-| 单章正文 | `GET /api/v1/chapters/{item_id}?book_id={book_id}` | 无 body；带 `book_id` 时服务端空 body/非零 code 自动回退 chapters/full | `code` + `data`（正文容器见未验证项）；正文可能是 HTML（`<p idx="N">` 段落） | 同上 |
+| 批量正文 | `GET /api/v1/chapters/batch?item_ids=<逗号分隔>&book_id={book_id}` | 无 body；**book_id 必带**（2026-12-26 联调实测：不带服务端不解密、条目 `content="Invalid"`/`crypt_status=2`）；一键更新 20 章/批（`books/batch` 不用），批量失败/缺章才回退单章接口 | 联调实测形状 `data{item_id:{content,title}}`（解密正文）；解析层仍容错多容器，`content="Invalid"` 按缺章处理 | 同上 |
+| 单章正文 | `GET /api/v1/chapters/{item_id}?book_id={book_id}` | 无 body；带 `book_id` 时服务端空 body/非零 code 自动回退 chapters/full | 联调实测 `code` + `data.content`（纯文本/HTML 段落，无独立 title 字段，标题在正文首行） | 同上 |
 | 回传阅读进度 | `POST /api/v1/account/fanqie/progress/update` | JSON body `{book_id, item_id, index, read_progress?, genre_type?}`；时间戳服务端生成，客户端不传 | 包装 `{code:0, action, upstream_status, payload}`，payload 为上游 JSON；`payload.code != 0` 或 `payload:null`+`error` 都算失败 | **账号写默认关闭**，须服务端 `--account-write` 显式开启，关时 403 |
 
 通用约定（文档口径，客户端已按此实现）：
@@ -73,33 +73,29 @@ scheme 时客户端补 `http://`）。鉴权一律
 实现接口，不接其它功能；搜索找书为下节设计口径，
 实现中、未验证，不算已接通。
 
-## 搜索接口（设计口径，实现中/未验证）
+## 搜索接口（已联调，2026-12-26）
 
-> 状态：**设计口径，固件/sync-client 尚未接入，未真实
-> 连服务联调**。以下形状来自服务端接口口径，字段细节
-> 待联调确认后收紧，不要当已验证契约。
+> 状态：**sync-client 已接入并经真实服务只读联调**
+> （host 工具 `tools/sync-probe`，搜索「剑来」10 条，
+> 书名/作者/总字数/总章节字段全对）。
 
 - 请求：`GET /api/v1/search?query=<关键词>&tab_type=3`，
   `tab_type=3` 为小说 tab（设备端只搜小说，不接其它
   tab）。鉴权同上表（硬编码 Bearer token）；关键词
   须 URL 编码，空关键词客户端本地拒绝、不发请求。
-- 响应容器：`search_tabs[].data[].book_data`——先按
-  tab 分组、组内 `data` 为条目数组、每条的书籍字段
-  在 `book_data` 里。解析按容错口径写：容器/字段
-  缺失或类型不符的条目跳过并计数，不让单条畸形
-  数据崩掉整页结果；`book_data` 内字段名（书 id、
-  书名、作者、简介、封面等）**待联调逐字段确认**，
-  确认前解析层容错多字段名、字符串/数字双形态，
-  与书架 payload 同一处理方式。
+- 响应容器（联调实测）：顶层 `search_tabs[]`，小说
+  tab `tab_type=3`，条目 `data[].book_data` 是**数组**，
+  `book_data[0]` 含 `book_id/book_name/author/
+  word_number/serial_count`（全字符串）。解析仍容错
+  对象形态与多字段名，畸形条目跳过不崩整页。
 - 交互口径（设计）：搜索是手动联网动作，与同步同
   一省电口径——用户手动触发才发请求，Wi-Fi 未连接
   只提示、不自动扫描/连接；失败停住展示原因，不
   自动重试。点选结果后的去向（拉目录试读 / 加入
   本地书架）随书架 UI 一起定，未定前不预设写服务端
   书架（账号写默认关闭，见上表进度回传行）。
-- 未验证：真实响应形状、分页/条数上限、精确词被
-  上游拒绝等错误形态、中文关键词编码与键盘输入
-  方式（英文键盘输不了中文，输入方案待定）。
+- 未验证：分页/条数上限、精确词被上游拒绝等错误
+  形态。中文输入已用拼音输入法解决（见 ui.md）。
 
 ## 本地书架与一键同步更新（设计口径，部分未验证）
 
@@ -187,13 +183,19 @@ dirty。缓存可序列化为 JSON 落盘（固件落盘时机随
 
 - **未上板**：阻塞 HTTP、Wi-Fi 实连、同步屏触摸、
   pacing 等待、电流都未在 JC3248W535C_I_Y 实机验证。
-- **未真实连服务**：没有用真实服务/账号/Cookie/token
-  发过任何请求；host 测试全是按文档构造的 mock 响应。
-- **library payload 内层形状未逐字段声明**：书架条目
-  容器名/字段名、进度行容器名靠容错解析（多容器、
-  多字段名、字符串/数字双形态），联调确认后收紧。
-- **正文容器未逐字段声明**：按 `data.content` 等
-  常见形状容错，HTML 去标签切段；联调后收紧。
+- **已真实连服务只读联调**（2026-12-26，host 工具
+  `tools/sync-probe` 连本机服务）：搜索/目录/
+  chapters/batch（带 book_id）/单章/书架/进度读
+  全通，字段对齐见上表与搜索节。账号写未测。
+- **library payload 内层形状（联调实测）**：书架
+  `payload.data.book_shelf_info_all[]`，条目只有
+  `book_id/serial_count/genre_type` 等、**无书名作者**
+  （书名需另查目录 book_info 或搜索补齐）；进度
+  `payload.data[]` 为整行小说对象，含
+  `book_id/item_id/read_timestamp/genre_type`，
+  **无 index/read_progress 字段**（有 progress_rate
+  等比率字符串），进度冲突判定只能靠 item_id+
+  时间戳，index 口径待服务端确认。
 - **进度 index 基数未验证**：本地目录位置 0 起与
   服务端进度行 index 是否同基数未经联调；冲突判定
   优先比 item_id、index 只作相对远近，基数差一的
@@ -204,6 +206,5 @@ dirty。缓存可序列化为 JSON 落盘（固件落盘时机随
   同步屏为状态横幅+三个大按钮（开始同步/服务器
   地址/返回），`fetch_directory`/`fetch_chapter`
   已备好但无 UI 调用方。
-- 搜索接口未接入、未联调：`search_tabs[].data[].
-  book_data` 容器与字段容错均为设计口径（见
-  「搜索接口」节），中文关键词输入方案未定。
+- 搜索已联调（见「搜索接口」节）；分页与错误形态
+  未验证。

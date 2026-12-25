@@ -323,13 +323,22 @@ impl SyncConfig {
         ))
     }
 
-    /// 批量正文：`GET /api/v1/chapters/batch?item_ids=<逗号分隔>`
-    /// （fanqie-api-collection docs/API.md 声明的形状；
-    /// 文档未声明 `book_id` 参数，不自作主张加）。
+    /// 批量正文：`GET /api/v1/chapters/batch?item_ids=<逗号分隔>&book_id=..`
+    /// **book_id 必带**（2026-12-26 真实服务联调实测：
+    /// 不带 book_id 时服务端不解密，条目 content="Invalid"、
+    /// crypt_status=2；带上后返回解密正文
+    /// `data{item_id:{content,title}}`）。
     /// 一批至多 [`CHAPTER_BATCH_SIZE`] 章，超限/为空/含
     /// 不合法 id 一律本地拒绝、不发请求；分批切分由调用方
     /// （一键更新状态机）负责。
-    pub fn chapters_batch_request(&self, item_ids: &[&str]) -> Result<HttpRequest, SyncError> {
+    pub fn chapters_batch_request(
+        &self,
+        book_id: &str,
+        item_ids: &[&str],
+    ) -> Result<HttpRequest, SyncError> {
+        if !valid_id(book_id) {
+            return Err(SyncError::InvalidId);
+        }
         if item_ids.is_empty() || item_ids.len() > CHAPTER_BATCH_SIZE {
             return Err(SyncError::InvalidBatch);
         }
@@ -338,7 +347,10 @@ impl SyncConfig {
         }
         Ok(self.request(
             HttpMethod::Get,
-            &format!("/api/v1/chapters/batch?item_ids={}", item_ids.join(",")),
+            &format!(
+                "/api/v1/chapters/batch?item_ids={}&book_id={book_id}",
+                item_ids.join(",")
+            ),
             None,
             false,
         ))
@@ -998,6 +1010,12 @@ fn batch_entry(entry: &Value, key_id: Option<&str>) -> Option<(String, String, V
     }
     let raw = field_string(inner, &["content", "text", "chapter_content"])
         .or_else(|| field_string(entry, &["content", "text", "chapter_content"]))?;
+    // 联调实测：未解密条目 content="Invalid"、crypt_status=2。
+    // 这种条目按缺章处理（回退单拉），绝不能把 "Invalid"
+    // 当正文落盘。
+    if raw.trim() == "Invalid" {
+        return None;
+    }
     let paragraphs = html_to_paragraphs(&raw);
     if paragraphs.is_empty() {
         return None;
@@ -1472,41 +1490,42 @@ mod tests {
     #[test]
     fn chapters_batch_request_shape_and_limits() {
         let req = config()
-            .chapters_batch_request(&["9001", "9002", "9003"])
+            .chapters_batch_request("777", &["9001", "9002", "9003"])
             .unwrap();
         assert_eq!(req.method, HttpMethod::Get);
         assert!(!req.account);
         assert!(req.body.is_none());
-        // docs/API.md 形状：item_ids 逗号分隔，不带 book_id。
+        // 联调实测形状：item_ids 逗号分隔且必带 book_id
+        // （不带则服务端不解密、content="Invalid"）。
         assert_eq!(
             req.url,
-            "http://192.168.1.10:18921/api/v1/chapters/batch?item_ids=9001,9002,9003"
+            "http://192.168.1.10:18921/api/v1/chapters/batch?item_ids=9001,9002,9003&book_id=777"
         );
         assert!(req
             .headers
             .contains(&("Authorization".into(), "Bearer fqtest".into())));
         // 空批/超批大小/不合法 id 本地拒绝，不发请求。
         assert_eq!(
-            config().chapters_batch_request(&[]),
+            config().chapters_batch_request("777", &[]),
             Err(SyncError::InvalidBatch)
         );
         let full: Vec<String> = (0..CHAPTER_BATCH_SIZE)
             .map(|i| format!("{}", 9001 + i))
             .collect();
         let full_refs: Vec<&str> = full.iter().map(String::as_str).collect();
-        assert!(config().chapters_batch_request(&full_refs).is_ok());
+        assert!(config().chapters_batch_request("777", &full_refs).is_ok());
         let mut over = full_refs.clone();
         over.push("9999");
         assert_eq!(
-            config().chapters_batch_request(&over),
+            config().chapters_batch_request("777", &over),
             Err(SyncError::InvalidBatch)
         );
         assert_eq!(
-            config().chapters_batch_request(&["9001", "12a"]),
+            config().chapters_batch_request("777", &["9001", "12a"]),
             Err(SyncError::InvalidId)
         );
         assert_eq!(
-            config().chapters_batch_request(&["0"]),
+            config().chapters_batch_request("777", &["0"]),
             Err(SyncError::InvalidId)
         );
     }
@@ -1557,6 +1576,23 @@ mod tests {
         let chapters = parse_chapters_batch(200, body, "111", &["9001"]).unwrap();
         assert_eq!(chapters.len(), 1);
         assert_eq!(chapters[0].paragraphs, vec!["正文一"]);
+    }
+
+    #[test]
+    fn parse_chapters_batch_real_shape_and_invalid_guard() {
+        // 2026-12-26 联调实测：带 book_id 时
+        // data{item_id:{content,title}} 解密正文；
+        // 不带时 content="Invalid"、crypt_status=2，
+        // 必须按缺章处理、不能当正文。
+        let body = r#"{"code":0,"data":{
+            "9001":{"content":"<p>甲</p>","title":"第一章"},
+            "9002":{"content":"Invalid","crypt_status":2,"title":"第二章"}
+        }}"#
+        .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001", "9002"]).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].item_id, "9001");
+        assert_eq!(chapters[0].title, "第一章");
     }
 
     #[test]

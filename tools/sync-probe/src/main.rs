@@ -113,7 +113,7 @@ fn main() {
 
         if !item_ids.is_empty() {
             let refs: Vec<&str> = item_ids.iter().map(String::as_str).collect();
-            match cfg.chapters_batch_request(&refs) {
+            match cfg.chapters_batch_request(book_id, &refs) {
                 Ok(req) => match run(&req) {
                     Ok((status, body)) => {
                         print_head("chapters/batch", status, &body);

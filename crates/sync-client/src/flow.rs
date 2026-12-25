@@ -1063,7 +1063,7 @@ impl UpdateFlow {
                     .map(|p| work.directory[*p].item_id.as_str())
                     .collect();
                 (
-                    config.chapters_batch_request(&item_ids),
+                    config.chapters_batch_request(&book_id, &item_ids),
                     InFlight::Batch,
                     end,
                     false,
@@ -1373,7 +1373,7 @@ mod tests {
             }
         ));
         // 一批两章走批量接口，不再逐章单拉。
-        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9003,9004"));
+        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9003,9004&book_id=111"));
 
         let step = flow.on_response(200, &batch_body(&[9003, 9004]));
         // 两章同 step 按序交付 + 逐章进度事件（哪本书/
@@ -1433,6 +1433,9 @@ mod tests {
             .split("item_ids=")
             .nth(1)
             .expect("batch url")
+            .split('&')
+            .next()
+            .expect("item_ids value")
             .split(',')
             .collect();
         assert_eq!(ids.len(), CHAPTER_BATCH_SIZE);
@@ -1444,13 +1447,13 @@ mod tests {
         assert_eq!(ready_indices(&step), (0..20).collect::<Vec<_>>());
         assert_eq!(progress_indices(&step), (0..20).collect::<Vec<_>>());
         assert!(http_url(&step).contains("item_ids=9021,9022"));
-        assert!(http_url(&step).ends_with(",9040"));
+        assert!(http_url(&step).ends_with(",9040&book_id=111"));
 
         let batch2: Vec<u32> = (9021..=9040).collect();
         let step = flow.on_response(200, &batch_body(&batch2));
         assert_eq!(ready_indices(&step), (20..40).collect::<Vec<_>>());
         // 最后一批只有 5 章。
-        assert!(http_url(&step).ends_with("item_ids=9041,9042,9043,9044,9045"));
+        assert!(http_url(&step).ends_with("item_ids=9041,9042,9043,9044,9045&book_id=111"));
 
         let step = flow.on_response(200, &batch_body(&[9041, 9042, 9043, 9044, 9045]));
         assert_eq!(ready_indices(&step), vec![40, 41, 42, 43, 44]);
@@ -1503,7 +1506,7 @@ mod tests {
             assert_eq!(ready_indices(&step), vec![i - 1]);
         }
         // 下一批（剩 2 章）重新走批量，一次拿完。
-        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9021,9022"));
+        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9021,9022&book_id=111"));
         let step = flow.on_response(200, &batch_body(&[9021, 9022]));
         assert_eq!(ready_indices(&step), vec![20, 21]);
         match flow.state() {
@@ -1529,7 +1532,7 @@ mod tests {
             }
         ));
         let step = flow.retry();
-        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002"));
+        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002&book_id=111"));
         flow.on_response(200, &batch_body(&[9001, 9002]));
         assert!(matches!(flow.state(), UpdateState::Done(_)));
     }
@@ -1633,14 +1636,14 @@ mod tests {
         let step = flow.retry();
         assert!(http_url(&step).ends_with("/api/v1/books/111/directory"));
         let step = flow.on_response(200, &directory_body(2, 9001));
-        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002"));
+        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002&book_id=111"));
         // 批量请求在途时取消 → Cancelled，迟到响应忽略，
         // retry 重发同一批（不降级逐章单拉）。
         flow.cancel();
         assert!(matches!(flow.state(), UpdateState::Cancelled { .. }));
         assert!(flow.on_response(200, &batch_body(&[9001, 9002])).is_empty());
         let step = flow.retry();
-        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002"));
+        assert!(http_url(&step).ends_with("/api/v1/chapters/batch?item_ids=9001,9002&book_id=111"));
         let step = flow.on_response(200, &batch_body(&[9001, 9002]));
         assert_eq!(ready_indices(&step), vec![0, 1]);
         assert!(matches!(flow.state(), UpdateState::Done(_)));
