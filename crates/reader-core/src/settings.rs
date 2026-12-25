@@ -47,7 +47,8 @@
 //!   existed carry `0` here and unpack as the default (30s) — old
 //!   NVS data keeps working without a version bump.
 //! - **reserved** (40..=0): written as 0, ignored on unpack, for
-//!   future settings (theme, sleep-timeout档位， …) within version 1.
+//!   future settings (sleep-timeout档位， …) within version 1;
+//!   bit 40 is `dark_mode` (carved out the same way, old data = light).
 //!
 //! Levels are *clamped* to their maxima on pack and unpack rather
 //! than rejected: settings are preferences, and a newer firmware's
@@ -160,6 +161,10 @@ pub struct Settings {
     /// [`normalize_wifi_scan_timeout_secs`]。只在用户手动点
     /// 「扫描」时生效一次，不自动扫描（省电，见 `wifi` 模块）。
     pub wifi_scan_timeout_secs: u16,
+    /// 深色模式（bit 40，reserved 区划出）。默认 `false` 浅色
+    /// 米白；旧 NVS 数据此位为 0，解包即浅色，无需升版本。
+    /// 配色 token 见 [`crate::theme`]。
+    pub dark_mode: bool,
 }
 
 impl Default for Settings {
@@ -171,6 +176,7 @@ impl Default for Settings {
             backlight_level: DEFAULT_BACKLIGHT_LEVEL,
             font_size_level: DEFAULT_FONT_SIZE_LEVEL,
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
+            dark_mode: false,
         }
     }
 }
@@ -210,6 +216,7 @@ impl Settings {
             | (u64::from(s.backlight_level) << 53)
             | (u64::from(s.font_size_level) << 49)
             | (u64::from(s.wifi_scan_timeout_secs) << 41)
+            | (u64::from(s.dark_mode) << 40)
     }
 
     /// Unpack a raw NVS value. `None` for `0` (nothing stored) and
@@ -234,6 +241,7 @@ impl Settings {
                 font_size_level: ((raw >> 49) & 0xF) as u8,
                 // 旧数据此段为 0，normalized 会回退默认 30 秒。
                 wifi_scan_timeout_secs: ((raw >> 41) & 0xFF) as u16,
+                dark_mode: raw & (1 << 40) != 0,
             }
             .normalized(),
         )
@@ -270,6 +278,7 @@ mod tests {
                                 backlight_level,
                                 font_size_level,
                                 wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
+                                dark_mode: false,
                             };
                             assert_eq!(Settings::unpack(s.pack()), Some(s), "{s:?}");
                         }
@@ -288,6 +297,7 @@ mod tests {
             backlight_level: 4,
             font_size_level: 3,
             wifi_scan_timeout_secs: 45,
+            dark_mode: true,
         };
         let raw = s.pack();
         assert_eq!(raw >> 60, 1, "version");
@@ -297,7 +307,8 @@ mod tests {
         assert_eq!((raw >> 53) & 0xF, 4, "backlight level");
         assert_eq!((raw >> 49) & 0xF, 3, "font size level");
         assert_eq!((raw >> 41) & 0xFF, 45, "wifi scan timeout");
-        assert_eq!(raw & ((1u64 << 41) - 1), 0, "reserved written as 0");
+        assert_ne!(raw & (1 << 40), 0, "dark_mode");
+        assert_eq!(raw & ((1u64 << 40) - 1), 0, "reserved written as 0");
         // Default value, computed by hand:
         // 1<<60 | backlight 2<<53 | font 1<<49 | scan timeout 30<<41.
         assert_eq!(
@@ -325,9 +336,10 @@ mod tests {
             backlight_level: MAX_BACKLIGHT_LEVEL,
             font_size_level: MAX_FONT_SIZE_LEVEL,
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
+            dark_mode: false,
         }
         .pack()
-            | ((1u64 << 41) - 1) // all reserved bits set
+            | ((1u64 << 40) - 1) // all reserved bits set
             | (0xFu64 << 53) // backlight level 15
             | (0xFu64 << 49); // font level 15
         let s = Settings::unpack(raw).expect("version 1");
@@ -403,6 +415,19 @@ mod tests {
             secs = next_wifi_scan_timeout_secs(secs);
             assert_eq!(secs, expected);
         }
+    }
+
+    #[test]
+    fn dark_mode_defaults_light_and_round_trips() {
+        assert!(!Settings::default().dark_mode);
+        let dark = Settings {
+            dark_mode: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::unpack(dark.pack()), Some(dark));
+        // 深色位出现之前打包的旧数据：bit 40 为 0，解包浅色。
+        let old_raw = (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41);
+        assert!(!Settings::unpack(old_raw).expect("version 1").dark_mode);
     }
 
     #[test]

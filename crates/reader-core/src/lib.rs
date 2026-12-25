@@ -80,6 +80,7 @@ pub mod pinyin;
 pub mod settings;
 pub mod shelf;
 pub mod state;
+pub mod theme;
 pub mod wifi;
 
 pub use book::{parse_book, Book, Chapter};
@@ -116,6 +117,7 @@ pub use shelf::{
     plan_update, LocalBook, Shelf, ShelfAdd, ShelfParse, UpdatePlan, SHELF_INDEX_HEADER,
 };
 pub use state::{Action, Event, ReadingState, State, StateConfig};
+pub use theme::Theme;
 pub use wifi::{
     server_address_keyboard, validate_password, validate_server_address, wifi_back_button_rect,
     wifi_row_at, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,
