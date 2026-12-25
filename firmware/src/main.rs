@@ -763,6 +763,10 @@ fn main() {
                     }
                     // 等手指抬起再处理下一次，避免一次按压连翻多页。
                     // TODO: 正式版做手势识别（点按/滑动）替代这里的阻塞等待。
+                    // QEMU 注入是离散点按队列、没有「按住」状态：渲染
+                    // 期间排队的下一下点按会被这个轮询当成未抬起吃掉
+                    // （PIN 输入丢位实测），故 qemu 下跳过、逐个处理。
+                    #[cfg(not(feature = "qemu"))]
                     while matches!(t.poll(), Ok(Some(_))) {
                         std::thread::sleep(Duration::from_millis(30));
                     }
