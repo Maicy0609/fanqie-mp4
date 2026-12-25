@@ -663,6 +663,9 @@ pub fn parse_shelf(status: u16, body: &[u8]) -> Result<Vec<ShelfBook>, SyncError
     let entries = find_entries(
         &payload,
         &[
+            // 联调实测（2026-12-26）：payload.data.book_shelf_info_all[]，
+            // 条目只有 book_id/serial_count/genre_type 等，无书名作者。
+            "book_shelf_info_all",
             "book_shelf_info",
             "shelf_list",
             "books",
@@ -770,9 +773,15 @@ pub fn parse_search(status: u16, body: &[u8]) -> Result<Vec<SearchHit>, SyncErro
             continue;
         };
         for entry in entries {
-            // 文档形状是 {book_data:{..}}；条目本身带 book_id
-            // 时也认（容错，不依赖单一嵌套层级）。
-            let inner = entry.get("book_data").unwrap_or(entry);
+            // 联调实测（2026-12-26）：book_data 是数组
+            // （book_data[0] 才是书对象，含 book_name/author/
+            // word_number/serial_count，均为字符串）；对象形态
+            // 与条目本身带 book_id 也认（容错）。
+            let inner = match entry.get("book_data") {
+                Some(Value::Array(items)) => items.first().unwrap_or(entry),
+                Some(obj) => obj,
+                None => entry,
+            };
             let Some(book_id) = field_string(inner, &["book_id", "id", "bookId"])
                 .or_else(|| field_string(entry, &["book_id", "id", "bookId"]))
             else {
@@ -1403,6 +1412,44 @@ mod tests {
         assert_eq!(local.local_latest_chapter, 0);
         assert_eq!(local.remote_latest_chapter, Some(320));
         assert_eq!(hits[2].to_local_book().remote_latest_chapter, None);
+    }
+
+    #[test]
+    fn parse_search_real_shape_book_data_array() {
+        // 2026-12-26 真实服务联调形状：search_tabs 在顶层，
+        // book_data 是数组、book_data[0] 含 book_name/author/
+        // word_number/serial_count（全字符串）。
+        let body = r#"{"code":0,"search_tabs":[
+            {"tab_type":1,"data":[{"book_id":"999","book_data":[{"book_id":"999","book_name":"短剧不碰"}]}]},
+            {"tab_type":3,"data":[
+                {"book_id":"111","book_data":[{"book_id":"111","book_name":"剑来，给我斩开这方天地",
+                    "author":"不二的神","word_number":"1234567","serial_count":"582"}]}
+            ]}
+        ]}"#
+            .as_bytes();
+        let hits = parse_search(200, body).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "剑来，给我斩开这方天地");
+        assert_eq!(hits[0].author.as_deref(), Some("不二的神"));
+        assert_eq!(hits[0].word_count, Some(1_234_567));
+        assert_eq!(hits[0].chapter_count, Some(582));
+    }
+
+    #[test]
+    fn parse_shelf_real_shape_book_shelf_info_all() {
+        // 2026-12-26 真实服务联调形状：payload.data.
+        // book_shelf_info_all[]，条目无书名/作者。
+        let body = r#"{"code":0,"resource":"shelf_list","upstream_status":200,
+            "payload":{"code":0,"data":{"book_shelf_info_all":[
+                {"book_id":"111","serial_count":"582","genre_type":"0"},
+                {"book_id":"222","serial_count":"45","genre_type":"0"}
+            ],"is_all":true,"limit":2000}}}"#
+            .as_bytes();
+        let books = parse_shelf(200, body).unwrap();
+        assert_eq!(books.len(), 2);
+        assert_eq!(books[0].book_id, "111");
+        assert_eq!(books[0].title, "");
+        assert_eq!(books[0].author, "");
     }
 
     #[test]

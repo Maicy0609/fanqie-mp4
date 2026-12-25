@@ -52,14 +52,7 @@ fn main() {
                             "data_len": tab.get("data").and_then(|d| d.as_array()).map(|a| a.len()),
                         }));
                     }
-                    let first = tabs
-                        .iter()
-                        .find(|t| t.get("tab_type").and_then(|x| x.as_u64()) == Some(3))
-                        .and_then(|t| t.get("data"))
-                        .and_then(|d| d.as_array())
-                        .and_then(|a| a.first())
-                        .cloned();
-                    Some(serde_json::json!({"tabs": brief, "novel_first_entry": first}))
+                    Some(serde_json::json!({"tabs": brief}))
                 });
                 match sync_client::parse_search(status, &body) {
                     Ok(hits) => {
@@ -125,10 +118,21 @@ fn main() {
                     Ok((status, body)) => {
                         print_head("chapters/batch", status, &body);
                         dump_body("batch", &body, |v| {
-                            v.get("data")
+                            let entry = v
+                                .get("data")
                                 .and_then(|d| d.as_object())
-                                .and_then(|m| m.values().next())
-                                .cloned()
+                                .and_then(|m| m.values().next())?;
+                            let keys: Vec<&String> = entry
+                                .as_object()
+                                .map(|o| o.keys().collect())
+                                .unwrap_or_default();
+                            println!("[batch:dump] entry keys = {keys:?}");
+                            Some(serde_json::json!({
+                                "code": entry.get("code"),
+                                "crypt_status": entry.get("crypt_status"),
+                                "compress_status": entry.get("compress_status"),
+                                "content_len": entry.get("content").and_then(|c| c.as_str()).map(|c| c.chars().count()),
+                            }))
                         });
                         match sync_client::parse_chapters_batch(status, &body, book_id, &refs) {
                             Ok(chapters) => {
@@ -160,6 +164,51 @@ fn main() {
                 Err(e) => println!("[batch] 请求构造失败：{e:?}"),
             }
             pace();
+
+            // 3b. 单章接口对照（batch 正文异常时定位是批量
+            // 链路问题还是章节本身问题）
+            if let Some(first) = item_ids.first() {
+                match cfg.chapter_request(book_id, first) {
+                    Ok(req) => match run(&req) {
+                        Ok((status, body)) => {
+                            print_head("chapter", status, &body);
+                            dump_body("chapter", &body, |v| {
+                                let data = v.get("data").unwrap_or(v);
+                                let keys: Vec<&String> = data
+                                    .as_object()
+                                    .map(|o| o.keys().collect())
+                                    .unwrap_or_default();
+                                println!("[chapter:dump] data keys = {keys:?}");
+                                Some(serde_json::json!({
+                                    "code": data.get("code"),
+                                    "crypt_status": data.get("crypt_status"),
+                                    "compress_status": data.get("compress_status"),
+                                    "content_len": data.get("content").and_then(|c| c.as_str()).map(|c| c.chars().count()),
+                                }))
+                            });
+                            match sync_client::parse_chapter(status, &body, book_id, first) {
+                                Ok(ch) => {
+                                    let head: String = ch
+                                        .paragraphs
+                                        .first()
+                                        .map(|p| p.chars().take(100).collect())
+                                        .unwrap_or_default();
+                                    println!(
+                                        "[chapter] 解析成功 标题={} 段落={} 字数={} 首段前100字={head}",
+                                        ch.title,
+                                        ch.paragraphs.len(),
+                                        ch.char_count()
+                                    );
+                                }
+                                Err(e) => println!("[chapter] 解析失败：{e:?}"),
+                            }
+                        }
+                        Err(e) => println!("[chapter] 传输失败：{e}"),
+                    },
+                    Err(e) => println!("[chapter] 请求构造失败：{e:?}"),
+                }
+                pace();
+            }
         }
     } else {
         println!("[probe] 搜索无结果，跳过目录/batch");
@@ -169,7 +218,20 @@ fn main() {
     match run(&cfg.shelf_request()) {
         Ok((status, body)) => {
             print_head("shelf", status, &body);
-            dump_body("shelf", &body, |v| v.get("payload").cloned());
+            dump_body("shelf", &body, |v| {
+                let data = v.get("payload").and_then(|p| p.get("data"))?;
+                let keys: Vec<&String> = data
+                    .as_object()
+                    .map(|o| o.keys().collect())
+                    .unwrap_or_default();
+                println!("[shelf:dump] payload.data keys = {keys:?}");
+                Some(serde_json::json!({
+                    "book_shelf_info_all_len": data
+                        .get("book_shelf_info_all")
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.len()),
+                }))
+            });
             match sync_client::parse_shelf(status, &body) {
                 Ok(books) => {
                     println!("[shelf] 解析成功，{} 本", books.len());
@@ -192,11 +254,33 @@ fn main() {
         Ok((status, body)) => {
             print_head("progress", status, &body);
             dump_body("progress", &body, |v| {
-                v.get("payload")
+                let row = v
+                    .get("payload")
                     .and_then(|p| p.get("data"))
                     .and_then(|d| d.as_array())
-                    .and_then(|a| a.first())
-                    .cloned()
+                    .and_then(|a| a.first())?;
+                let mut picked = serde_json::Map::new();
+                if let Some(obj) = row.as_object() {
+                    for (k, val) in obj {
+                        let lk = k.to_ascii_lowercase();
+                        if [
+                            "progress",
+                            "index",
+                            "order",
+                            "chapter",
+                            "genre",
+                            "timestamp",
+                            "item_id",
+                            "book_id",
+                        ]
+                        .iter()
+                        .any(|h| lk.contains(h))
+                        {
+                            picked.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+                Some(serde_json::Value::Object(picked))
             });
             match sync_client::parse_progress_list(status, &body) {
                 Ok(rows) => {
