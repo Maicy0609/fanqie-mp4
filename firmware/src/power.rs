@@ -240,6 +240,79 @@ pub fn enter_deep_sleep(branch: WakeBranch) -> Result<core::convert::Infallible>
     }
 }
 
+/// 进 light sleep 并定时唤醒（验收模式电流测量用，
+/// docs/acceptance.md 第 1/3/4/5 项）。wake_on_int=true 时
+/// 额外开 GPIO3 低电平唤醒（分支 A 语义，INT 已为低则
+/// 不入睡、直接返回 TouchInt，与 enter_light_sleep 一致）；
+/// 定时唤醒始终开，保证测电流时不会睡死。阅读器状态机
+/// 不用这个函数（它走 enter_light_sleep 的分支判定）。
+#[cfg(all(feature = "acceptance", not(feature = "qemu")))]
+pub fn enter_light_sleep_timed(secs: u64, wake_on_int: bool) -> Result<WakeCause> {
+    unsafe {
+        check(sys::esp_sleep_disable_wakeup_source(
+            sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL,
+        ))?;
+        if wake_on_int {
+            if sys::gpio_get_level(board::TOUCH_INT) == 0 {
+                log::warn!("light sleep skipped: INT still low");
+                return Ok(WakeCause::TouchInt);
+            }
+            check(sys::gpio_wakeup_enable(
+                board::TOUCH_INT,
+                sys::gpio_int_type_t_GPIO_INTR_LOW_LEVEL,
+            ))?;
+            check(sys::esp_sleep_enable_gpio_wakeup())?;
+        }
+        check(sys::esp_sleep_enable_timer_wakeup(secs * 1_000_000))?;
+        log::info!("entering light sleep timed {secs}s wake_on_int={wake_on_int}");
+        check(sys::esp_light_sleep_start())?;
+        let cause = wake_cause();
+        log::info!("woke from light sleep: {cause:?}");
+        let _ = sys::gpio_wakeup_disable(board::TOUCH_INT);
+        restore_pins_after_wake();
+        Ok(cause)
+    }
+}
+
+/// 进 deep sleep 并定时唤醒（验收模式电流测量用）。唤醒即
+/// 整机重启，启动日志 reset=DEEPSLEEP、wake_cause 区分
+/// TIMER / EXT1。wake_on_int=true 时额外开 GPIO3 EXT1
+/// ANY_LOW 唤醒测 INT 能否唤醒深睡（验收第 3 项），代价是
+/// RTC_PERIPH 保持上电保上拉、深睡电流略高，记录时与纯
+/// 定时档分开。INT 当前为低时拒绝入睡（会立即唤醒，
+/// 测不到电流还误判 INT 唤醒成功）。深睡不用 BOOT 唤醒
+/// 的硬约束不变（本函数唤醒源只有定时器与 GPIO3）。
+/// 调用方入睡前必须关背光（与 enter_deep_sleep 同口径）。
+#[cfg(all(feature = "acceptance", not(feature = "qemu")))]
+pub fn enter_deep_sleep_timed(secs: u64, wake_on_int: bool) -> Result<core::convert::Infallible> {
+    unsafe {
+        if wake_on_int && sys::gpio_get_level(board::TOUCH_INT) == 0 {
+            log::error!("deep sleep refused: INT still low (would wake immediately)");
+            return Err(sys::EspError::from_infallible::<
+                { sys::ESP_ERR_INVALID_STATE },
+            >());
+        }
+        check(sys::esp_sleep_disable_wakeup_source(
+            sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL,
+        ))?;
+        if wake_on_int {
+            check(sys::rtc_gpio_pullup_en(board::TOUCH_INT))?;
+            check(sys::rtc_gpio_pulldown_dis(board::TOUCH_INT))?;
+            check(sys::esp_sleep_pd_config(
+                sys::esp_sleep_pd_domain_t_ESP_PD_DOMAIN_RTC_PERIPH,
+                sys::esp_sleep_pd_option_t_ESP_PD_OPTION_ON,
+            ))?;
+            check(sys::esp_sleep_enable_ext1_wakeup_io(
+                1u64 << board::TOUCH_INT,
+                sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
+            ))?;
+        }
+        check(sys::esp_sleep_enable_timer_wakeup(secs * 1_000_000))?;
+        log::info!("entering deep sleep timed {secs}s wake_on_int={wake_on_int}");
+        sys::esp_deep_sleep_start();
+    }
+}
+
 /// 唤醒后把 INT 引脚从 RTC IO 交还普通 GPIO。
 /// deep sleep 唤醒走重启路径时 IDF 已复位引脚状态，调用也无害；
 /// light sleep 唤醒后必须调用（hold 不解除引脚电平会被锁死）。

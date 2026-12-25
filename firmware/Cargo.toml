@@ -29,6 +29,12 @@ harness = false
 # 虚拟 RGB 面板，触摸/背光/SD/Wi-Fi 走 stub（src/qemu.rs）。
 # 默认关闭，真机路径不受影响；只在 QEMU 里开，烧真机不要带。
 qemu = []
+# 硬件验收模式（docs/acceptance.md）：串口菜单 + 心跳/ADC/INT
+# 计数 + 状态切换配合仪表人工记录。与 qemu 可叠加
+# （acceptance,qemu = QEMU 模拟验证菜单/计数逻辑，数值全
+# stub、绝不能烧真机）；acceptance 单独 = 真机验收。默认
+# 关闭，验收完刷回不带本 feature 的正常固件。
+acceptance = []
 
 [profile.release]
 opt-level = "s"
