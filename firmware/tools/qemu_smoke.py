@@ -5,9 +5,13 @@
   QEMU_BIN       qemu-system-xtensa 路径（默认 ~/workspace/tools/qemu-esp/qemu/bin/）
   QEMU_FLASH     合并好的 16MB flash 镜像（默认 /tmp/fanqie-qemu-flash.bin）
   QEMU_SHOT_DIR  截图输出目录（默认 /tmp）
-串口命令序列写死为冒烟演示：等 ready（无书签进书架）-> 截图 ->
-点第一本书进阅读页 -> n 翻页 -> n 跨章进下一章 -> m 回书架 ->
-help。改序列直接改本文件底部。
+串口命令序列写死为冒烟演示：等 ready（默认无 PIN 直达主屏）
+-> 截图 -> 点「电子书」进书架 -> 点第一本书进阅读页 ->
+n 翻页 -> n 跨章进下一章 -> m 回书架 -> 点「设置」进设置页
+-> help。改序列直接改本文件底部。注意 flash 镜像若已设 PIN，
+开机先落锁屏，本序列坐标不适用（先输 PIN 或换新镜像）；
+若已有书签，点第一本会回到书签章/页而非第一章第一页，
+跨章那步的落点随之不同（要可重复结果就换新镜像）。
 """
 import os, socket, subprocess, sys, time
 
@@ -75,19 +79,23 @@ def screendump(name):
 ok = wait_for("ready:", 90)
 print("READY" if ok else "NO-READY", "qemu alive:", proc.poll() is None)
 drain(2)
-screendump(os.path.join(SHOT_DIR, "qemu-shot1-shelf.ppm"))
+screendump(os.path.join(SHOT_DIR, "qemu-shot1-home.ppm"))
 
-# 点书架第一行（mock 山外山）-> 阅读页第 1 章第 1 页
+# 主屏点「电子书」格 (84,164) -> 书架
+ser.sendall(b"t 84 164\n"); drain(3)
+screendump(os.path.join(SHOT_DIR, "qemu-shot2-shelf.ppm"))
+# 点书架第一行 (160,150)（mock 山外山）-> 阅读页第 1 章第 1 页
 ser.sendall(b"t 160 150\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot2-reading.ppm"))
+screendump(os.path.join(SHOT_DIR, "qemu-shot3-reading.ppm"))
 # n 翻页 -> 本章第 2 页；再 n 章末翻页 -> 下一章第 1 页
 ser.sendall(b"n\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot3-nextpage.ppm"))
+screendump(os.path.join(SHOT_DIR, "qemu-shot4-nextpage.ppm"))
 ser.sendall(b"n\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot4-nextchapter.ppm"))
-# 中间热区 m -> 回书架
+screendump(os.path.join(SHOT_DIR, "qemu-shot5-nextchapter.ppm"))
+# 中间热区 m -> 回书架；点「设置」键 (224,64) -> 设置页
 ser.sendall(b"m\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot5-shelf.ppm"))
+ser.sendall(b"t 224 64\n"); drain(3)
+screendump(os.path.join(SHOT_DIR, "qemu-shot6-settings.ppm"))
 ser.sendall(b"help\n"); drain(2)
 
 open("/tmp/qemu-serial.log", "wb").write(log)

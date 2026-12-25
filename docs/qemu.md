@@ -78,11 +78,15 @@ python3 firmware/tools/qemu_smoke.py
 脚本做的事：起 QEMU（`-machine esp32s3 -m 8M` 八线 PSRAM、
 flash 镜像挂 mtd、UART0 与 monitor 走 unix socket、图形走
 SDL dummy 驱动——该预编译包只有 none/sdl 两种 display 后端，
-没有 VNC），等串口出现 `ready:`，用 monitor `screendump`
-截 PPM，再串口注入 `t 160 150`（点书架第一本书进阅读页）、
-`n`（翻页）、`n`（章末翻页进下一章）、`m`（回书架）、
+没有 VNC），等串口出现 `ready:`（默认无 PIN 开机直达主屏），
+用 monitor `screendump` 截 PPM，再串口注入 `t 84 164`
+（主屏点「电子书」进书架）、`t 160 150`（点书架第一本书
+进阅读页）、`n`（翻页）、`n`（章末翻页进下一章）、
+`m`（回书架）、`t 224 64`（点「设置」进设置页）、
 `help`，逐步截图，串口日志存
 `/tmp/qemu-serial.log`。PPM 转 PNG 用 PIL 一行即可。
+镜像已设 PIN 时开机先落锁屏、已有书签时点第一本回书签
+章/页，序列落点随之不同，要可重复结果就换新镜像。
 
 手动跑（交互看日志）：
 

@@ -558,12 +558,262 @@ impl Display {
         self.draw_centered(&font_text, 280, 12, self.theme.muted565());
     }
 
-    /// 设置页真文字版：五行（Wi-Fi/扫描时长/同步服务器/
-    /// 手动同步/深色模式，行高 56px，几何在 ui 模块，与
-    /// 命中共用）。值由 main 传入。token 硬编码、无设置行
-    /// （sync 模块）。
+    /// 锁屏：已设 PIN 才出现（默认无 PIN 开机跳过本屏）。
+    /// 无可靠 RTC，不画假时钟：大字「已锁定」+ PIN 圆点 +
+    /// 数字键盘（几何在 ui::pin_keypad_keys，与命中共用）。
+    /// `cooldown_remaining_secs` 有值时键盘置灰 + 倒计时，
+    /// 点按由 main 喂 PinGate 后回 LockedOut、不会有反馈动作。
+    /// `dot_offset` 是输错抖动时的圆点横移（main 驱动几帧）。
+    pub fn render_lock(
+        &mut self,
+        entered: usize,
+        error: Option<&str>,
+        cooldown_remaining_secs: Option<u64>,
+        dot_offset: i32,
+    ) {
+        let status = match cooldown_remaining_secs {
+            Some(secs) => format!("输错次数过多，请在 {}:{:02} 后重试", secs / 60, secs % 60),
+            None => error.unwrap_or_default().to_string(),
+        };
+        self.render_pin_entry(
+            "已锁定",
+            "输入四位数 PIN",
+            entered,
+            (!status.is_empty()).then_some(status.as_str()),
+            cooldown_remaining_secs.is_some(),
+            "清空",
+            "输满四位自动解锁",
+            dot_offset,
+        );
+    }
+
+    /// PIN 设置/更改/关闭流程屏（设置子屏）：与锁屏同几何，
+    /// 中间功能键是「取消」（放弃流程回设置），标题/提示随
+    /// PinSetup 阶段由 main 给。
+    pub fn render_pin_setup(&mut self, prompt: &str, entered: usize, error: Option<&str>) {
+        self.render_pin_entry(
+            "锁屏 PIN",
+            prompt,
+            entered,
+            error,
+            false,
+            "取消",
+            "输满四位自动确认 · 只存 hash，不做真加密",
+            0,
+        );
+    }
+
+    /// 锁屏与 PIN 设置共用的 PIN 输入版式：标题、提示、圆点、
+    /// 状态行（错误/冷却倒计时）、数字键盘、底部小字。
+    #[allow(clippy::too_many_arguments)]
+    fn render_pin_entry(
+        &mut self,
+        title: &str,
+        prompt: &str,
+        entered: usize,
+        status: Option<&str>,
+        keypad_disabled: bool,
+        middle_label: &'static str,
+        hint: &str,
+        dot_offset: i32,
+    ) {
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar(title);
+        self.draw_centered(title, 92, 30, self.theme.ink565());
+        self.draw_centered(prompt, 132, 17, self.theme.muted565());
+        // PIN 圆点：已输入填实强调色，未输入空心环。
+        let entered = entered.min(crate::ui::PIN_LEN);
+        let first_cx = i32::from(board::LCD_WIDTH) / 2
+            - (crate::ui::PIN_LEN as i32 - 1) * crate::ui::PIN_DOT_GAP / 2
+            + dot_offset;
+        for i in 0..crate::ui::PIN_LEN {
+            let cx = first_cx + i as i32 * crate::ui::PIN_DOT_GAP;
+            if i < entered {
+                self.fill_circle(
+                    cx,
+                    crate::ui::PIN_DOTS_Y,
+                    crate::ui::PIN_DOT_R,
+                    self.theme.accent565(),
+                );
+            } else {
+                self.fill_circle(
+                    cx,
+                    crate::ui::PIN_DOTS_Y,
+                    crate::ui::PIN_DOT_R,
+                    self.theme.border565(),
+                );
+                self.fill_circle(
+                    cx,
+                    crate::ui::PIN_DOTS_Y,
+                    crate::ui::PIN_DOT_R - 2,
+                    self.theme.bg565(),
+                );
+            }
+        }
+        if let Some(status) = status {
+            let text = self.truncate(status, 15, 288);
+            self.draw_centered(&text, 238, 15, self.theme.accent565());
+        }
+        for key in crate::ui::pin_keypad_keys(middle_label) {
+            let (bg, fg) = if keypad_disabled {
+                (self.theme.nav_bg565(), self.theme.muted565())
+            } else {
+                match key.key {
+                    reader_core::Key::Digit(_) => (self.theme.surface565(), self.theme.ink565()),
+                    reader_core::Key::Confirm => {
+                        (self.theme.accent565(), self.theme.on_accent565())
+                    }
+                    _ => (self.theme.nav_bg565(), self.theme.ink565()),
+                }
+            };
+            self.framebuffer
+                .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
+            self.framebuffer.stroke_rect(
+                i32::from(key.rect.x),
+                i32::from(key.rect.y),
+                i32::from(key.rect.w),
+                i32::from(key.rect.h),
+                self.theme.border565(),
+            );
+            let px: u8 = if matches!(key.key, reader_core::Key::Digit(_)) {
+                22
+            } else {
+                17
+            };
+            let tw = self.fonts.text_width(key.label, px);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                key.label,
+                i32::from(key.rect.x) + (i32::from(key.rect.w) - tw) / 2,
+                i32::from(key.rect.y) + i32::from(key.rect.h) / 2 + 7,
+                px,
+                fg,
+            );
+        }
+        self.draw_centered(hint, 458, 13, self.theme.muted565());
+    }
+
+    /// 主屏：2×2 应用方格（注册表与几何在 reader-core nav，
+    /// 与 ui::home_app_at 命中共用 layout_app_grid）。无底栏，
+    /// 网格本身就是导航。图标是色块 + 大字字形，无图片资产；
+    /// 颜色全走 theme token（电子书强调色、占位格弱化）。
+    pub fn render_home(&mut self) {
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("主屏");
+        self.draw_centered("番茄阅读器", 72, 24, self.theme.ink565());
+        let cells = reader_core::layout_app_grid(
+            reader_core::nav::home_grid_area(),
+            reader_core::nav::DEFAULT_GRID_GAP_PX,
+        );
+        for cell in cells {
+            let app = reader_core::app_entry(cell.app);
+            let rect = cell.rect;
+            self.framebuffer
+                .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
+            self.framebuffer.stroke_rect(
+                i32::from(rect.x),
+                i32::from(rect.y),
+                i32::from(rect.w),
+                i32::from(rect.h),
+                self.theme.border565(),
+            );
+            let (icon_bg, glyph, glyph_color) = match app.icon {
+                reader_core::IconId::Book => {
+                    (self.theme.accent565(), "书", self.theme.on_accent565())
+                }
+                reader_core::IconId::Tiles2048 => {
+                    (self.theme.highlight565(), "2", self.theme.accent565())
+                }
+                reader_core::IconId::Gamepad => {
+                    (self.theme.nav_bg565(), "游", self.theme.muted565())
+                }
+                reader_core::IconId::Toolbox => {
+                    (self.theme.nav_bg565(), "具", self.theme.muted565())
+                }
+            };
+            let icon = 56u16;
+            let ix = rect.x + (rect.w - icon) / 2;
+            let iy = rect.y + 14;
+            self.framebuffer.fill_rect(ix, iy, icon, icon, icon_bg);
+            let gw = self.fonts.text_width(glyph, 32);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                glyph,
+                i32::from(ix) + (i32::from(icon) - gw) / 2,
+                i32::from(iy) + 41,
+                32,
+                glyph_color,
+            );
+            let name_w = self.fonts.text_width(app.name, 20);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                app.name,
+                i32::from(rect.x) + (i32::from(rect.w) - name_w) / 2,
+                i32::from(rect.y) + 98,
+                20,
+                self.theme.ink565(),
+            );
+            let (sub, sub_color) = if app.placeholder {
+                (crate::ui::PLACEHOLDER_TEXT, self.theme.accent565())
+            } else {
+                ("书架 · 阅读", self.theme.muted565())
+            };
+            let sub_w = self.fonts.text_width(sub, 13);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                sub,
+                i32::from(rect.x) + (i32::from(rect.w) - sub_w) / 2,
+                i32::from(rect.y) + 122,
+                13,
+                sub_color,
+            );
+        }
+        self.draw_centered("点按方块打开应用", 424, 13, self.theme.muted565());
+    }
+
+    /// 占位应用页：「敬请期待」大字 + 返回主屏大按钮
+    /// （几何 ui::placeholder_back_rect，与命中共用）。
+    pub fn render_placeholder(&mut self, app: reader_core::AppId) {
+        let entry = reader_core::app_entry(app);
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar(entry.name);
+        self.draw_centered(entry.name, 150, 30, self.theme.ink565());
+        self.draw_centered(crate::ui::PLACEHOLDER_TEXT, 226, 36, self.theme.accent565());
+        self.draw_centered(
+            "这个应用还在路上，先去看书吧",
+            268,
+            15,
+            self.theme.muted565(),
+        );
+        self.draw_button(crate::ui::placeholder_back_rect(), "返回主屏", true);
+    }
+
+    /// PIN 管理页（已设 PIN 时点设置行进入）：更改 / 关闭 /
+    /// 返回设置，纵向大按钮（几何 ui::pin_manage_button_rect）。
+    pub fn render_pin_manage(&mut self) {
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("锁屏 PIN");
+        self.draw_centered("锁屏 PIN 已设置", 104, 24, self.theme.ink565());
+        self.draw_centered(
+            "更改或关闭都要先输入当前 PIN",
+            136,
+            14,
+            self.theme.muted565(),
+        );
+        for (index, label) in ["更改 PIN", "关闭 PIN", "返回设置"].iter().enumerate() {
+            self.draw_button(crate::ui::pin_manage_button_rect(index), label, index == 0);
+        }
+    }
+
+    /// 设置页真文字版：六行（锁屏 PIN/深睡唤醒/Wi-Fi/扫描
+    /// 时长/同步服务器/手动同步，行高 56px）+ 底部双键
+    /// （深色模式/返回书架），几何在 ui 模块、与命中共用。
+    /// 值由 main 传入。token 硬编码、无设置行（sync 模块）。
+    #[allow(clippy::too_many_arguments)] // 设置行值由 main 逐项传入，避免 display 依赖 NVS 设置类型
     pub fn render_settings(
         &mut self,
+        pin_label: &str,
+        wake_label: &str,
         wifi_label: &str,
         scan_timeout_secs: u16,
         server: Option<&str>,
@@ -573,15 +823,12 @@ impl Display {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("设置");
         let values = [
+            pin_label.to_string(),
+            wake_label.to_string(),
             wifi_label.to_string(),
             format!("{scan_timeout_secs} 秒（左减右增）"),
             server.unwrap_or("未设置").to_string(),
             sync_label.to_string(),
-            if dark_mode {
-                "开（点按切换）".to_string()
-            } else {
-                "关（点按切换）".to_string()
-            },
         ];
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
@@ -612,7 +859,16 @@ impl Display {
                 self.theme.muted565(),
             );
         }
-        self.draw_centered("点行外区域返回书架", 468, 12, self.theme.muted565());
+        self.draw_button(
+            crate::ui::settings_bottom_rect(0),
+            if dark_mode {
+                "深色模式：开"
+            } else {
+                "深色模式：关"
+            },
+            dark_mode,
+        );
+        self.draw_button(crate::ui::settings_bottom_rect(1), "返回书架", false);
     }
 
     /// Wi-Fi 屏真文字版：按 WifiFlow 状态画列表/键盘/状态子屏，
@@ -1096,7 +1352,7 @@ impl Display {
         );
     }
 
-    /// 本地书架屏：操作行（搜索/同步更新/设置/返回）+
+    /// 本地书架屏：操作行（搜索/更新/阅读/设置/主屏）+
     /// 提示行 + 书列表（书名/作者/本地章数/远程章数，
     /// 行高 64px）+ 翻页行。几何在 ui 模块与命中共用。
     pub fn render_shelf(
@@ -1107,7 +1363,8 @@ impl Display {
     ) {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地书架");
-        for (index, label) in ["搜索", "同步更新", "设置", "返回"].iter().enumerate() {
+        for (index, label) in ["搜索", "更新", "阅读", "设置", "主屏"].iter().enumerate()
+        {
             self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
         }
         let pages = books.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
@@ -1594,6 +1851,16 @@ impl Display {
     }
 
     // ---- 绘制小件（与 sim 同版式）----
+
+    fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u16) {
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
+                    self.framebuffer.blend_pixel(x, y, color, 255);
+                }
+            }
+        }
+    }
 
     fn draw_top_bar(&mut self, title: &str) {
         self.fonts

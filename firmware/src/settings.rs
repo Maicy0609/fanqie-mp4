@@ -1,4 +1,5 @@
-//! NVS 设置项预留：PIN hash、唤醒目标、锁屏冷却状态。
+//! NVS 设置项：PIN hash、唤醒目标、锁屏冷却状态（锁屏/主屏
+//! 导航已接线，见 main 的 Nav/PinGate 编排）。
 //!
 //! 与 bookmark 共用 "reader" 命名空间、不同 key。书签的单 u64
 //! 原子性不受影响；设置项各自独立，唯一需要原子的一对
@@ -11,8 +12,8 @@
 //! | `bookmark` | u64 | 书签（bookmark 模块）|
 //! | `pin_hash` | u64 | 四位数 PIN 的 hash，**只存 hash 不存明文** |
 //! | `wake_tgt` | u8 | 深睡唤醒目标：0=回阅读页（默认）1=回锁屏 |
-//! | `pin_lock` | u64 | 错误计数（高 16 位）+ 冷却截止累计通电秒（低 48 位）|
-//! | `pwr_secs` | u64 | 累计通电秒数（冷却计时的时间基准）|
+//! | `pin_lock` | u64 | reader-core `LockoutState` 打包（错误计数 + 冷却剩余 ms）|
+//! | `pwr_secs` | u64 | 早期预留的累计通电秒数（现不再需要，见下）|
 //! | `settings` | u64 | reader-core `Settings` 打包（背光/字号/Wi-Fi 扫描时长等）|
 //! | `wifi_cred` | blob | Wi-Fi 凭据明文（wifi 模块，理由见其模块头）|
 //! | `sync_srv` | blob | 同步服务器地址（wifi 模块）|
@@ -21,12 +22,12 @@
 //! `SYNC_TOKEN` 常量（Maicy 2026-12-25 定，自用不对外）；
 //! 旧版本若留有 `sync_tok` 记录，固件不再读取、直接忽略。
 //!
-//! `settings` 打包与上面几个独立 key 并存是过渡状态：打包里
-//! 的 pin_enabled/wake_target 目前**不是**真相源（PIN 是否
-//! 设置看 pin_hash、唤醒目标看 wake_tgt），打包现阶段只承载
-//! Wi-Fi 扫描时长（`wifi_scan_timeout_secs`，默认 30 秒），
-//! 背光/字号档位接入 UI 时再逐步迁入，迁移时做版本处理，
-//! 不要两边同时写同一个语义。
+//! `settings` 打包与上面几个独立 key 并存：PIN 是否设置以
+//! pin_hash 能否解包为 `PinCredential` 为准、唤醒目标以
+//! wake_tgt 为准（独立 key 是真相源）；打包里的
+//! pin_enabled/wake_target 是镜像，main 启动时按真相源同步、
+//! 设置页变更时两边一起写，避免将来只读打包的路径读到旧值。
+//! 打包还承载 Wi-Fi 扫描时长（默认 30 秒）与深色模式。
 //!
 //! ## PIN 口径（Maicy 定）
 //!
@@ -41,20 +42,19 @@
 //! ## 锁屏冷却（模仿 iPhone，Maicy 定）
 //!
 //! - 输错 3 次起锁：冷却 1min → 再错 5min → 再错 10min 封顶
-//!   （阶梯常量在 ui 模块，判定纯逻辑在 reader-core 注入时钟）；
-//! - 冷却期键盘禁用 + 倒计时显示；
+//!   （阶梯与判定纯逻辑在 reader-core pin，固件注入单调时钟）；
+//! - 冷却期键盘置灰禁用 + 倒计时显示；
 //! - **错误计数与冷却状态存 NVS，重启不能绕过**：每次输错
 //!   立即落盘 pin_lock，启动时先读它再决定锁屏是否在冷却；
-//! - 无可靠 RTC：冷却截止用「累计通电秒」计时（pwr_secs），
-//!   不是墙钟。边界必须写清：
-//!   * 断电期间冷却不推进（拔线等 10 分钟回来仍要等剩余冷却，
-//!     这是防绕过的一面）；
-//!   * pwr_secs 周期落盘（建议每分钟 + 进睡眠/关机路径前），
-//!     突然断电最多丢一个落盘周期的通电时间，冷却只会变长
-//!     不会变短，方向是安全的；
-//!   * 若将来接了可靠 RTC/网络校时，再迁移到墙钟截止时间，
-//!     key 语义变更要做版本迁移，不要直接改含义。
-//! - 固件职责：NVS 持久化 + 计时供给（上电后秒数、累计通电秒），
+//! - 无可靠 RTC：冷却按**累计通电时间**计时，不是墙钟。
+//!   实现上存「剩余毫秒」而非截止时刻（reader-core
+//!   `LockoutState` 打包），开机时以本机单调时钟重新锚定，
+//!   所以断电期间冷却不推进（拔线等 10 分钟回来仍要等剩余
+//!   冷却，这是防绕过的一面）；锁屏冷却期间 main 每秒把剩余
+//!   时间落盘一次，突然断电最多丢 1 秒、冷却只会变长不会
+//!   变短，方向是安全的。`pwr_secs` key 是早期预留、现已
+//!   不再需要，保留读取兼容旧数据，不再写入新语义。
+//! - 固件职责：NVS 持久化 + 单调时钟供给（开机后毫秒数），
 //!   冷却判定（还剩几秒、是否禁用键盘）在 reader-core。
 
 use core::ffi::CStr;
@@ -92,41 +92,28 @@ impl WakeTarget {
             WakeTarget::LockScreen => 1,
         }
     }
-}
-
-/// 锁屏冷却持久状态：错误计数 + 冷却截止（累计通电秒）。
-/// 打包单 u64 落盘，保证重启后两者一致、不能只清计数绕过冷却。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PinLockState {
-    pub fail_count: u16,
-    /// 冷却截止的累计通电秒；0 = 不在冷却。
-    pub cooldown_until_powered_secs: u64,
-}
-
-impl PinLockState {
-    pub fn pack(self) -> u64 {
-        ((self.fail_count as u64) << 48)
-            | (self.cooldown_until_powered_secs & 0x0000_FFFF_FFFF_FFFF)
-    }
-    pub fn unpack(raw: u64) -> Self {
-        Self {
-            fail_count: (raw >> 48) as u16,
-            cooldown_until_powered_secs: raw & 0x0000_FFFF_FFFF_FFFF,
+    /// 换算成 reader-core 的唤醒目标（Nav::wake_from_deep_sleep 用）。
+    pub fn to_core(self) -> reader_core::WakeTarget {
+        match self {
+            WakeTarget::ReadingPage => reader_core::WakeTarget::Reader,
+            WakeTarget::LockScreen => reader_core::WakeTarget::LockScreen,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Settings {
-    /// None = 未设置 PIN（首次开机引导在设置页设置；
-    /// 未设置时锁屏页是否跳过由 reader-core 状态机决定）。
+    /// PIN 凭证打包值（reader-core `PinCredential::pack`）。
+    /// None 或解包失败 = 未设置 PIN（默认）：开机跳过锁屏直达
+    /// 主屏，PIN 在设置页设置后才启用。
     pub pin_hash: Option<u64>,
     pub wake_target: WakeTarget,
-    pub pin_lock: PinLockState,
+    /// 锁屏冷却状态（错误计数 + 剩余冷却），reader-core 打包。
+    pub pin_lock: reader_core::LockoutState,
     pub powered_secs_total: u64,
-    /// reader-core 打包设置。现阶段只用其中的
-    /// `wifi_scan_timeout_secs`（Wi-Fi 单次扫描上限，默认
-    /// 30 秒）；其余字段的真相源仍是上面的独立 key，见模块头。
+    /// reader-core 打包设置：Wi-Fi 扫描时长（默认 30 秒）、
+    /// 深色模式、home_back_locks，以及 pin_enabled/wake_target
+    /// 镜像（真相源是独立 key，见模块头）。
     pub packed: reader_core::Settings,
 }
 
@@ -145,7 +132,7 @@ pub fn load() -> Settings {
         Err(e) => log::warn!("settings wake_tgt load failed: {e:?}"),
     }
     match get_u64(KEY_PIN_LOCK) {
-        Ok(Some(v)) => s.pin_lock = PinLockState::unpack(v),
+        Ok(Some(v)) => s.pin_lock = reader_core::LockoutState::unpack(v),
         Ok(None) => {}
         Err(e) => log::error!("settings pin_lock load failed: {e:?} (cooldown state lost!)"),
     }
@@ -165,11 +152,13 @@ pub fn load() -> Settings {
         Err(e) => log::warn!("settings pack load failed: {e:?} (using defaults)"),
     }
     log::info!(
-        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_until={} powered_secs={} wifi_scan_timeout={}s",
-        s.pin_hash.is_some(),
+        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_remaining_ms={} powered_secs={} wifi_scan_timeout={}s",
+        s.pin_hash
+            .and_then(reader_core::PinCredential::unpack)
+            .is_some(),
         s.wake_target,
-        s.pin_lock.fail_count,
-        s.pin_lock.cooldown_until_powered_secs,
+        s.pin_lock.failures,
+        s.pin_lock.remaining_ms,
         s.powered_secs_total,
         s.packed.wifi_scan_timeout_secs
     );
@@ -186,12 +175,19 @@ pub fn save_pin_hash(hash: u64) -> Result<()> {
     set_u64(KEY_PIN_HASH, hash)
 }
 
+/// 关闭 PIN：擦掉 pin_hash key（不留 0 值占位，免得将来读到
+/// 「有记录但解包失败」还要分辨是关闭还是损坏）。
+pub fn clear_pin_hash() -> Result<()> {
+    erase_key(KEY_PIN_HASH)
+}
+
 pub fn save_wake_target(target: WakeTarget) -> Result<()> {
     set_u8(KEY_WAKE_TARGET, target.to_u8())
 }
 
-/// 输错/输对后立即调用落盘，重启不能绕过冷却靠这一步。
-pub fn save_pin_lock(state: PinLockState) -> Result<()> {
+/// 输错/输对后立即调用落盘，冷却期间每秒再落一次剩余时间；
+/// 重启不能绕过冷却靠这一步。
+pub fn save_pin_lock(state: reader_core::LockoutState) -> Result<()> {
     set_u64(KEY_PIN_LOCK, state.pack())
 }
 
@@ -275,6 +271,25 @@ fn set_u8(key: &CStr, value: u8) -> Result<()> {
         ))?;
         let ret = sys::nvs_set_u8(handle, key.as_ptr(), value);
         if ret != sys::ESP_OK {
+            sys::nvs_close(handle);
+            return check(ret);
+        }
+        let ret = sys::nvs_commit(handle);
+        sys::nvs_close(handle);
+        check(ret)
+    }
+}
+
+fn erase_key(key: &CStr) -> Result<()> {
+    unsafe {
+        let mut handle: sys::nvs_handle_t = 0;
+        check(sys::nvs_open(
+            NAMESPACE.as_ptr(),
+            sys::nvs_open_mode_t_NVS_READWRITE,
+            &mut handle,
+        ))?;
+        let ret = sys::nvs_erase_key(handle, key.as_ptr());
+        if ret != sys::ESP_OK && ret != sys::ESP_ERR_NVS_NOT_FOUND {
             sys::nvs_close(handle);
             return check(ret);
         }

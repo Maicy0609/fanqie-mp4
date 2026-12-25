@@ -250,6 +250,15 @@ pub fn restore_pins_after_wake() {
     }
 }
 
+/// 本次启动是不是深睡唤醒（唤醒走整机重启路径，main 靠它
+/// 决定首屏：深睡唤醒按设置回阅读页/锁屏，冷启动按 PIN
+/// 有无进锁屏/主屏）。light sleep 不重启、不会走到这里；
+/// 冷启动/复位时唤醒原因是 UNDEFINED。
+pub fn woke_from_deep_sleep() -> bool {
+    let cause = unsafe { sys::esp_sleep_get_wakeup_cause() };
+    cause != sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_UNDEFINED
+}
+
 fn wake_cause() -> WakeCause {
     let cause = unsafe { sys::esp_sleep_get_wakeup_cause() };
     match cause {
