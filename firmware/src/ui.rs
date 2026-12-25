@@ -79,77 +79,127 @@ pub fn classify_reading_tap(x: u16) -> TapZone {
     }
 }
 
-// ---- 目录页数字输入法（only number：跳章/跳页）----
+// ---- 目录屏（列表态 + 跳章态）----
 //
-// 只要数字：数字键盘 + 退格 + 确认/取消，不做拼音/手写。
-// 输入状态机（累积数字、位数上限、退格、确认产出目标章号）
-// 是纯逻辑，放 reader-core 与模拟器共用；这里只定键盘几何
-// 与按键枚举，绘制层按 KEYPAD_LAYOUT 画、按 keypad_key_at 判定。
+// 目录只列本地已下载章节（1..=local_latest，阅读本身也是
+// 本地口径；远端未下载章不能跳，屏上明示本地/远端章数）。
+// 两态共用一屏状态（main 的 DirectoryState）：
+//   列表态：操作行（跳章输入/返回阅读/返回书架）+ 提示行
+//     + 章节行 5 行（行高 56px，当前章高亮，点行直接跳）
+//     + 上一页/下一页。章节标题由 main 按本页行号读本地
+//     章节文件首行缓存（不每帧重读文件）。
+//   跳章态：输入框 + 提示/错误行 + 标准电话键盘
+//     （1 2 3 / 4 5 6 / 7 8 9 / 取消 0 退格，0 居中）
+//     + 整宽确认栏。键盘几何与输入状态机全在 reader-core
+//     num_input（layout_keypad / NumInput），这里只定键盘
+//     区域与列表几何，画的和点的是同一套。
+// 为什么分两态：标准电话键盘 4 行（键高 ≥48px）+ 确认栏
+// + 输入框塞进 480px 后，章节列表只剩 2 行不到（旧 sim
+// 5 列×3 行键盘就是为保 3 行列表做的取舍，Maicy 2026-12-26
+// 定数字键盘必须标准电话排布后该取舍作废）；分两态后
+// 列表一页 5 行、键盘键高 65px，两边都不缩水。
 
+/// 目录一页章节行数。
+pub const DIRECTORY_PAGE_ROWS: usize = 5;
+/// 目录章节行高（= LIST_ROW_H 下限）。
+pub const DIRECTORY_ROW_H: u16 = LIST_ROW_H;
+const DIRECTORY_ROWS_Y0: u16 = 118;
+const DIRECTORY_ROW_STRIDE: u16 = DIRECTORY_ROW_H + 6;
+
+/// 目录屏两态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeypadKey {
-    Digit(u8),
-    Backspace,
-    Confirm,
-    Cancel,
+pub enum DirectoryMode {
+    /// 章节列表（点行跳章）。
+    List,
+    /// 数字键盘输章号跳章。
+    Jump,
 }
 
-/// 键盘布局：3 列 × 4 行，末行退格/0/确认；取消是键盘上方
-/// 独立的整宽按钮（高度 BUTTON_H），不挤进键盘格子。
-pub const KEYPAD_LAYOUT: [[KeypadKey; 3]; 4] = [
-    [
-        KeypadKey::Digit(1),
-        KeypadKey::Digit(2),
-        KeypadKey::Digit(3),
-    ],
-    [
-        KeypadKey::Digit(4),
-        KeypadKey::Digit(5),
-        KeypadKey::Digit(6),
-    ],
-    [
-        KeypadKey::Digit(7),
-        KeypadKey::Digit(8),
-        KeypadKey::Digit(9),
-    ],
-    [
-        KeypadKey::Backspace,
-        KeypadKey::Digit(0),
-        KeypadKey::Confirm,
-    ],
-];
+/// 目录列表一行的展示数据（main 读本地章节文件首行填充，
+/// 标题缺失/文件缺失时 main 给兜底文案，不画空白行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryRow {
+    /// 0 起章节下标。
+    pub chapter_index: u32,
+    pub title: String,
+}
 
-pub const KEYPAD_COLS: u16 = 3;
-pub const KEYPAD_ROWS: u16 = 4;
-/// 键高 64px（> 48 下限，数字键是高频点按，再大一档）。
-pub const KEYPAD_KEY_H: u16 = 64;
-/// 键宽：(320 - 2×16 边距 - 2×12 间距) / 3 = 88。
-pub const KEYPAD_KEY_W: u16 =
-    (board::LCD_WIDTH - 2 * PAGE_MARGIN - (KEYPAD_COLS - 1) * BUTTON_GAP) / KEYPAD_COLS;
+/// 列表态操作行按钮：0=跳章输入，1=返回阅读，2=返回书架。
+pub fn directory_action_rect(index: usize) -> Rect {
+    Rect::new(6 + index as u16 * 106, 36, 100, BUTTON_H)
+}
 
-/// 键盘区域总高（含行间距）。
-pub const KEYPAD_TOTAL_H: u16 = KEYPAD_ROWS * KEYPAD_KEY_H + (KEYPAD_ROWS - 1) * BUTTON_GAP;
+/// 列表态第 `visible` 章节行区域（整宽留 8px 边距）。
+pub fn directory_row_rect(visible: usize) -> Rect {
+    Rect::new(
+        8,
+        DIRECTORY_ROWS_Y0 + visible as u16 * DIRECTORY_ROW_STRIDE,
+        board::LCD_WIDTH - 16,
+        DIRECTORY_ROW_H,
+    )
+}
 
-/// 给定键盘左上角原点，判定点按落在哪个键上；落在间距/区域外
-/// 返回 None（间距就是防误触的，不要把间距也算给相邻键）。
-pub fn keypad_key_at(origin_x: u16, origin_y: u16, x: u16, y: u16) -> Option<KeypadKey> {
-    if x < origin_x || y < origin_y {
-        return None;
-    }
-    let rel_x = x - origin_x;
-    let rel_y = y - origin_y;
-    let col = rel_x / (KEYPAD_KEY_W + BUTTON_GAP);
-    let row = rel_y / (KEYPAD_KEY_H + BUTTON_GAP);
-    if col >= KEYPAD_COLS || row >= KEYPAD_ROWS {
-        return None;
-    }
-    // 落在键间间距里不算命中。
-    if rel_x % (KEYPAD_KEY_W + BUTTON_GAP) >= KEYPAD_KEY_W
-        || rel_y % (KEYPAD_KEY_H + BUTTON_GAP) >= KEYPAD_KEY_H
+/// 列表态翻页按钮：0=上一页，1=下一页（高 48px 贴底）。
+pub fn directory_page_button_rect(index: usize) -> Rect {
+    Rect::new(8 + index as u16 * 156, 428, 148, MIN_TOUCH_TARGET_H)
+}
+
+/// 列表态一次点按的语义，main 按此分发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryListTap {
+    /// 进跳章态（数字键盘）。
+    JumpInput,
+    /// 返回阅读页（不跳章，保留当前章/页）。
+    BackToReading,
+    /// 返回书架。
+    BackToShelf,
+    /// 点中本页第几行 = 跳到该章。
+    Row(usize),
+    PrevPage,
+    NextPage,
+}
+
+pub fn directory_list_tap_at(x: u16, y: u16, visible_count: usize) -> Option<DirectoryListTap> {
+    for (index, tap) in [
+        DirectoryListTap::JumpInput,
+        DirectoryListTap::BackToReading,
+        DirectoryListTap::BackToShelf,
+    ]
+    .into_iter()
+    .enumerate()
     {
-        return None;
+        if directory_action_rect(index).contains(x, y) {
+            return Some(tap);
+        }
     }
-    Some(KEYPAD_LAYOUT[row as usize][col as usize])
+    if directory_page_button_rect(0).contains(x, y) {
+        return Some(DirectoryListTap::PrevPage);
+    }
+    if directory_page_button_rect(1).contains(x, y) {
+        return Some(DirectoryListTap::NextPage);
+    }
+    (0..visible_count.min(DIRECTORY_PAGE_ROWS))
+        .find(|&visible| directory_row_rect(visible).contains(x, y))
+        .map(DirectoryListTap::Row)
+}
+
+/// 跳章态输入框（跳到第 [__] 章 · 本地共 N 章）。
+pub fn directory_input_rect() -> Rect {
+    Rect::new(8, 36, board::LCD_WIDTH - 16, BUTTON_H)
+}
+
+/// 跳章态数字键盘区域：reader-core layout_keypad 在此
+/// 区域内排 3×4 标准电话键盘 + 整宽确认栏（键高 65px、
+/// 确认栏 56px，均在硬指标之上）。
+pub fn directory_keypad_area() -> Rect {
+    Rect::new(8, 124, board::LCD_WIDTH - 16, 348)
+}
+
+/// 跳章态键盘命中（几何与 reader-core 绘制同源，
+/// 键间间距不命中）。
+pub fn directory_jump_key_at(x: u16, y: u16) -> Option<reader_core::Key> {
+    let layout = reader_core::layout_keypad(directory_keypad_area(), 8);
+    reader_core::num_input::key_at(&layout, x, y)
 }
 
 // ---- 中文排版口径常量（实现在 reader-core）----
@@ -171,7 +221,8 @@ pub const BODY_LINE_HEIGHT_MIN: u16 = 28;
 //   开机 --已设 PIN--> 锁屏 --输对--> 主屏 --点「电子书」--> 书架
 //   开机 --默认无 PIN--> 主屏（锁屏整屏跳过）
 //   主屏 --点占位格--> 「敬请期待」页 --返回主屏--> 主屏
-//   书架 --「阅读」--> 阅读 --中间热区--> 书架；书架 --「主屏」--> 主屏
+//   书架 --「阅读」--> 阅读 --中间热区--> 目录 --返回书架--> 书架
+//   书架 --「目录」--> 目录（当前打开的书）；书架 --「主屏」--> 主屏
 //   设置 --返回书架--> 书架（PIN 设置/更改/关闭是设置子屏）
 // 深睡唤醒回阅读页（默认）还是回锁屏是设置项
 // （reader_core::WakeTarget），冷启动不走唤醒目标、按 PIN 有无
@@ -581,7 +632,7 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
 //   顶栏（30px）→ 操作按钮行（56px）→ 提示行（24px，不可点）
 //   → 列表 4 行（行高 64px ≥ LIST_ROW_H，间距 8）
 //   → 翻页按钮行（56px）。
-// 书架操作行五键：搜索 / 更新 / 阅读 / 设置 / 主屏；
+// 书架操作行六键：搜索 / 更新 / 目录 / 阅读 / 设置 / 主屏；
 // 搜索结果操作行一键整宽：返回书架。点结果行 = 一键加入
 // 本地书架；点书架行 = 打开（阅读页接入前只提示）。
 
@@ -594,12 +645,14 @@ pub const LIBRARY_ROW_H: u16 = 64;
 const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
 const LIBRARY_ROWS_Y0: u16 = 118;
 
-/// 操作按钮行第 `index` 个（书架 5 键：搜索/更新/阅读/设置/
-/// 主屏，每键 56×56px、间距 8）。「阅读」回上次阅读页、
-/// 「主屏」回主屏网格——开机落点改主屏后，两个出口都要在书架
-/// 一眼可见，不能藏进手势。
+/// 操作按钮行第 `index` 个（书架 6 键：搜索/更新/目录/
+/// 阅读/设置/主屏，每键 47×56px、间距 6；320px 宽排
+/// 6 键只能到 47px 宽，键高 56px 不缩、两字标签放得下）。
+/// 「目录」进当前打开书的目录（未打开书时提示先点书）、
+/// 「阅读」回上次阅读页、「主屏」回主屏网格——出口都要
+/// 在书架一眼可见，不能藏进手势。
 pub fn shelf_action_rect(index: usize) -> Rect {
-    Rect::new(4 + index as u16 * 64, 36, 56, BUTTON_H)
+    Rect::new(4 + index as u16 * 53, 36, 47, BUTTON_H)
 }
 
 /// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
@@ -633,6 +686,8 @@ pub fn library_row_at(x: u16, y: u16, visible_count: usize) -> Option<usize> {
 pub enum ShelfTap {
     Search,
     SyncUpdate,
+    /// 进当前打开书的目录（列表/跳章）；未打开书只提示。
+    Directory,
     /// 回上次阅读页（书签偏移）。
     Reading,
     Settings,
@@ -648,6 +703,7 @@ pub fn shelf_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ShelfTap> {
     for (index, tap) in [
         ShelfTap::Search,
         ShelfTap::SyncUpdate,
+        ShelfTap::Directory,
         ShelfTap::Reading,
         ShelfTap::Settings,
         ShelfTap::Home,

@@ -13,8 +13,10 @@
 //!   * every tappable area is at least 48px tall ("别指望我的手指变成
 //!     fps 训练器");
 //!   * list rows are at least 56px tall;
-//!   * numeric keys are 56x52px with 6px gaps (catalog jump + lock PIN
-//!     share the exact same keypad geometry);
+//!   * numeric keypads are standard phone layout 3x4
+//!     (1 2 3 / 4 5 6 / 7 8 9 / func 0 backspace, 0 centered);
+//!     catalog jump geometry comes from reader-core layout_keypad,
+//!     lock PIN mirrors firmware ui constants;
 //!   * home app tiles are 136x136px (at least 120x120) with 16px gaps;
 //!   * reading page-turn hot zones are the left/right thirds of the
 //!     body area (106px each), middle third opens the menu.
@@ -314,27 +316,25 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
     );
 }
 
-// ---- Catalog / chapter-jump screen with numeric keypad ----------------
+// ---- Catalog screens (chapter list + chapter-jump keypad) -------------
 //
-// Simple numeric input only (digits + backspace + cancel/confirm) for
-// jumping to a chapter. The keypad is 5 columns x 3 rows instead of
-// the usual phone-style 3x4: at >=48px per key, 4 rows plus the input
-// box, chapter list and bottom nav would squeeze the list to 2 rows;
-// 5 columns keeps 3 chapter rows visible. Every key is 56x52px with
-// 6px gaps (5*56 + 4*6 + 2*12 margin = 320).
-//
-// The input *logic* (accumulate digits, clamp to chapter count,
-// confirm/cancel semantics) belongs to reader-core and is being built
-// separately; the sim only draws the placeholder keypad and exposes
-// hit-test geometry. TODO(reader-core integration): feed KeyAction
-// into reader-core's numeric-input state machine once it lands.
+// Firmware directory has two states (docs/ui.md「目录跳章」):
+// list (5 chapter rows/page, tap a row to jump) and jump
+// (input box + standard phone keypad). The keypad MUST be the
+// standard phone layout 1 2 3 / 4 5 6 / 7 8 9 / 取消 0 退格
+// with 0 centered, plus a full-width confirm bar — geometry
+// and input logic are reader-core num_input (layout_keypad /
+// NumInput), shared with the firmware; the old sim-only
+// 5-column x 3-row keypad is gone. Two states because a
+// 4-row keypad at >=48px keys plus confirm bar and input box
+// leaves under 2 chapter rows on a 480px panel.
 
-pub const KEY_COLS: i32 = 5;
-pub const KEY_W: i32 = 56;
-pub const KEY_H: i32 = 52;
-pub const KEY_GAP: i32 = 6;
-pub const KEYPAD_X: i32 = 12;
-pub const KEYPAD_Y: i32 = 260;
+/// Jump-state keypad area (mirrors firmware ui::directory_keypad_area).
+pub const KEYPAD_X: i32 = 8;
+pub const KEYPAD_Y: i32 = 124;
+pub const KEYPAD_W: i32 = 304;
+pub const KEYPAD_H: i32 = 348;
+pub const KEY_GAP: i32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
@@ -357,70 +357,56 @@ pub struct KeyRect {
     pub label: &'static str,
 }
 
-/// All 13 keys: `1 2 3 4 5 / 6 7 8 9 0 / 退格 取消(2格) 确认(2格)`.
+/// All 13 jump keys from reader-core geometry: the 3x4 grid
+/// `1 2 3 / 4 5 6 / 7 8 9 / 取消 0 退格` then the full-width
+/// 确认跳章 bar.
 pub fn key_rects() -> [KeyRect; 13] {
+    let layout = reader_core::layout_keypad(
+        CoreRect::new(
+            KEYPAD_X as u16,
+            KEYPAD_Y as u16,
+            KEYPAD_W as u16,
+            KEYPAD_H as u16,
+        ),
+        KEY_GAP as u16,
+    );
     let mut keys = [KeyRect {
         x: 0,
         y: 0,
-        w: KEY_W,
-        h: KEY_H,
+        w: 0,
+        h: 0,
         action: KeyAction::Digit(0),
         label: "",
     }; 13];
-    let digits: [(u8, &str); 10] = [
-        (1, "1"),
-        (2, "2"),
-        (3, "3"),
-        (4, "4"),
-        (5, "5"),
-        (6, "6"),
-        (7, "7"),
-        (8, "8"),
-        (9, "9"),
-        (0, "0"),
-    ];
-    for (i, (digit, label)) in digits.iter().enumerate() {
-        let col = i as i32 % KEY_COLS;
-        let row = i as i32 / KEY_COLS;
+    for (i, key_rect) in layout.iter().enumerate() {
+        let (action, label) = match key_rect.key {
+            reader_core::Key::Digit(0) => (KeyAction::Digit(0), "0"),
+            reader_core::Key::Digit(1) => (KeyAction::Digit(1), "1"),
+            reader_core::Key::Digit(2) => (KeyAction::Digit(2), "2"),
+            reader_core::Key::Digit(3) => (KeyAction::Digit(3), "3"),
+            reader_core::Key::Digit(4) => (KeyAction::Digit(4), "4"),
+            reader_core::Key::Digit(5) => (KeyAction::Digit(5), "5"),
+            reader_core::Key::Digit(6) => (KeyAction::Digit(6), "6"),
+            reader_core::Key::Digit(7) => (KeyAction::Digit(7), "7"),
+            reader_core::Key::Digit(8) => (KeyAction::Digit(8), "8"),
+            reader_core::Key::Digit(_) => (KeyAction::Digit(9), "9"),
+            reader_core::Key::Cancel => (KeyAction::Cancel, "取消"),
+            reader_core::Key::Backspace => (KeyAction::Backspace, "退格"),
+            reader_core::Key::Confirm => (KeyAction::Confirm, "确认跳章"),
+        };
         keys[i] = KeyRect {
-            x: KEYPAD_X + col * (KEY_W + KEY_GAP),
-            y: KEYPAD_Y + row * (KEY_H + KEY_GAP),
-            w: KEY_W,
-            h: KEY_H,
-            action: KeyAction::Digit(*digit),
+            x: i32::from(key_rect.rect.x),
+            y: i32::from(key_rect.rect.y),
+            w: i32::from(key_rect.rect.w),
+            h: i32::from(key_rect.rect.h),
+            action,
             label,
         };
     }
-    let fn_y = KEYPAD_Y + 2 * (KEY_H + KEY_GAP);
-    keys[10] = KeyRect {
-        x: KEYPAD_X,
-        y: fn_y,
-        w: KEY_W,
-        h: KEY_H,
-        action: KeyAction::Backspace,
-        label: "退格",
-    };
-    keys[11] = KeyRect {
-        x: KEYPAD_X + (KEY_W + KEY_GAP),
-        y: fn_y,
-        w: KEY_W * 2 + KEY_GAP,
-        h: KEY_H,
-        action: KeyAction::Cancel,
-        label: "取消",
-    };
-    keys[12] = KeyRect {
-        x: KEYPAD_X + 3 * (KEY_W + KEY_GAP),
-        y: fn_y,
-        w: KEY_W * 2 + KEY_GAP,
-        h: KEY_H,
-        action: KeyAction::Confirm,
-        label: "确认",
-    };
     keys
 }
 
-/// Hit-test a tap against the keypad; `None` = gap / outside.
-/// Consumed by touch handling once reader-core input logic lands.
+/// Hit-test a tap against the jump keypad; `None` = gap / outside.
 #[allow(dead_code)]
 pub fn key_at(x: i32, y: i32) -> Option<KeyAction> {
     key_rects()
@@ -429,12 +415,12 @@ pub fn key_at(x: i32, y: i32) -> Option<KeyAction> {
         .map(|k| k.action)
 }
 
-/// Draw the numeric keypad (placeholder rendering; see module note).
+/// Draw the jump keypad (standard phone layout + confirm bar).
 pub fn draw_keypad(fb: &mut Framebuffer, renderer: &TextRenderer) {
     draw_keypad_keys(fb, renderer, &key_rects(), false);
 }
 
-/// Draw an arbitrary key set sharing the catalog keypad geometry.
+/// Draw an arbitrary key set (jump keypad / lock PIN keypad).
 /// `disabled` greys every key out (lock-screen cooldown: taps ignored
 /// until the countdown ends, docs/ui.md「锁屏冷却」).
 pub fn draw_keypad_keys(
@@ -453,11 +439,11 @@ pub fn draw_keypad_keys(
             (fb.theme.nav_bg, fb.theme.muted, px)
         } else {
             match key.action {
-                KeyAction::Digit(_) => (fb.theme.surface, fb.theme.ink, 20.0),
+                KeyAction::Digit(_) => (fb.theme.surface, fb.theme.ink, 24.0),
                 KeyAction::Backspace | KeyAction::Cancel | KeyAction::Clear => {
-                    (fb.theme.nav_bg, fb.theme.ink, 16.0)
+                    (fb.theme.nav_bg, fb.theme.ink, 17.0)
                 }
-                KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 16.0),
+                KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 17.0),
             }
         };
         fb.fill_rect(key.x, key.y, key.w, key.h, bg);
@@ -474,115 +460,127 @@ pub fn draw_keypad_keys(
     }
 }
 
-/// Catalog screen in jump mode: input box (48px), three chapter rows
-/// (56px each, current highlighted), numeric keypad, bottom nav.
-/// `chapters` are `(number, title)` placeholder rows around the
-/// current chapter; `input` is the digits typed so far.
-pub fn render_catalog_jump(
+/// Catalog list state (mirrors firmware): action row
+/// （跳章输入/返回阅读/返回书架）, hint line, five chapter
+/// rows (56px, current highlighted), prev/next page buttons.
+/// `chapters` are `(number, title)` rows for this page.
+pub fn render_catalog_list(
     fb: &mut Framebuffer,
     renderer: &TextRenderer,
     book_title: &str,
-    input: &str,
     total_chapters: usize,
     chapters: &[(usize, &str)],
     current_chapter: usize,
 ) {
     fb.clear(fb.theme.bg);
     draw_top_bar(fb, renderer, &format!("目录 · {book_title}"));
-
-    // Jump input box: 跳到第 [128] 章        共 256 章
-    let input_y = TOP_BAR_H + 4;
-    fb.fill_rect(
-        MARGIN as i32,
-        input_y,
-        WIDTH as i32 - 16,
-        MIN_TAP_H,
-        fb.theme.surface,
-    );
-    fb.stroke_rect(
-        MARGIN as i32,
-        input_y,
-        WIDTH as i32 - 16,
-        MIN_TAP_H,
-        fb.theme.border,
-    );
-    let baseline = input_y as f32 + 32.0;
-    let mut pen = renderer.draw_text(fb, "跳到第 ", MARGIN + 14.0, baseline, 15.0, fb.theme.ink);
-    pen = renderer.draw_text(fb, input, pen, baseline + 3.0, 24.0, fb.theme.accent);
-    renderer.draw_text(fb, " 章", pen, baseline, 15.0, fb.theme.ink);
-    let total = format!("共 {total_chapters} 章");
-    let tw = renderer.text_width(&total, 13.0);
-    renderer.draw_text(
-        fb,
-        &total,
-        WIDTH as f32 - MARGIN - 14.0 - tw,
-        baseline,
-        13.0,
-        fb.theme.muted,
-    );
-
-    // Chapter rows around the current chapter.
-    let list_y = input_y + MIN_TAP_H + 4;
-    for (i, (number, title)) in chapters.iter().take(3).enumerate() {
-        let y = list_y + i as i32 * LIST_ROW_H;
-        if *number == current_chapter {
-            fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, fb.theme.highlight);
-        }
-        let row_baseline = y as f32 + 35.0;
-        renderer.draw_text(
+    for (index, label) in ["跳章输入", "返回阅读", "返回书架"].iter().enumerate() {
+        draw_big_button(
             fb,
-            &format!("第{number}章"),
-            MARGIN + 6.0,
-            row_baseline,
-            13.0,
-            fb.theme.muted,
+            renderer,
+            CoreRect::new(6 + index as u16 * 106, 36, 100, 56),
+            label,
+            index == 0,
         );
-        renderer.draw_text(fb, title, MARGIN + 68.0, row_baseline, 16.0, fb.theme.ink);
-        if *number == current_chapter {
+    }
+    let hint = format!("本地 {total_chapters} 章 · 当前第 {current_chapter} 章 · 点行跳章");
+    draw_centered(fb, renderer, &hint, 110.0, 13.0, fb.theme.muted);
+    for (i, (number, title)) in chapters.iter().take(5).enumerate() {
+        let y = 118 + i as i32 * (LIST_ROW_H + 6);
+        let current = *number == current_chapter;
+        fb.fill_rect(
+            8,
+            y,
+            WIDTH as i32 - 16,
+            LIST_ROW_H,
+            if current {
+                fb.theme.highlight
+            } else {
+                fb.theme.surface
+            },
+        );
+        fb.stroke_rect(
+            8,
+            y,
+            WIDTH as i32 - 16,
+            LIST_ROW_H,
+            if current {
+                fb.theme.accent
+            } else {
+                fb.theme.border
+            },
+        );
+        let row_title = format!("第{number}章 {title}");
+        renderer.draw_text(fb, &row_title, 22.0, y as f32 + 36.0, 16.0, fb.theme.ink);
+        if current {
             let tag = "当前";
-            let tw = renderer.text_width(tag, 11.0);
-            let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
+            let tw = renderer.text_width(tag, 12.0);
+            let tag_x = WIDTH as i32 - 18 - tw as i32 - 16;
             fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, fb.theme.accent);
             renderer.draw_text(
                 fb,
                 tag,
                 tag_x as f32 + 8.0,
                 y as f32 + 32.0,
-                11.0,
+                12.0,
                 fb.theme.on_accent,
             );
         }
-        fb.hline(0, y + LIST_ROW_H - 1, WIDTH as i32, fb.theme.border);
     }
-
-    draw_keypad(fb, renderer);
-
-    draw_bottom_nav(
+    draw_big_button(
         fb,
         renderer,
-        &[
-            NavCell {
-                label: "主屏",
-                active: false,
-            },
-            NavCell {
-                label: "书架",
-                active: false,
-            },
-            NavCell {
-                label: "目录",
-                active: true,
-            },
-            NavCell {
-                label: "阅读",
-                active: false,
-            },
-            NavCell {
-                label: "设置",
-                active: false,
-            },
-        ],
+        CoreRect::new(8, 428, 148, MIN_TAP_H as u16),
+        "上一页",
+        false,
     );
+    draw_big_button(
+        fb,
+        renderer,
+        CoreRect::new(164, 428, 148, MIN_TAP_H as u16),
+        "下一页",
+        false,
+    );
+}
+
+/// Catalog jump state (mirrors firmware): input box (56px),
+/// hint line, standard phone keypad + confirm bar. `input`
+/// is the digits typed so far; out-of-range confirms are
+/// rejected by reader-core NumInput with the buffer kept.
+pub fn render_catalog_jump(
+    fb: &mut Framebuffer,
+    renderer: &TextRenderer,
+    book_title: &str,
+    input: &str,
+    total_chapters: usize,
+    _chapters: &[(usize, &str)],
+    current_chapter: usize,
+) {
+    fb.clear(fb.theme.bg);
+    draw_top_bar(fb, renderer, &format!("目录 · {book_title}"));
+
+    // Jump input box: 跳到第 [128] 章        本地共 256 章
+    let input_y = 36;
+    fb.fill_rect(8, input_y, WIDTH as i32 - 16, 56, fb.theme.surface);
+    fb.stroke_rect(8, input_y, WIDTH as i32 - 16, 56, fb.theme.border);
+    let baseline = input_y as f32 + 37.0;
+    let mut pen = renderer.draw_text(fb, "跳到第 ", 22.0, baseline, 16.0, fb.theme.ink);
+    pen = renderer.draw_text(fb, input, pen, baseline + 3.0, 24.0, fb.theme.accent);
+    renderer.draw_text(fb, " 章", pen, baseline, 16.0, fb.theme.ink);
+    let total = format!("本地共 {total_chapters} 章");
+    let tw = renderer.text_width(&total, 13.0);
+    renderer.draw_text(
+        fb,
+        &total,
+        WIDTH as f32 - 22.0 - tw,
+        baseline,
+        13.0,
+        fb.theme.muted,
+    );
+    let hint = format!("当前第 {current_chapter} 章 · 未下载章不能跳 · 取消回目录列表");
+    draw_centered(fb, renderer, &hint, 116.0, 13.0, fb.theme.muted);
+
+    draw_keypad(fb, renderer);
 }
 
 // ---- Lock screen (4-digit PIN) ----------------------------------------
@@ -1590,7 +1588,7 @@ mod tests {
             assert!(key.h >= MIN_TAP_H, "key {:?} too short", key.action);
             assert!(key.w >= MIN_TAP_H, "key {:?} too narrow", key.action);
             assert!(key.x >= 0 && key.x + key.w <= WIDTH as i32);
-            assert!(key.y + key.h <= HEIGHT as i32 - BOTTOM_NAV_H);
+            assert!(key.y + key.h <= HEIGHT as i32);
         }
     }
 
@@ -1611,22 +1609,77 @@ mod tests {
     }
 
     #[test]
-    fn keypad_hit_testing() {
-        // Center of "1", center of 确认, and a gap between keys.
+    fn catalog_keypad_is_standard_phone_layout() {
+        // 3 cols x 4 rows: 1 2 3 / 4 5 6 / 7 8 9 / 取消 0 退格,
+        // 0 bottom-center, then a full-width 确认跳章 bar.
+        let keys = key_rects();
+        let labels: Vec<&str> = keys.iter().map(|k| k.label).collect();
         assert_eq!(
-            key_at(KEYPAD_X + KEY_W / 2, KEYPAD_Y + KEY_H / 2),
+            labels,
+            [
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "7",
+                "8",
+                "9",
+                "取消",
+                "0",
+                "退格",
+                "确认跳章"
+            ]
+        );
+        for row in 0..4 {
+            let y = keys[row * 3].y;
+            assert!(keys[row * 3..row * 3 + 3].iter().all(|k| k.y == y));
+            assert!(keys[row * 3].x < keys[row * 3 + 1].x);
+            assert!(keys[row * 3 + 1].x < keys[row * 3 + 2].x);
+        }
+        let zero = keys[10];
+        assert_eq!(zero.action, KeyAction::Digit(0));
+        assert_eq!(zero.x + zero.w / 2, WIDTH as i32 / 2, "0 居中");
+        let confirm = keys[12];
+        assert_eq!(confirm.action, KeyAction::Confirm);
+        assert_eq!((confirm.x, confirm.w), (KEYPAD_X, KEYPAD_W));
+        assert!(confirm.y > zero.y + zero.h);
+        // Hit testing: center of "1", center of 确认跳章, gap misses.
+        let one = keys[0];
+        assert_eq!(
+            key_at(one.x + one.w / 2, one.y + one.h / 2),
             Some(KeyAction::Digit(1))
         );
-        let confirm = key_rects()[12];
         assert_eq!(
             key_at(confirm.x + confirm.w / 2, confirm.y + confirm.h / 2),
             Some(KeyAction::Confirm)
         );
-        assert_eq!(
-            key_at(KEYPAD_X + KEY_W + KEY_GAP / 2, KEYPAD_Y + KEY_H / 2),
-            None
-        );
+        assert_eq!(key_at(one.x + one.w + KEY_GAP / 2, one.y + one.h / 2), None);
         assert_eq!(key_at(0, 0), None);
+        // Both catalog states render without panic.
+        let renderer = TextRenderer::PlaceholderBoxes;
+        let mut fb = Framebuffer::new(crate::fb::PAPER);
+        render_catalog_list(
+            &mut fb,
+            &renderer,
+            "山外山",
+            256,
+            crate::sample::CATALOG_ROWS,
+            128,
+        );
+        assert!(fb.pixels.iter().any(|&px| px != fb.theme.bg));
+        let mut fb = Framebuffer::new(crate::fb::PAPER);
+        render_catalog_jump(
+            &mut fb,
+            &renderer,
+            "山外山",
+            "128",
+            256,
+            crate::sample::CATALOG_ROWS,
+            128,
+        );
+        assert!(fb.pixels.iter().any(|&px| px != fb.theme.bg));
     }
 
     #[test]
