@@ -117,7 +117,7 @@ pub use pinyin::{
 };
 pub use reading::{
     reading_layout, split_chapter_text, DownloadChoice, DownloadPrompt, PageTurn, ReadingSession,
-    Resume,
+    Resume, READING_FOOTER_BASELINE_PX, READING_LAST_BASELINE_MAX_PX,
 };
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,

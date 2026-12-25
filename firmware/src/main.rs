@@ -933,10 +933,17 @@ fn render_screen(
             sync_service.update_failed(),
         ),
         Screen::Settings => {
-            let wifi_label = wifi_service
-                .and_then(|service| service.flow().connected_ssid())
-                .map(|ssid| format!("已连接 {ssid}"))
-                .unwrap_or_else(|| "未连接".to_string());
+            // 服务不存在（QEMU 无射频/事件循环初始化失败）
+            // 与「未连接」分开写：行上先明示不可用，点按
+            // 再出横幅说明，不让用户以为只是没连上。
+            let wifi_label = match wifi_service {
+                None => "Wi-Fi 不可用".to_string(),
+                Some(service) => service
+                    .flow()
+                    .connected_ssid()
+                    .map(|ssid| format!("已连接 {ssid}"))
+                    .unwrap_or_else(|| "未连接".to_string()),
+            };
             display.render_settings(
                 pin_setting_label(device_settings),
                 wake_setting_label(device_settings),
@@ -945,6 +952,7 @@ fn render_screen(
                 wifi_service.and_then(|service| service.server_address()),
                 &sync_service.state().message(),
                 device_settings.packed.dark_mode,
+                ui_state.settings_notice.as_deref(),
             );
         }
         Screen::PinManage => display.render_pin_manage(),
@@ -965,9 +973,10 @@ fn render_screen(
                 None,
                 &sync_service.state().message(),
                 device_settings.packed.dark_mode,
+                ui_state.settings_notice.as_deref(),
             ),
         },
-        Screen::Sync => display.render_sync(sync_service.state()),
+        Screen::Sync => display.render_sync(sync_service.state(), sync_service.notice()),
         Screen::ServerKeyboard { .. } => match wifi_service.and_then(|s| s.server_keyboard()) {
             Some(keyboard) => display.render_keyboard(
                 "同步服务器",
@@ -1200,6 +1209,9 @@ fn handle_settings_tap(
     nav: &mut Nav,
     ui_state: &mut UiState,
 ) -> Screen {
+    // 上一轮反馈横幅先清：本次点按若再不可用会重新设，
+    // 其它动作则恢复完整设置页（含被横幅盖住的末行）。
+    ui_state.settings_notice = None;
     // 底部双键：深色模式切换 / 返回书架（Nav 的 Settings
     // Back 回到打开设置处，即书架）。
     if ui::settings_bottom_rect(0).contains(x, y) {
@@ -1262,6 +1274,7 @@ fn handle_settings_tap(
                 Screen::Wifi
             } else {
                 log::warn!("settings: wifi unavailable (event loop init failed)");
+                ui_state.settings_notice = Some(String::from("Wi-Fi 不可用，无法打开 Wi-Fi 设置"));
                 Screen::Settings
             }
         }
@@ -1295,6 +1308,9 @@ fn handle_settings_tap(
                     return_to: KbReturn::Settings,
                 }
             } else {
+                log::warn!("settings: server keyboard unavailable (wifi service down)");
+                ui_state.settings_notice =
+                    Some(String::from("Wi-Fi 服务不可用，无法设置服务器地址"));
                 Screen::Settings
             }
         }
@@ -1303,6 +1319,7 @@ fn handle_settings_tap(
                 "settings: open sync screen (state={}, no auto network)",
                 sync_service.state().message()
             );
+            sync_service.clear_notice();
             Screen::Sync
         }
         // 行外区域不返回：出口是底部「返回书架」大按钮，
@@ -1389,7 +1406,11 @@ fn handle_sync_tap(
                     return_to: KbReturn::Sync,
                 }
             }
-            None => Screen::Sync,
+            None => {
+                log::warn!("sync: server keyboard unavailable (wifi service down)");
+                sync_service.set_notice("Wi-Fi 服务不可用，无法设置服务器地址");
+                Screen::Sync
+            }
         },
         ui::SyncTap::Back => Screen::Settings,
     }
@@ -1407,6 +1428,9 @@ struct UiState {
     pin_setup: Option<PinSetup>,
     pin_setup_error: Option<String>,
     shelf_page: usize,
+    /// 设置页点按反馈横幅（Wi-Fi/服务器不可用等）：
+    /// 下一次设置点按先清掉再执行，不长期挡行。
+    settings_notice: Option<String>,
     shelf_notice: Option<String>,
     results_page: usize,
     results_notice: Option<String>,
@@ -1425,6 +1449,7 @@ impl Default for UiState {
             pin_setup: None,
             pin_setup_error: None,
             shelf_page: 0,
+            settings_notice: None,
             shelf_notice: None,
             results_page: 0,
             results_notice: None,
