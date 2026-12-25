@@ -37,6 +37,9 @@
 //!
 //! 本地书架「一键更新」是另一台独立状态机：逐本查目录
 //! （检测远程章数）→ 分批下载本地缺失的尾部章节 → 下一本。
+//! 每本书单次更新最多下载 [`MAX_CHAPTERS_PER_UPDATE`]
+//! 章（Maicy 2026-12-26 定：别全下整本书，100 章够看；
+//! 再点一次更新继续下下一段）。
 //! 下载走批量接口 `GET /api/v1/chapters/batch`，每批至多
 //! [`crate::CHAPTER_BATCH_SIZE`] 章；单章接口只作回退：
 //! 整批失败（传输/业务/形状错误）时本批各章逐章单拉，
@@ -69,6 +72,10 @@ use crate::progress::{resolve_progress, ConflictDecision, LocalProgress, RemoteP
 
 /// 同步屏按钮数：开始同步 / 服务器地址 / 同步 Token / 返回。
 pub const SYNC_BUTTON_COUNT: usize = 4;
+
+/// 一键更新每本书单次最多下载章数（Maicy 2026-12-26）：
+/// 长篇整本上千章不全下，100 章够看，再点更新续下。
+pub const MAX_CHAPTERS_PER_UPDATE: usize = 100;
 
 /// 同步状态横幅区域（大横幅一眼可见状态，docs/ui.md 口径：
 /// 关键状态放大、不堆小字）。
@@ -999,13 +1006,15 @@ impl UpdateFlow {
                     let (book_id, title, pending_count) = {
                         let work = &mut self.books[self.current];
                         work.remote_latest = Some(remote_latest);
-                        // 待下载 = 目录序号 >= 本地已有章数的尾部；
+                        // 待下载 = 目录序号 >= 本地已有章数的尾部，
+                        // 单次最多 MAX_CHAPTERS_PER_UPDATE 章；
                         // 本地比远程还多（远程缩水）时为空，不删本地。
                         work.pending = directory
                             .iter()
                             .enumerate()
                             .filter(|(_, meta)| meta.index >= work.book.local_latest_chapter)
                             .map(|(pos, _)| pos)
+                            .take(MAX_CHAPTERS_PER_UPDATE)
                             .collect();
                         work.directory = directory;
                         work.next_pending = 0;
@@ -1822,6 +1831,51 @@ mod tests {
             UpdateState::Done(summary) => {
                 assert_eq!(summary.chapters_downloaded, 45);
                 assert_eq!(summary.per_book[0].downloaded_chapters.len(), 45);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_caps_download_at_100_chapters_per_book() {
+        // 远程 1496 章、本地 0 章：单次只下前 100 章，
+        // Checked.pending 与交付章数都封顶 100，再点更新续下。
+        let mut flow = update_flow();
+        flow.start(vec![local_book("111", "长篇", 0)]);
+        let mut step = flow.on_response(200, &directory_body(1496, 9001));
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checked {
+                remote_latest: 1496,
+                pending: 100,
+                ..
+            }
+        ));
+        let mut delivered = 0usize;
+        loop {
+            let url = http_url(&step);
+            let ids: Vec<u32> = url
+                .split("item_ids=")
+                .nth(1)
+                .expect("batch url")
+                .split('&')
+                .next()
+                .expect("item_ids value")
+                .split(',')
+                .map(|s| s.parse().expect("numeric item id"))
+                .collect();
+            step = flow.on_response(200, &batch_body(&ids));
+            delivered += ready_indices(&step).len();
+            if matches!(flow.state(), UpdateState::Done(_)) {
+                break;
+            }
+        }
+        assert_eq!(delivered, MAX_CHAPTERS_PER_UPDATE);
+        match flow.state() {
+            UpdateState::Done(summary) => {
+                assert_eq!(summary.chapters_downloaded, 100);
+                assert_eq!(summary.per_book[0].downloaded_chapters.len(), 100);
+                assert_eq!(summary.per_book[0].downloaded_chapters[99], 99);
             }
             other => panic!("expected Done, got {other:?}"),
         }

@@ -747,28 +747,34 @@ impl SyncService {
                 progress,
             );
             std::thread::sleep(Duration::from_millis(600));
-            // mock 演示每本最多下 3 章（新加入的书远程
-            // 章数可达数百，真下完演示要等几分钟）。
-            let pending = remote.saturating_sub(*local).min(3);
+            // 与真机口径一致：每本单次最多下 100 章
+            // （MAX_CHAPTERS_PER_UPDATE），mock 进度按
+            // 每 10 章一报快进演示，不逐章等。
+            let pending = remote
+                .saturating_sub(*local)
+                .min(sync_client::MAX_CHAPTERS_PER_UPDATE as u32);
             if pending > 0 {
                 updated_books += 1;
             }
-            for i in 0..pending {
-                downloaded += 1;
+            let mut done = 0u32;
+            while done < pending {
+                let prev = done;
+                done = (done + 10).min(pending);
+                downloaded += (done - prev) as usize;
                 self.set_update(
                     "更新中（mock）",
                     &format!(
                         "《{}》第 {} / {} 章（本次 {}/{}）",
                         title,
-                        local + i + 1,
+                        local + done,
                         remote,
-                        i + 1,
+                        done,
                         pending
                     ),
                     false,
                     progress,
                 );
-                std::thread::sleep(Duration::from_millis(700));
+                std::thread::sleep(Duration::from_millis(250));
             }
             // mock 推进 RAM 书架章数，书架屏能看到变化。
             let book_id = self.shelf.books()[pos].book_id.clone();
@@ -1044,12 +1050,14 @@ fn mock_shelf() -> Shelf {
 #[cfg(feature = "qemu")]
 fn mock_search_hits() -> Vec<SearchHit> {
     vec![
+        // 首条与 2026-12-26 真实联调搜索「十日终焉」数据一致，
+        // 供 QEMU 端到端演示搜索→加书架→阅读；正文仍 mock。
         SearchHit {
-            book_id: String::from("444"),
-            title: String::from("临江城风物（mock）"),
-            author: Some(String::from("顾临江")),
-            word_count: Some(2_345_678),
-            chapter_count: Some(320),
+            book_id: String::from("7143038691944959011"),
+            title: String::from("十日终焉"),
+            author: Some(String::from("杀虫队队员")),
+            word_count: Some(3_201_288),
+            chapter_count: Some(1496),
         },
         SearchHit {
             book_id: String::from("555"),
@@ -1078,6 +1086,9 @@ fn mock_chapter_text(book_id: &str, chapter_index: u32) -> Option<String> {
     let (book, local) = match book_id {
         "111" => ("山外山", 10),
         "222" => ("雾桥夜话集", 5),
+        // 搜索加入的演示书：mock 备 3 章正文（非真实正文），
+        // 让加书架后能直接进阅读页演示翻页。
+        "7143038691944959011" => ("十日终焉", 3),
         _ => return None,
     };
     if chapter_index >= local {

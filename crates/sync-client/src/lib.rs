@@ -77,6 +77,7 @@ pub use cache::{CachedChapter, OfflineCache, DEFAULT_CHAPTER_CACHE_BYTES};
 pub use flow::{
     sync_back_button_rect, sync_button_rect, sync_status_banner_rect, BookUpdateResult, SyncAction,
     SyncFlow, SyncStage, SyncState, SyncSummary, UpdateAction, UpdateEvent, UpdateFlow,
-    UpdatePhase, UpdateState, UpdateStep, UpdateSummary, SYNC_BUTTON_COUNT,
+    UpdatePhase, UpdateState, UpdateStep, UpdateSummary, MAX_CHAPTERS_PER_UPDATE,
+    SYNC_BUTTON_COUNT,
 };
 pub use progress::{resolve_progress, ConflictDecision, LocalProgress, RemoteProgress};
