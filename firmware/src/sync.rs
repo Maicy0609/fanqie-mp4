@@ -236,7 +236,7 @@ impl SyncService {
             return;
         };
         // 账号书架 → 本地书架：新书加入、已有书补书名/
-        // 作者并刷新远程章数，不动本地下载进度、不删本地
+        // 作者并刷新远端章数，不动本地下载进度、不删本地
         // 独有书；有变化就回写 TF 索引，补齐的书名由此
         // 持久化（无卡时 persist_shelf 画面明示未落盘）。
         let stats = merge_shelf_into_local(&mut self.shelf, &summary.shelf);
@@ -636,7 +636,7 @@ impl SyncService {
         );
     }
 
-    /// UpdateEvent 落到本地书架：检测结果回写远程章数
+    /// UpdateEvent 落到本地书架：检测结果回写远端章数
     /// 并及时落盘索引（下载中途断电也不丢检测结果）。
     #[cfg(not(feature = "qemu"))]
     fn apply_update_event(&mut self, event: &UpdateEvent) {
@@ -986,7 +986,7 @@ fn describe_update_event(event: &UpdateEvent) -> (String, String) {
             ..
         } => (
             String::from("更新中…"),
-            format!("《{title}》远程共 {remote_latest} 章，待下载 {pending} 章"),
+            format!("《{title}》远端共 {remote_latest} 章，待下载 {pending} 章"),
         ),
         UpdateEvent::ChapterProgress {
             title,

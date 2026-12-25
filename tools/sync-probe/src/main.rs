@@ -499,7 +499,7 @@ fn run_shelf_titles(cfg: &SyncConfig) -> i32 {
     );
     for book in parsed.shelf.books().iter().take(5) {
         println!(
-            "[shelf-titles]   索引样例 book_id={} 书名={} 作者={} 远程章数={}",
+            "[shelf-titles]   索引样例 book_id={} 书名={} 作者={} 远端章数={}",
             book.book_id,
             book.display_title(),
             book.author.as_deref().unwrap_or("--"),

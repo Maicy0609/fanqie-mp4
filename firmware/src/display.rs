@@ -1350,7 +1350,7 @@ impl Display {
     }
 
     /// 本地书架屏：操作行（搜索/更新/阅读/设置/主屏）+
-    /// 提示行 + 书列表（书名/作者/本地章数/远程章数，
+    /// 提示行 + 书列表（书名/作者/本地章数/远端章数，
     /// 行高 64px）+ 翻页行。几何在 ui 模块与命中共用。
     pub fn render_shelf(
         &mut self,
@@ -1407,7 +1407,7 @@ impl Display {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "--".to_string());
             let detail = format!(
-                "{} · 本地 {} 章 / 远程 {} 章",
+                "{} · 本地 {} 章 / 远端 {} 章",
                 book.author.as_deref().unwrap_or("作者待补"),
                 book.local_latest_chapter,
                 remote

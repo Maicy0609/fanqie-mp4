@@ -36,7 +36,7 @@
 //! # 一键更新（[`UpdateFlow`]）
 //!
 //! 本地书架「一键更新」是另一台独立状态机：逐本查目录
-//! （检测远程章数）→ 分批下载本地缺失的尾部章节 → 下一本。
+//! （检测远端章数）→ 分批下载本地缺失的尾部章节 → 下一本。
 //! 每本书单次更新最多下载 [`MAX_CHAPTERS_PER_UPDATE`]
 //! 章（Maicy 2026-12-26 定：别全下整本书，100 章够看；
 //! 再点一次更新继续下下一段）。
@@ -527,7 +527,7 @@ impl SyncFlow {
 /// 一键更新进行到哪一步（失败定位与状态文案用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdatePhase {
-    /// 逐本查目录、检测远程章数。
+    /// 逐本查目录、检测远端章数。
     Checking,
     /// 分批下载本地缺失的尾部章节（缺章回退单拉）。
     Downloading,
@@ -549,7 +549,7 @@ pub struct BookUpdateResult {
     pub title: String,
     /// 开始时本地已有章数（连续计数，见 reader-core shelf）。
     pub local_before: u32,
-    /// 目录检测到的远程总章数；None = 还没检测到这本。
+    /// 目录检测到的远端总章数；None = 还没检测到这本。
     pub remote_latest: Option<u32>,
     /// 本次已下载章节的目录序号（0 起，按下载顺序）。
     /// 失败时已下载的保留在此，retry 不重下。
@@ -601,7 +601,7 @@ pub enum UpdateState {
         /// 正在下载的章目录序号（0 起，批量请求时为本批
         /// 首个未交付章）；检测阶段为 None。
         chapter_index: Option<u32>,
-        /// 本书远程总章数；检测完成前为 None。
+        /// 本书远端总章数；检测完成前为 None。
         chapter_total: Option<u32>,
     },
     Done(UpdateSummary),
@@ -687,7 +687,7 @@ pub enum UpdateEvent {
         author: Option<String>,
         chapter_count: Option<u64>,
     },
-    /// 检测完成：远程共 `remote_latest` 章，待下载 `pending` 章。
+    /// 检测完成：远端共 `remote_latest` 章，待下载 `pending` 章。
     Checked {
         book_id: String,
         title: String,
@@ -1008,7 +1008,7 @@ impl UpdateFlow {
                         work.remote_latest = Some(remote_latest);
                         // 待下载 = 目录序号 >= 本地已有章数的尾部，
                         // 单次最多 MAX_CHAPTERS_PER_UPDATE 章；
-                        // 本地比远程还多（远程缩水）时为空，不删本地。
+                        // 本地比远端还多（远端缩水）时为空，不删本地。
                         work.pending = directory
                             .iter()
                             .enumerate()
@@ -1614,7 +1614,7 @@ mod tests {
         ));
         let step = flow.on_response(200, &directory_with_book_info("111", "剑来", "烽火戏诸侯"));
         // TitleEnriched 先于 Checked，Checked 已用真书名；
-        // 本地 2 章=远程 2 章，无待下载直接 BookDone。
+        // 本地 2 章=远端 2 章，无待下载直接 BookDone。
         assert!(matches!(
             step.events[0],
             UpdateEvent::TitleEnriched { ref title, ref author, .. }
@@ -1713,8 +1713,8 @@ mod tests {
     #[test]
     fn update_checks_then_downloads_tail_per_book() {
         let mut flow = update_flow();
-        // 书一本地 2 章、远程 4 章 → 批量下第 3、4 章；
-        // 书二本地 1 章、远程 1 章 → 无新章节。
+        // 书一本地 2 章、远端 4 章 → 批量下第 3、4 章；
+        // 书二本地 1 章、远端 1 章 → 无新章节。
         let step = flow.start(vec![
             local_book("111", "书一", 2),
             local_book("222", "书二", 1),
@@ -1838,7 +1838,7 @@ mod tests {
 
     #[test]
     fn update_caps_download_at_100_chapters_per_book() {
-        // 远程 1496 章、本地 0 章：单次只下前 100 章，
+        // 远端 1496 章、本地 0 章：单次只下前 100 章，
         // Checked.pending 与交付章数都封顶 100，再点更新续下。
         let mut flow = update_flow();
         flow.start(vec![local_book("111", "长篇", 0)]);

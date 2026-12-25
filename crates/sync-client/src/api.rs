@@ -505,7 +505,7 @@ pub struct ShelfBook {
     pub book_id: String,
     pub title: String,
     pub author: String,
-    /// 远程总章数（书架条目 `serial_count` 或目录补齐时
+    /// 远端总章数（书架条目 `serial_count` 或目录补齐时
     /// 的目录长度）；旧缓存 JSON 无此字段，缺省 None。
     #[serde(default)]
     pub chapter_count: Option<u64>,
@@ -620,9 +620,9 @@ pub struct ShelfMergeStats {
 }
 
 /// 把账号书架（书名已在同步流程中尽量补齐）并入本地
-/// 书架：新书加入（本地已下载章数从 0 起、远程章数以
+/// 书架：新书加入（本地已下载章数从 0 起、远端章数以
 /// 条目章数为准），已有书只补缺失的书名/作者并刷新
-/// 远程章数，**绝不**动本地已下载进度、**绝不**删除
+/// 远端章数，**绝不**动本地已下载进度、**绝不**删除
 /// 本地有而账号书架没有的书（搜索手动加入的书与账号
 /// 书架是并集关系）。调用方在 `changed` 时把本地索引
 /// 写回 TF 卡，补齐的书名由此持久化。
@@ -641,7 +641,7 @@ pub fn merge_shelf_into_local(
                     None,
                     book.chapter_count,
                 );
-                // 章数是会增长的远程事实：以本次条目为准刷新
+                // 章数是会增长的远端事实：以本次条目为准刷新
                 // （fill_missing 只填空缺，刷新在这里做）。
                 if let Some(count) = book.chapter_count {
                     if existing.chapter_count != Some(count) {
@@ -735,7 +735,7 @@ impl SearchHit {
         }
     }
 
-    /// 转成本地书架条目：未下载、远程章数以搜索结果的
+    /// 转成本地书架条目：未下载、远端章数以搜索结果的
     /// chapter_count 为初步值（正式更新前仍会查目录刷新）。
     pub fn to_local_book(&self) -> reader_core::shelf::LocalBook {
         reader_core::shelf::LocalBook {
@@ -1773,7 +1773,7 @@ mod tests {
         assert_eq!(stats.added, 1);
         assert_eq!(stats.titles_filled, 1);
         assert!(stats.changed);
-        // 已知书名不覆盖、已下载进度不动、远程章数刷新。
+        // 已知书名不覆盖、已下载进度不动、远端章数刷新。
         let book = local.get("111").unwrap();
         assert_eq!(book.title, "剑来");
         assert_eq!(book.local_latest_chapter, 5);
@@ -1908,7 +1908,7 @@ mod tests {
         assert_eq!(hits[2].author, None);
         assert_eq!(hits[2].word_count, None);
         assert_eq!(hits[2].chapter_count, None);
-        // 转本地书架：未下载、远程章数取搜索值。
+        // 转本地书架：未下载、远端章数取搜索值。
         let local = hits[0].to_local_book();
         assert_eq!(local.local_latest_chapter, 0);
         assert_eq!(local.remote_latest_chapter, Some(320));
