@@ -34,26 +34,27 @@
 //! it. [`layout_keypad`] turns an area rectangle into per-key rectangles
 //! for drawing and hit-testing ([`key_at`]).
 //!
-//! Touch targets are deliberately big (Maicy's requirement): every key
-//! is at least [`MIN_KEY_HEIGHT_PX`] (48px) tall and the confirm bar at
-//! least [`CONFIRM_HEIGHT_PX`] (56px), *provided the area is tall
-//! enough* — see [`keypad_min_height`]. In a too-short area the keys
-//! shrink proportionally rather than overflowing the area, so callers
-//! should reserve at least the minimum height (on the 320×480 panel,
-//! e.g. `Rect { x: 0, y: 120, w: 320, h: 360 }` gives 68px keys).
+//! Touch targets follow the panel's physical size (Maicy 2026-12-26:
+//! visible area ≈73.4×49mm, 1px≈0.153mm): every key is at least
+//! [`MIN_KEY_HEIGHT_PX`] (44px ≈6.7mm) tall and the confirm bar at
+//! least [`CONFIRM_HEIGHT_PX`] (40px ≈6.1mm), *provided the area is
+//! tall enough* — see [`keypad_min_height`]. In a too-short area the
+//! keys shrink proportionally rather than overflowing the area, so
+//! callers should reserve at least the minimum height (on the 320×480
+//! panel the jump keypad area is 204×240px: 64×44px keys).
 
 use alloc::string::String;
 
 /// Minimum touch-target height for a keypad key, in pixels.
-pub const MIN_KEY_HEIGHT_PX: u16 = 48;
+pub const MIN_KEY_HEIGHT_PX: u16 = 44;
 /// Height of the full-width confirm bar below the 3×4 grid.
-pub const CONFIRM_HEIGHT_PX: u16 = 56;
+pub const CONFIRM_HEIGHT_PX: u16 = 40;
 /// Minimum height for a table-of-contents list row, in pixels. Lives
 /// here (next to the other big-touch-target constants) so the sim and
 /// firmware list rendering share one number.
-pub const LIST_ROW_HEIGHT_PX: u16 = 56;
+pub const LIST_ROW_HEIGHT_PX: u16 = 40;
 /// Default gap between adjacent keys, in pixels.
-pub const DEFAULT_KEY_GAP_PX: u16 = 8;
+pub const DEFAULT_KEY_GAP_PX: u16 = 6;
 /// Default maximum number of digits (5 → up to chapter 99999).
 pub const DEFAULT_MAX_DIGITS: u8 = 5;
 /// Hard cap on digits: 9 digits always fit a `u32`, 10 might not.
@@ -343,7 +344,7 @@ impl KeypadLayout {
 
 /// Minimum area height that keeps every key ≥ [`MIN_KEY_HEIGHT_PX`]
 /// and the confirm bar at [`CONFIRM_HEIGHT_PX`] with `gap_px` spacing:
-/// `4·48 + 56 + 4·gap` (four gaps: three between rows, one above the
+/// `4·44 + 40 + 4·gap` (four gaps: three between rows, one above the
 /// confirm bar).
 pub fn keypad_min_height(gap_px: u16) -> u16 {
     (4 * MIN_KEY_HEIGHT_PX + CONFIRM_HEIGHT_PX).saturating_add(gap_px.saturating_mul(4))
@@ -646,15 +647,15 @@ mod tests {
 
     #[test]
     fn keypad_layout_big_keys_on_panel() {
-        // Keypad occupying the lower 360px of the 320x480 panel
-        // (header/input box above), default 8px gaps.
-        let area = Rect::new(0, 120, 320, 360);
+        // Real jump-keypad area on the 320x480 panel: centred
+        // 204x240px, default 6px gaps → 64x44px keys.
+        let area = Rect::new(58, 104, 204, 240);
         let layout = layout_keypad(area, DEFAULT_KEY_GAP_PX);
         let rects: Vec<KeyRect> = layout.iter().copied().collect();
         assert_eq!(rects.len(), 13);
         for kr in &rects {
             assert!(
-                kr.rect.h >= MIN_KEY_HEIGHT_PX,
+                kr.rect.h >= CONFIRM_HEIGHT_PX,
                 "{:?} key height {} < {MIN_KEY_HEIGHT_PX}",
                 kr.key,
                 kr.rect.h
@@ -665,9 +666,12 @@ mod tests {
         }
         assert_eq!(layout.confirm.key, Key::Confirm);
         assert_eq!(layout.confirm.rect.h, CONFIRM_HEIGHT_PX);
-        assert_eq!(layout.confirm.rect.w, 320);
-        // (360 - 56 - 4*8) / 4 = 68px rows.
-        assert!(layout.keys.iter().all(|kr| kr.rect.h == 68));
+        assert_eq!(layout.confirm.rect.w, 204);
+        // (240 - 40 - 4*6) / 4 = 44px rows, (204 - 2*6) / 3 = 64px cols.
+        assert!(layout
+            .keys
+            .iter()
+            .all(|kr| kr.rect.h == 44 && kr.rect.w == 64));
         // No overlaps, and horizontal neighbours are a full gap apart.
         for i in 0..rects.len() {
             for j in (i + 1)..rects.len() {
@@ -690,10 +694,10 @@ mod tests {
     }
 
     #[test]
-    fn keypad_min_height_guarantees_48px_keys() {
+    fn keypad_min_height_guarantees_44px_keys() {
         let gap = DEFAULT_KEY_GAP_PX;
         let min_h = keypad_min_height(gap);
-        assert_eq!(min_h, 4 * 48 + 56 + 4 * 8);
+        assert_eq!(min_h, 4 * 44 + 40 + 4 * 6);
         let layout = layout_keypad(Rect::new(0, 0, 320, min_h), gap);
         assert!(layout.keys.iter().all(|kr| kr.rect.h >= MIN_KEY_HEIGHT_PX));
         assert_eq!(layout.confirm.rect.h, CONFIRM_HEIGHT_PX);

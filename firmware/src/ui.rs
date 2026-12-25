@@ -11,15 +11,16 @@
 //!   reader-core，固件与桌面模拟器共用同一套绘制层代码路径，
 //!   本模块只放固件侧的几何常量与触摸分区。
 //!
-//! ## 触摸目标尺寸（硬要求）
+//! ## 触摸目标尺寸（按真机物理尺寸，Maicy 2026-12-26）
 //!
-//! Maicy 原话：「别指望我的手指变成 fps 训练器」。
-//! - 所有可点区域高度 **至少 48px**（MIN_TOUCH_TARGET_H）；
-//! - 列表行高 **56px 起**（LIST_ROW_H）；
-//! - 按钮之间留足间距（BUTTON_GAP），相邻热区不贴边，
-//!   宁可一屏少放两行，不做小按钮。
+//! 机器才约 9cm 长，屏可视区约 73.4×49mm（320×480），
+//! 1px ≈ 0.153mm。旧「≥48px」口径作废，新口径：
+//! - 主要点按区高 **40~46px**（≈6.1~7.0mm，MIN_TOUCH_TARGET_H=40）；
+//! - 列表行高 **40px**（双行书架行 44px）；
+//! - 数字键 **64×44px**（≈9.8×6.7mm），按钮高 40px；
+//! - 正文 16px 不变，间距收紧到 6~8px。
 //!
-//! 新增任何可点元素先对照这三条，不达标不许进 UI。
+//! 新增任何可点元素先对照这几条。
 //!
 //! ## 中文文本（特别小心，细则在 reader-core 实现，这里定口径）
 //!
@@ -38,20 +39,19 @@ use crate::board;
 
 // ---- 触摸目标尺寸（硬下限）----
 /// 所有可点区域的最小高度。
-pub const MIN_TOUCH_TARGET_H: u16 = 48;
-/// 列表行高下限（目录/书架）。一屏 480px 扣掉状态栏与底栏后
-/// 约 6 行，接受这个密度，不许压行高塞更多。
-pub const LIST_ROW_H: u16 = 56;
-/// 按钮最小高度（比通用下限再大一档）。
-pub const BUTTON_H: u16 = 56;
+pub const MIN_TOUCH_TARGET_H: u16 = 40;
+/// 列表行高（目录 40px；双行书架行 LIBRARY_ROW_H=44px）。
+pub const LIST_ROW_H: u16 = 40;
+/// 按钮高度（40px ≈6.1mm）。
+pub const BUTTON_H: u16 = 40;
 /// 相邻按钮/热区之间的最小间距。
-pub const BUTTON_GAP: u16 = 12;
+pub const BUTTON_GAP: u16 = 8;
 /// 页面左右边距。
-pub const PAGE_MARGIN: u16 = 16;
-/// 状态栏高度（不可点也按这个留，防误触阅读热区）。
-pub const STATUS_BAR_H: u16 = 48;
+pub const PAGE_MARGIN: u16 = 12;
+/// 状态栏高度。
+pub const STATUS_BAR_H: u16 = 32;
 /// 底部导航栏高度。
-pub const BOTTOM_BAR_H: u16 = 64;
+pub const BOTTOM_BAR_H: u16 = 44;
 
 // ---- 阅读页翻页热区：左右各占屏宽 1/3 ----
 /// 左热区宽度（上一页）：320/3 = 106。
@@ -85,7 +85,7 @@ pub fn classify_reading_tap(x: u16) -> TapZone {
 // 本地口径；远端未下载章不能跳，屏上明示本地/远端章数）。
 // 两态共用一屏状态（main 的 DirectoryState）：
 //   列表态：操作行（跳章输入/返回阅读/返回书架）+ 提示行
-//     + 章节行 5 行（行高 56px，当前章高亮，点行直接跳）
+//     + 章节行 7 行（行高 40px，当前章高亮，点行直接跳）
 //     + 上一页/下一页。章节标题由 main 按本页行号读本地
 //     章节文件首行缓存（不每帧重读文件）。
 //   跳章态：输入框 + 提示/错误行 + 标准电话键盘
@@ -93,17 +93,17 @@ pub fn classify_reading_tap(x: u16) -> TapZone {
 //     + 整宽确认栏。键盘几何与输入状态机全在 reader-core
 //     num_input（layout_keypad / NumInput），这里只定键盘
 //     区域与列表几何，画的和点的是同一套。
-// 为什么分两态：标准电话键盘 4 行（键高 ≥48px）+ 确认栏
+// 为什么分两态：标准电话键盘 4 行（键高 44px）+ 确认栏
 // + 输入框塞进 480px 后，章节列表只剩 2 行不到（旧 sim
 // 5 列×3 行键盘就是为保 3 行列表做的取舍，Maicy 2026-12-26
 // 定数字键盘必须标准电话排布后该取舍作废）；分两态后
-// 列表一页 5 行、键盘键高 65px，两边都不缩水。
+// 列表一页 7 行、键盘键 64×44px。
 
 /// 目录一页章节行数。
-pub const DIRECTORY_PAGE_ROWS: usize = 5;
-/// 目录章节行高（= LIST_ROW_H 下限）。
+pub const DIRECTORY_PAGE_ROWS: usize = 7;
+/// 目录章节行高（= LIST_ROW_H）。
 pub const DIRECTORY_ROW_H: u16 = LIST_ROW_H;
-const DIRECTORY_ROWS_Y0: u16 = 118;
+const DIRECTORY_ROWS_Y0: u16 = 92;
 const DIRECTORY_ROW_STRIDE: u16 = DIRECTORY_ROW_H + 6;
 
 /// 目录屏两态。
@@ -126,7 +126,7 @@ pub struct DirectoryRow {
 
 /// 列表态操作行按钮：0=跳章输入，1=返回阅读，2=返回书架。
 pub fn directory_action_rect(index: usize) -> Rect {
-    Rect::new(6 + index as u16 * 106, 36, 100, BUTTON_H)
+    Rect::new(6 + index as u16 * 106, 32, 100, BUTTON_H)
 }
 
 /// 列表态第 `visible` 章节行区域（整宽留 8px 边距）。
@@ -139,9 +139,9 @@ pub fn directory_row_rect(visible: usize) -> Rect {
     )
 }
 
-/// 列表态翻页按钮：0=上一页，1=下一页（高 48px 贴底）。
+/// 列表态翻页按钮：0=上一页，1=下一页（高 40px）。
 pub fn directory_page_button_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 428, 148, MIN_TOUCH_TARGET_H)
+    Rect::new(8 + index as u16 * 156, 416, 148, MIN_TOUCH_TARGET_H)
 }
 
 /// 列表态一次点按的语义，main 按此分发。
@@ -185,20 +185,21 @@ pub fn directory_list_tap_at(x: u16, y: u16, visible_count: usize) -> Option<Dir
 
 /// 跳章态输入框（跳到第 [__] 章 · 本地共 N 章）。
 pub fn directory_input_rect() -> Rect {
-    Rect::new(8, 36, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(8, 32, board::LCD_WIDTH - 16, BUTTON_H)
 }
 
 /// 跳章态数字键盘区域：reader-core layout_keypad 在此
-/// 区域内排 3×4 标准电话键盘 + 整宽确认栏（键高 65px、
-/// 确认栏 56px，均在硬指标之上）。
+/// 区域内排 3×4 标准电话键盘 + 确认栏。区域居中收窄到
+/// 204px 宽，键 64×44px（≈9.8×6.7mm）、确认栏 40px、
+/// 间距 6px，总高 4×44+40+4×6=240px。
 pub fn directory_keypad_area() -> Rect {
-    Rect::new(8, 124, board::LCD_WIDTH - 16, 348)
+    Rect::new(58, 104, 204, 240)
 }
 
 /// 跳章态键盘命中（几何与 reader-core 绘制同源，
 /// 键间间距不命中）。
 pub fn directory_jump_key_at(x: u16, y: u16) -> Option<reader_core::Key> {
-    let layout = reader_core::layout_keypad(directory_keypad_area(), 8);
+    let layout = reader_core::layout_keypad(directory_keypad_area(), 6);
     reader_core::num_input::key_at(&layout, x, y)
 }
 
@@ -234,8 +235,8 @@ pub const BODY_LINE_HEIGHT_MIN: u16 = 28;
 //
 // 标准电话键盘排布（Maicy 定）：3 列 × 4 行，
 //   1 2 3 / 4 5 6 / 7 8 9 / 清空（或取消） 0 退格
-// 每键 88×50px、间距 8px、起始 (20, 228)，键盘区高
-// 4×50+3×8=224px，底边 452，底部小字在 470 基线。
+// 每键 64×44px、间距 6px、起始 (58, 236)，键盘区高
+// 4×44+3×6=194px，底边 430，底部小字在 462 基线。
 // 输满四位自动校验（reader-core PinGate/PinSetup 口径），
 // 不设确认键。冷却阶梯 1→5→10 分钟封顶、错误计数与
 // 剩余冷却存 NVS 的判定全在 reader-core pin，这里不复制常量。
@@ -246,15 +247,15 @@ pub const PIN_LEN: usize = reader_core::pin::PIN_LEN;
 /// （见 settings 模块口径）。
 pub const PIN_SHAKE_AMPLITUDE_PX: i32 = 8;
 
-pub const PIN_KEY_W: u16 = 88;
-pub const PIN_KEY_H: u16 = 50;
-pub const PIN_KEY_GAP: u16 = 8;
-pub const PIN_KEYPAD_X: u16 = 20;
-pub const PIN_KEYPAD_Y: u16 = 228;
+pub const PIN_KEY_W: u16 = 64;
+pub const PIN_KEY_H: u16 = 44;
+pub const PIN_KEY_GAP: u16 = 6;
+pub const PIN_KEYPAD_X: u16 = 58;
+pub const PIN_KEYPAD_Y: u16 = 236;
 /// PIN 圆点中心 y（键盘上方状态行之上）。
-pub const PIN_DOTS_Y: i32 = 188;
-pub const PIN_DOT_R: i32 = 9;
-pub const PIN_DOT_GAP: i32 = 36;
+pub const PIN_DOTS_Y: i32 = 176;
+pub const PIN_DOT_R: i32 = 7;
+pub const PIN_DOT_GAP: i32 = 30;
 
 /// PIN 键盘一个键：语义（reader-core Key）+ 键面 + 区域。
 #[derive(Debug, Clone, Copy)]
@@ -316,8 +317,8 @@ pub fn pin_key_at(middle_label: &'static str, x: u16, y: u16) -> Option<reader_c
 
 // ---- 主屏应用网格 / 占位页 / PIN 管理页 ----
 //
-// 网格几何与注册表在 reader-core nav（home_grid_area 16,96 起、
-// 136×136 格、间距 16），绘制与命中共用 layout_app_grid，
+// 网格几何与注册表在 reader-core nav（home_grid_area 50,104 起、
+// 104×104 格、间距 12），绘制与命中共用 layout_app_grid，
 // 这里只做一层转发，免得 main/display 各算一遍。
 
 /// 主屏点按命中哪个 app（格间间距返回 None）。
@@ -329,22 +330,22 @@ pub fn home_app_at(x: u16, y: u16) -> Option<reader_core::AppId> {
     reader_core::app_at(&cells, x, y)
 }
 
-/// 占位页「返回主屏」按钮（整宽大按钮，高 56px）。
+/// 占位页「返回主屏」按钮（整宽，高 40px）。
 pub fn placeholder_back_rect() -> Rect {
     Rect::new(
         PAGE_MARGIN,
-        392,
+        380,
         board::LCD_WIDTH - 2 * PAGE_MARGIN,
         BUTTON_H,
     )
 }
 
 /// PIN 管理页按钮：0=更改 PIN，1=关闭 PIN，2=返回设置。
-/// 纵向大按钮，行高 56px、间距 12px。
+/// 纵向按钮，行高 40px、间距 8px。
 pub fn pin_manage_button_rect(index: usize) -> Rect {
     Rect::new(
         PAGE_MARGIN,
-        180 + index as u16 * (BUTTON_H + BUTTON_GAP),
+        170 + index as u16 * (BUTTON_H + BUTTON_GAP),
         board::LCD_WIDTH - 2 * PAGE_MARGIN,
         BUTTON_H,
     )
@@ -364,22 +365,20 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 // ---- 设置页行（PIN / 深睡唤醒 / 阅读字号 / Wi-Fi / 同步）----
 //
 // 七行列表 + 底部双键（深色模式切换 / 返回书架，各高
-// 56px）：返回出口必须是真的大按钮，不能靠点顶栏小字。
+// 40px）：返回出口必须是真按钮，不能靠点顶栏小字。
 // 顺序：锁屏 PIN、深睡唤醒、阅读字号、Wi-Fi 网络、扫描
 // 时长、同步服务器、手动同步。
-// 行高 48px（= MIN_TOUCH_TARGET_H 下限）：七行 56px 加
-// 底部双键一屏放不下（7x56+6x6+56+顶栏 > 480），与其
-// 把同步行藏进滚动/分页，不如全行同高 48 一屏全可见；
-// 字号三段按钮同为 48px 高。书架/目录列表行仍 56px。
+// 行高 40px（≈6.1mm）：七行 + 底部双键一屏全可见，
+// 字号三段按钮同为 40px 高。
 // 扫描时长档位表与步进、字号档位与降级判定纯逻辑在
 // reader-core settings，这里只定行与分段几何。
 
 /// 设置行起始 y（顶栏 30px 下方留 2px）。
-pub const SETTINGS_ROW_Y0: u16 = 32;
-/// 设置行高（触摸下限，理由见上）。
+pub const SETTINGS_ROW_Y0: u16 = 30;
+/// 设置行高（40px）。
 pub const SETTINGS_ROW_H: u16 = MIN_TOUCH_TARGET_H;
-/// 设置行步距（行高 48 + 间距 6）。七行止于
-/// 32 + 6x54 + 48 = 404，底部双键 y=412..468。
+/// 设置行步距（行高 40 + 间距 6）。七行止于
+/// 30 + 6x46 + 40 = 346，底部双键 y=358..398。
 pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,11 +467,11 @@ pub fn settings_notice_rect() -> Rect {
 
 /// 字号行在 SETTINGS_ROWS 中的下标（分段几何锚点）。
 pub const FONT_SIZE_ROW_INDEX: usize = 2;
-/// 字号分段按钮宽（高 = 行高 48，间距 6）：标题区占行
-/// 左侧约 100px，三段 57x3 + 6x2 = 183，右缘留 5px。
-pub const FONT_SIZE_SEGMENT_W: u16 = 57;
+/// 字号分段按钮宽（高 = 行高 40，间距 6）：三段
+/// 52x3 + 6x2 = 168，x=132..300，右缘留 8px。
+pub const FONT_SIZE_SEGMENT_W: u16 = 52;
 pub const FONT_SIZE_SEGMENT_GAP: u16 = 6;
-pub const FONT_SIZE_SEGMENT_X0: u16 = 116;
+pub const FONT_SIZE_SEGMENT_X0: u16 = 132;
 
 /// 第 `index` 个字号分段按钮区域（0=16px，1=20px，2=24px）。
 pub fn font_size_segment_rect(index: usize) -> Rect {
@@ -500,7 +499,7 @@ pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
 
 /// 设置页底部双键：0=深色模式切换，1=返回书架。
 pub fn settings_bottom_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)
+    Rect::new(8 + index as u16 * 156, 358, 148, BUTTON_H)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----
@@ -595,10 +594,10 @@ pub fn wifi_tap_at(flow: &WifiFlow, x: u16, y: u16) -> Option<WifiTap> {
 
 // ---- 同步屏命中（几何在 sync-client，这里做语义分发）----
 //
-// 同步屏：状态大横幅 + 三个纵向大按钮（开始同步/服务器
+// 同步屏：状态横幅 + 三个纵向按钮（开始同步/服务器
 // 地址/返回；token 硬编码、无输入入口，见 sync 模块）。
 // 按钮矩形复用 sync-client 的 sync_button_rect 公式
-// （y = 150 + index*64）取前三个，返回键上移到第 3 位，
+// （y = 126 + index*48）取前三个，返回键上移到第 3 位，
 // 画的和点的是同一套。进屏不联网。
 
 /// 同步屏按钮数：开始同步 / 服务器地址 / 返回。
@@ -629,9 +628,8 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
 // ---- 书架 / 搜索结果 / 一键更新屏几何 ----
 //
 // 三屏共用一套列表几何（画的和点的是同一套）：
-//   顶栏（30px）→ 操作按钮行（56px）→ 提示行（24px，不可点）
-//   → 列表 4 行（行高 64px ≥ LIST_ROW_H，间距 8）
-//   → 翻页按钮行（56px）。
+//   顶栏（30px）→ 操作按钮行（40px）→ 提示行（不可点）
+//   → 列表 6 行（行高 44px，间距 6）→ 翻页按钮行（40px）。
 // 书架操作行六键：搜索 / 更新 / 目录 / 阅读 / 设置 / 主屏；
 // 搜索结果操作行一键整宽：返回书架。点结果行 = 一键加入
 // 本地书架；点书架行 = 打开（阅读页接入前只提示）。
@@ -639,25 +637,25 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
 use reader_core::Rect;
 
 /// 列表每页行数。
-pub const LIBRARY_PAGE_ROWS: usize = 4;
-/// 列表行高（≥ LIST_ROW_H 下限，书名+作者/章数两行字）。
-pub const LIBRARY_ROW_H: u16 = 64;
-const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
-const LIBRARY_ROWS_Y0: u16 = 118;
+pub const LIBRARY_PAGE_ROWS: usize = 6;
+/// 列表行高（44px，书名+作者/章数两行字）。
+pub const LIBRARY_ROW_H: u16 = 44;
+const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 6;
+const LIBRARY_ROWS_Y0: u16 = 92;
 
 /// 操作按钮行第 `index` 个（书架 6 键：搜索/更新/目录/
-/// 阅读/设置/主屏，每键 47×56px、间距 6；320px 宽排
-/// 6 键只能到 47px 宽，键高 56px 不缩、两字标签放得下）。
+/// 阅读/设置/主屏，每键 47×40px、间距 6；320px 宽排
+/// 6 键只能到 47px 宽，两字标签放得下）。
 /// 「目录」进当前打开书的目录（未打开书时提示先点书）、
 /// 「阅读」回上次阅读页、「主屏」回主屏网格——出口都要
 /// 在书架一眼可见，不能藏进手势。
 pub fn shelf_action_rect(index: usize) -> Rect {
-    Rect::new(4 + index as u16 * 53, 36, 47, BUTTON_H)
+    Rect::new(4 + index as u16 * 53, 32, 47, BUTTON_H)
 }
 
 /// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
 pub fn results_back_rect() -> Rect {
-    Rect::new(8, 36, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(8, 32, board::LCD_WIDTH - 16, BUTTON_H)
 }
 
 /// 列表第 `visible` 行区域（整宽留 8px 边距）。
@@ -672,7 +670,7 @@ pub fn library_row_rect(visible: usize) -> Rect {
 
 /// 翻页按钮：0=上一页，1=下一页（等宽，间距 8）。
 pub fn library_page_button_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)
+    Rect::new(8 + index as u16 * 156, 396, 148, BUTTON_H)
 }
 
 /// 列表命中：点中本页第几行（行间间距不命中）。
@@ -751,22 +749,22 @@ pub fn results_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ResultsTap
 //
 // 书架「更新」先进本屏选下载方式（进屏不联网）：
 // 大横幅（本地/远端汇总或进度细节）+ 说明行 + 三个
-// 纵向大按钮（同步更新·每本100章 / 强制下载全部 /
-// 返回书架，56px 高）。点下载键才自动连 Wi-Fi 阻塞
+// 纵向按钮（同步更新·每本100章 / 强制下载全部 /
+// 返回书架，40px 高）。点下载键才自动连 Wi-Fi 阻塞
 // 执行，期间点按不处理、进度靠回调刷屏；失败后第一
 // 键变「重试更新」续跑上一轮（范围/强制口径不变）。
 
 /// 更新屏大横幅区域。
 pub fn update_banner_rect() -> Rect {
-    Rect::new(8, 44, board::LCD_WIDTH - 16, 120)
+    Rect::new(8, 38, board::LCD_WIDTH - 16, 96)
 }
 
 /// 更新屏按钮数：同步更新（或重试）/ 强制下载全部 / 返回书架。
 pub const UPDATE_BUTTON_COUNT: usize = 3;
 
-/// 更新屏纵向大按钮：第 `index` 个，高 56px、间距 8px。
+/// 更新屏纵向按钮：第 `index` 个，高 40px、间距 8px。
 pub fn update_button_rect(index: usize) -> Rect {
-    Rect::new(8, 204 + index as u16 * 64, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(8, 156 + index as u16 * 48, board::LCD_WIDTH - 16, BUTTON_H)
 }
 
 /// 更新屏一次点按的语义。
@@ -794,17 +792,17 @@ pub fn update_tap_at(x: u16, y: u16) -> Option<UpdateTap> {
 //
 // 阅读末页试图进下一章、本地无而远端还有时弹出
 // （reader-core DownloadPrompt）：大横幅（本地/远端
-// 章数）+ 说明行 + 四个纵向大按钮，顺序与
+// 章数）+ 说明行 + 四个纵向按钮，顺序与
 // reader_core::DownloadChoice 一致（再下100章 /
-// 强制下载全部 / 返回书架 / 继续停留），56px 高。
+// 强制下载全部 / 返回书架 / 继续停留），40px 高。
 // 不自动联网，点下载键才走同步更新流程。
 
 /// 提醒屏按钮数（与 DownloadChoice 四路一致）。
 pub const DOWNLOAD_PROMPT_BUTTON_COUNT: usize = 4;
 
-/// 提醒屏纵向大按钮：第 `index` 个，高 56px、间距 6px。
+/// 提醒屏纵向按钮：第 `index` 个，高 40px、间距 8px。
 pub fn download_prompt_button_rect(index: usize) -> Rect {
-    Rect::new(8, 204 + index as u16 * 62, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(8, 156 + index as u16 * 48, board::LCD_WIDTH - 16, BUTTON_H)
 }
 
 /// 提醒屏一次点按的语义（命中即对应 DownloadChoice）。
@@ -840,27 +838,27 @@ pub fn download_prompt_choice_at(x: u16, y: u16) -> Option<reader_core::Download
 pub const SEARCH_CANDIDATE_PAGE_SIZE: u8 = 5;
 /// 关键词输入框。
 pub fn search_box_rect() -> Rect {
-    Rect::new(8, 38, 196, BUTTON_H)
+    Rect::new(8, 34, 196, BUTTON_H)
 }
 /// 「英文上屏」按钮。
 pub fn search_english_rect() -> Rect {
-    Rect::new(212, 38, 100, BUTTON_H)
+    Rect::new(212, 34, 100, BUTTON_H)
 }
 /// 候选栏区域。
 pub fn search_candidate_bar_rect() -> Rect {
-    Rect::new(8, 240, board::LCD_WIDTH - 16, 38)
+    Rect::new(8, 240, board::LCD_WIDTH - 16, 36)
 }
 /// 候选栏翻页键：0=上页，1=下页。
 pub fn search_candidate_page_rect(index: usize) -> Rect {
     if index == 0 {
-        Rect::new(8, 240, 40, 38)
+        Rect::new(8, 240, 40, 36)
     } else {
-        Rect::new(272, 240, 40, 38)
+        Rect::new(272, 240, 40, 36)
     }
 }
-/// 第 `index` 个候选字大键（40×38）。
+/// 第 `index` 个候选字键（40×36）。
 pub fn search_candidate_rect(index: usize) -> Rect {
-    Rect::new(52 + index as u16 * 44, 240, 40, 38)
+    Rect::new(52 + index as u16 * 44, 240, 40, 36)
 }
 /// 搜索屏键盘区域（与标准键盘区一致，键高 36px，半屏约束）。
 pub fn search_keyboard_area() -> Rect {
