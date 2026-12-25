@@ -5,8 +5,9 @@
   QEMU_BIN       qemu-system-xtensa 路径（默认 ~/workspace/tools/qemu-esp/qemu/bin/）
   QEMU_FLASH     合并好的 16MB flash 镜像（默认 /tmp/fanqie-qemu-flash.bin）
   QEMU_SHOT_DIR  截图输出目录（默认 /tmp）
-串口命令序列写死为冒烟演示：等 ready -> 截图 -> n 翻页 -> m 进
-设置 -> t 160 220 点设置行 -> help。改序列直接改本文件底部。
+串口命令序列写死为冒烟演示：等 ready（无书签进书架）-> 截图 ->
+点第一本书进阅读页 -> n 翻页 -> n 跨章进下一章 -> m 回书架 ->
+help。改序列直接改本文件底部。
 """
 import os, socket, subprocess, sys, time
 
@@ -74,17 +75,19 @@ def screendump(name):
 ok = wait_for("ready:", 90)
 print("READY" if ok else "NO-READY", "qemu alive:", proc.poll() is None)
 drain(2)
-screendump(os.path.join(SHOT_DIR, "qemu-shot1-reading.ppm"))
+screendump(os.path.join(SHOT_DIR, "qemu-shot1-shelf.ppm"))
 
-# 翻页 n -> 阅读页 offset 变化
+# 点书架第一行（mock 山外山）-> 阅读页第 1 章第 1 页
+ser.sendall(b"t 160 150\n"); drain(3)
+screendump(os.path.join(SHOT_DIR, "qemu-shot2-reading.ppm"))
+# n 翻页 -> 本章第 2 页；再 n 章末翻页 -> 下一章第 1 页
 ser.sendall(b"n\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot2-nextpage.ppm"))
-# 中间热区 m -> 设置页
+screendump(os.path.join(SHOT_DIR, "qemu-shot3-nextpage.ppm"))
+ser.sendall(b"n\n"); drain(3)
+screendump(os.path.join(SHOT_DIR, "qemu-shot4-nextchapter.ppm"))
+# 中间热区 m -> 回书架
 ser.sendall(b"m\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot3-settings.ppm"))
-# 设置页点 Wi-Fi 行 (160,92) -> wifi None 分支回设置页渲染；再点服务器行 (160,220)
-ser.sendall(b"t 160 220\n"); drain(3)
-screendump(os.path.join(SHOT_DIR, "qemu-shot4-after-tap.ppm"))
+screendump(os.path.join(SHOT_DIR, "qemu-shot5-shelf.ppm"))
 ser.sendall(b"help\n"); drain(2)
 
 open("/tmp/qemu-serial.log", "wb").write(log)

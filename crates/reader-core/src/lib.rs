@@ -42,6 +42,9 @@
 //! - [`wifi`] — Wi-Fi connection flow （手动扫描、扫完关射频、
 //!   选 SSID、输密码、连接中/成功/失败重试） as pure logic that
 //!   emits actions for the firmware radio layer.
+//! - [`reading`] — local-chapter reading session: title/body
+//!   split, pagination, page turns crossing chapter boundaries
+//!   (the caller loads chapter text; this crate does no I/O).
 //! - [`shelf`] — local bookshelf model （本地书架）: downloaded vs
 //!   remote chapter counts, pure update planning (pending chapter
 //!   range per book), and the hand-written `FQSHELF/1` TF index
@@ -77,6 +80,7 @@ pub mod nav;
 pub mod num_input;
 pub mod pin;
 pub mod pinyin;
+pub mod reading;
 pub mod settings;
 pub mod shelf;
 pub mod state;
@@ -84,7 +88,7 @@ pub mod theme;
 pub mod wifi;
 
 pub use book::{parse_book, Book, Chapter};
-pub use bookmark::Bookmark;
+pub use bookmark::{Bookmark, ShelfBookmark};
 pub use encoding::{
     decode_txt, DecodedTxt, EncodingHint, GbkDecoder, NoGbkDecoder, TranscodeError,
 };
@@ -109,6 +113,7 @@ pub use pinyin::{
     lookup_candidates, PinyinCandidate, PinyinConfig, PinyinIme, PinyinLookup, PINYIN_CHAR_COUNT,
     PINYIN_ENTRY_COUNT, PINYIN_SYLLABLE_COUNT,
 };
+pub use reading::{reading_layout, split_chapter_text, PageTurn, ReadingSession, Resume};
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
     Settings, WakeTarget,

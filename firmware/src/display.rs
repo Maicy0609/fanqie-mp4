@@ -448,36 +448,105 @@ impl Display {
         }
     }
 
-    /// 阅读占位页真文字版：书库/排版接入前显示状态与翻页偏移，
-    /// 证明字库链路通（TF 三档或内置兜底）。左右热区仍是翻页，
+    /// 阅读页：本地章节正文（reader-core 分页后的当前页）。
+    /// 顶栏书名·章节名，正文按 session 的版式（字号档位
+    /// 决定每行字数/行数，几何与 reader_core::reading_layout
+    /// 同源），底栏章/页进度；notice（已是最后一章/本地无
+    /// 此章等）以横幅压在正文下部，一眼可见。颜色全走
+    /// theme token，深色模式不漏浅色块。左右热区翻页、
     /// 中间热区进书架（main 分发）。
-    pub fn render_reading_placeholder(&mut self, offset: u32) {
+    pub fn render_reading(&mut self, session: &reader_core::ReadingSession) {
         self.framebuffer.fill(self.theme.bg565());
-        self.draw_top_bar("电子书");
-        let lines = [
-            "字库已接入，书库排版待接。",
-            "左右点按翻页，中间点按进书架。",
-            "TF 卡 font 目录放三档字库，",
-            "无卡时用内置十六像素兜底字库。",
-        ];
-        let mut baseline = 96;
-        for line in lines {
-            self.fonts.draw_text(
-                &mut self.framebuffer,
-                line,
-                16,
-                baseline,
-                16,
-                self.theme.ink565(),
-            );
-            baseline += 28;
+        // 顶栏放不下「书名 · 章节名」时只留章节名，
+        // 不截出半截省略号（书名在书架/底栏章数可辨）。
+        let combined = format!("{} · {}", session.book_title(), session.chapter_title());
+        let title = if self.fonts.text_width(&combined, 13) <= 232 {
+            combined
+        } else {
+            self.truncate(session.chapter_title(), 13, 232)
+        };
+        self.draw_top_bar(&title);
+        let layout = session.layout();
+        let px = layout.font_px as u8;
+        let mut baseline = i32::from(layout.margin_y_px) + i32::from(layout.font_px);
+        if let Some(page) = session.current_page() {
+            for line in &page.lines {
+                if !line.blank {
+                    self.fonts.draw_text(
+                        &mut self.framebuffer,
+                        &line.text,
+                        i32::from(layout.margin_x_px),
+                        baseline,
+                        px,
+                        self.theme.ink565(),
+                    );
+                }
+                baseline += i32::from(layout.line_height_px);
+            }
         }
-        let offset_text = format!("书签偏移 {offset}");
+        // 底栏：左章/页进度，右本地章数；notice 时横幅优先。
+        let progress = format!(
+            "第 {} / {} 章 · 本章第 {} / {} 页",
+            session.chapter_index() + 1,
+            session.local_chapters(),
+            session.page_index() + 1,
+            session.page_count()
+        );
         self.fonts.draw_text(
             &mut self.framebuffer,
-            &offset_text,
-            16,
-            baseline + 12,
+            &progress,
+            12,
+            470,
+            12,
+            self.theme.muted565(),
+        );
+        let hint = "左右翻页 · 中间书架";
+        let hint_w = self.fonts.text_width(hint, 12);
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            hint,
+            i32::from(board::LCD_WIDTH) - 12 - hint_w,
+            470,
+            12,
+            self.theme.muted565(),
+        );
+        if let Some(notice) = session.notice() {
+            let banner = reader_core::Rect::new(8, 396, board::LCD_WIDTH - 16, 56);
+            self.framebuffer
+                .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.ink565());
+            self.framebuffer.stroke_rect(
+                i32::from(banner.x),
+                i32::from(banner.y),
+                i32::from(banner.w),
+                i32::from(banner.h),
+                self.theme.accent565(),
+            );
+            let lines = self.wrap_text(notice, 14, i32::from(banner.w) - 24);
+            let first_baseline = if lines.len() > 1 {
+                i32::from(banner.y) + 24
+            } else {
+                i32::from(banner.y) + 35
+            };
+            for (i, line) in lines.iter().take(2).enumerate() {
+                self.draw_centered(
+                    line,
+                    first_baseline + i as i32 * 20,
+                    14,
+                    self.theme.on_accent565(),
+                );
+            }
+        }
+    }
+
+    /// 阅读页空状态：尚未打开任何书（无书签/书签失效时
+    /// 开机直达书架，这里只作兜底画面，不许白屏无提示）。
+    pub fn render_reading_empty(&mut self) {
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("电子书");
+        self.draw_centered("尚未打开书籍", 210, 20, self.theme.ink565());
+        self.draw_centered(
+            "中间点按进书架，点书开始阅读",
+            244,
             14,
             self.theme.muted565(),
         );
@@ -486,14 +555,7 @@ impl Display {
         } else {
             "内置兜底字库".to_string()
         };
-        self.fonts.draw_text(
-            &mut self.framebuffer,
-            &font_text,
-            16,
-            baseline + 40,
-            14,
-            self.theme.muted565(),
-        );
+        self.draw_centered(&font_text, 280, 12, self.theme.muted565());
     }
 
     /// 设置页真文字版：五行（Wi-Fi/扫描时长/同步服务器/

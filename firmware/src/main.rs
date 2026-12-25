@@ -1,13 +1,16 @@
 //! fanqie-mp4 固件入口 — JC3248W535C_I_Y 番茄小说阅读器骨架。
 //!
-//! 启动流程（方案书 §5.3 分支 A 第 1 条的骨架版）：
-//!   初始化日志/PM → NVS 读书签 → 挂 TF → 初始化 LCD/触摸/背光
-//!   → 渲染占位页 → 开背光 → 事件循环（触摸翻页占位 + 空闲状态机）。
+//! 启动流程（方案书 §5.3 分支 A 第 1 条）：
+//!   初始化日志/PM → NVS 读书签 → 挂 TF → 读本地书架 →
+//!   书签校验通过则恢复到书/章/页、否则进书架 →
+//!   初始化 LCD/触摸/背光 → 渲染首帧 → 开背光 → 事件循环。
 //!
-//! 骨架阶段的降级原则：任何外设失败都打日志后继续跑事件循环，
+//! 降级原则：任何外设失败都打日志后继续跑事件循环，
 //! 不 panic 重启循环——没插卡、init 表未填（预期黑屏）时也要能
-//! 从串口日志看到卡在哪一步。真正的阅读逻辑（排版/字库/书库）
-//! 不在骨架范围内，翻页只动书签偏移占位值。
+//! 从串口日志看到卡在哪一步。阅读页读本地章节文件
+//! （`/sdcard/books/<book_id>/<chapter_index>.txt`），分页与
+//! 翻页状态机在 reader-core `reading`，本层只做文件加载、
+//! 触摸分发、渲染与书签落盘（刷帧后写，见 bookmark 模块）。
 //!
 //! 睡眠默认关闭（SLEEP_ENABLED=false）：INT 能否唤醒待实测决定
 //! 分支 A/B（方案书 §7 验收第 3 项），实测前打开睡眠只会让
@@ -55,9 +58,9 @@ use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::keyboard::{TextInput, TextInputConfig, TextKey};
 use reader_core::wifi::WifiState;
-use reader_core::{PinyinConfig, PinyinIme};
+use reader_core::{PageTurn, PinyinConfig, PinyinIme, ReadingSession, Resume};
 
-/// 骨架阶段的屏状态：阅读占位页 / 设置页 / Wi-Fi 屏 /
+/// 屏状态：阅读页（本地章节）/ 书架 / 设置页 / Wi-Fi 屏 /
 /// 同步屏 / 服务器地址键盘（token 硬编码，无输入屏）。
 /// 完整导航状态机
 /// （锁屏→主屏→电子书）在 reader-core nav，接入时替换
@@ -107,9 +110,6 @@ const SLEEP_ENABLED: bool = false;
 const WAKE_BRANCH: WakeBranch = WakeBranch::BTimerPoll {
     external_button_gpio: None,
 };
-/// 占位翻页步长（字节）。真实分页由排版引擎算，骨架只验证
-/// 「翻页 → 刷帧 → 书签落盘」链路。
-const PLACEHOLDER_PAGE_BYTES: u32 = 1024;
 
 fn main() {
     // ESP-IDF 补丁链接 + 日志。顺序不能换：link_patches 必须最先。
@@ -134,7 +134,7 @@ fn main() {
     if let Err(e) = bookmark::init_nvs() {
         log::error!("NVS init failed: {e:?} (bookmark load/save will fail)");
     }
-    let mut current = bookmark::load();
+    let saved_bookmark = bookmark::load();
 
     // --- 设置：PIN hash / 唤醒目标 / 锁屏冷却状态（settings 模块）---
     // 锁屏→主屏→电子书状态机纯逻辑在 reader-core，接入时启动页
@@ -194,6 +194,17 @@ fn main() {
         sd_mounted,
     );
 
+    // --- 阅读恢复：书签对当前书架校验（下标+校验值+本地
+    // 章数）通过且章节文件读得到，才直达阅读页；任何一步
+    // 不成立都进书架，不打开错书、不白屏。
+    let mut reading: Option<ReadingSession> = saved_bookmark
+        .and_then(|bm| restore_reading(bm, &sync_service, device_settings.packed.font_px()));
+    let mut screen = if reading.is_some() {
+        Screen::Reading
+    } else {
+        Screen::Shelf
+    };
+
     // BOOT 键（GPIO0，低有效）：骨架里作下一页键。
     // 注意它同时是 strapping/下载模式脚，只在运行期读电平，
     // 不要拿它做深睡唤醒（power 模块已硬拒绝）。
@@ -211,7 +222,11 @@ fn main() {
     let mut display = match display::Display::new() {
         Ok(mut d) => {
             d.set_dark_mode(device_settings.packed.dark_mode);
-            d.render_reading_placeholder(current.offset);
+            match (screen, reading.as_ref()) {
+                (Screen::Reading, Some(session)) => d.render_reading(session),
+                (Screen::Reading, None) => d.render_reading_empty(),
+                _ => d.render_shelf(sync_service.shelf_books(), 0, sync_service.shelf_notice()),
+            }
             if let Err(e) = d.flush_full_frame() {
                 log::error!("first frame flush failed: {e:?}");
             }
@@ -263,17 +278,24 @@ fn main() {
     };
 
     log::info!(
-        "ready: book_id={} offset={} backlight={}%",
-        current.book_id,
-        current.offset,
+        "ready: screen={screen:?} reading={} backlight={}%",
+        reading
+            .as_ref()
+            .map(|r| format!(
+                "book={} chapter={} page={}/{}",
+                r.book_id(),
+                r.chapter_index() + 1,
+                r.page_index() + 1,
+                r.page_count()
+            ))
+            .unwrap_or_else(|| String::from("none")),
         backlight.as_ref().map(|b| b.percent()).unwrap_or(0)
     );
 
-    // --- 事件循环占位 ---
+    // --- 事件循环 ---
     let start = Instant::now();
     let mut idle = IdleTracker::new(0);
     let mut boot_was_low = false;
-    let mut screen = Screen::Reading;
     let mut ui_state = UiState::default();
     let mut last_tick = Instant::now();
     let mut last_redraw = Instant::now();
@@ -298,7 +320,7 @@ fn main() {
                 screen,
                 wifi_service.as_ref(),
                 &device_settings,
-                current.offset,
+                reading.as_ref(),
                 &sync_service,
                 &ui_state,
             );
@@ -334,7 +356,7 @@ fn main() {
                                         screen,
                                         wifi_service.as_ref(),
                                         &device_settings,
-                                        current.offset,
+                                        reading.as_ref(),
                                         &sync_service,
                                         &ui_state,
                                     );
@@ -351,16 +373,23 @@ fn main() {
                                 wifi_service.as_mut(),
                                 &mut sync_service,
                                 &mut ui_state,
+                                &mut reading,
+                                device_settings.packed.font_px(),
                             );
                             render_screen(
                                 &mut display,
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
+                            // 刷帧后落书签（bookmark 模块顺序口径）：
+                            // 点书打开/返回正在读的书都刷新位置。
+                            if screen == Screen::Reading {
+                                save_reading_bookmark(reading.as_ref());
+                            }
                             last_redraw = Instant::now();
                         }
                         Screen::Search => {
@@ -377,7 +406,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -395,7 +424,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -415,7 +444,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -434,7 +463,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -447,7 +476,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -465,7 +494,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -492,7 +521,7 @@ fn main() {
                                 screen,
                                 wifi_service.as_ref(),
                                 &device_settings,
-                                current.offset,
+                                reading.as_ref(),
                                 &sync_service,
                                 &ui_state,
                             );
@@ -527,22 +556,20 @@ fn main() {
 
         if let Some(dir) = page_turn {
             idle.note_activity(now_secs);
-            current.offset = if dir > 0 {
-                current.offset.saturating_add(PLACEHOLDER_PAGE_BYTES)
-            } else {
-                current.offset.saturating_sub(PLACEHOLDER_PAGE_BYTES)
-            };
-            log::info!("page turn dir={dir} -> offset={}", current.offset);
-
+            let moved = turn_page(dir, &mut reading, &sync_service);
             // 顺序（方案书 §5.3/§5.4）：先整帧刷新，后写书签 commit。
-            if let Some(d) = display.as_mut() {
-                d.render_reading_placeholder(current.offset);
-                if let Err(e) = d.flush_full_frame() {
-                    log::error!("frame flush failed: {e:?}");
-                }
-            }
-            if let Err(e) = bookmark::save(current) {
-                log::error!("bookmark save failed: {e:?}");
+            render_screen(
+                &mut display,
+                screen,
+                wifi_service.as_ref(),
+                &device_settings,
+                reading.as_ref(),
+                &sync_service,
+                &ui_state,
+            );
+            last_redraw = Instant::now();
+            if moved {
+                save_reading_bookmark(reading.as_ref());
             }
         }
 
@@ -564,9 +591,7 @@ fn main() {
                 if SLEEP_ENABLED {
                     // 入睡前：存书签 + 关背光（不发 Sleep In，
                     // 禁止 Deep Standby，见 power 模块头）。
-                    if let Err(e) = bookmark::save(current) {
-                        log::error!("bookmark save before deep sleep failed: {e:?}");
-                    }
+                    save_reading_bookmark(reading.as_ref());
                     if let Some(bl) = backlight.as_mut() {
                         let _ = bl.off();
                     }
@@ -592,7 +617,7 @@ fn render_screen(
     screen: Screen,
     wifi_service: Option<&wifi::WifiService>,
     device_settings: &settings::Settings,
-    offset: u32,
+    reading: Option<&ReadingSession>,
     sync_service: &sync::SyncService,
     ui_state: &UiState,
 ) {
@@ -603,7 +628,10 @@ fn render_screen(
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);
     match screen {
-        Screen::Reading => display.render_reading_placeholder(offset),
+        Screen::Reading => match reading {
+            Some(session) => display.render_reading(session),
+            None => display.render_reading_empty(),
+        },
         Screen::Shelf => display.render_shelf(
             sync_service.shelf_books(),
             ui_state.shelf_page,
@@ -661,7 +689,7 @@ fn render_screen(
                 keyboard,
                 wifi_service.and_then(|s| s.server_notice()),
             ),
-            None => display.render_reading_placeholder(offset),
+            None => display.render_reading_empty(),
         },
     }
     if let Err(e) = display.flush_full_frame() {
@@ -878,10 +906,14 @@ fn visible_on_page(total: usize, page: usize) -> usize {
         .min(ui::LIBRARY_PAGE_ROWS)
 }
 
-/// 书架屏点按：搜索/同步更新/设置/返回 + 列表翻页。
+/// 书架屏点按：搜索/同步更新/设置/返回 + 点书打开本地
+/// 章节阅读 + 列表翻页。
 /// 同步更新是阻塞联网入口：自动连已存 Wi-Fi →
 /// UpdateFlow 逐本检测逐章下载（进度回调刷屏）→
 /// 断开 Wi-Fi 省电（仅本次自动连的）。
+// 参数即 main 持有的服务集合（显示/Wi-Fi/同步/UI 状态/
+// 阅读会话/字号），打包成结构体只为过 lint 不划算。
+#[allow(clippy::too_many_arguments)]
 fn handle_shelf_tap(
     x: u16,
     y: u16,
@@ -889,6 +921,8 @@ fn handle_shelf_tap(
     wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    font_px: u16,
 ) -> Screen {
     let total = sync_service.shelf_books().len();
     let visible = visible_on_page(total, ui_state.shelf_page);
@@ -901,17 +935,25 @@ fn handle_shelf_tap(
             run_update_blocking(display, wifi_service, sync_service, ui_state)
         }
         Some(ui::ShelfTap::Settings) => Screen::Settings,
-        Some(ui::ShelfTap::Back) => Screen::Reading,
+        Some(ui::ShelfTap::Back) => {
+            if let Some(session) = reading.as_mut() {
+                // 同步更新可能刚下载了新章节，章数以书架为准。
+                if let Some(book) = sync_service
+                    .shelf_books()
+                    .iter()
+                    .find(|b| b.book_id == session.book_id())
+                {
+                    session.set_local_chapters(book.local_latest_chapter);
+                }
+                Screen::Reading
+            } else {
+                ui_state.shelf_notice = Some(String::from("尚未打开书籍，点一本书开始阅读"));
+                Screen::Shelf
+            }
+        }
         Some(ui::ShelfTap::Row(row)) => {
             let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
-            if let Some(book) = sync_service.shelf_books().get(index) {
-                // 阅读页尚未接本地章节文件，先如实提示。
-                ui_state.shelf_notice = Some(format!(
-                    "《{}》本地 {} 章，阅读页待接",
-                    book.title, book.local_latest_chapter
-                ));
-            }
-            Screen::Shelf
+            open_book(index, sync_service, ui_state, reading, font_px)
         }
         Some(ui::ShelfTap::PrevPage) => {
             ui_state.shelf_page = ui_state.shelf_page.saturating_sub(1);
@@ -922,6 +964,196 @@ fn handle_shelf_tap(
             Screen::Shelf
         }
         None => Screen::Shelf,
+    }
+}
+
+/// 书架点书：打开本地章节进阅读页。无本地章节/章节文件
+/// 缺失时留在书架并把原因写进提示行（明确上屏，不静默）。
+/// 点正在读的同一本书直接回阅读页、保留当前章/页；
+/// 打开另一本从第一章开始（单书签设计，只记最近一本）。
+fn open_book(
+    index: usize,
+    sync_service: &sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    font_px: u16,
+) -> Screen {
+    let Some(book) = sync_service.shelf_books().get(index).cloned() else {
+        return Screen::Shelf;
+    };
+    if reading
+        .as_ref()
+        .is_some_and(|r| r.book_id() == book.book_id)
+    {
+        // 书架可能刚同步更新过本地章数，刷新后再回阅读页。
+        if let Some(session) = reading.as_mut() {
+            session.set_local_chapters(book.local_latest_chapter);
+        }
+        ui_state.shelf_notice = None;
+        return Screen::Reading;
+    }
+    if book.local_latest_chapter == 0 {
+        ui_state.shelf_notice = Some(format!("《{}》本地无章节，先同步更新", book.title));
+        log::info!(
+            "reading: open refused, book={} has no local chapters",
+            book.book_id
+        );
+        return Screen::Shelf;
+    }
+    match sync_service.load_local_chapter(&book.book_id, 0) {
+        Ok(text) => {
+            log::info!(
+                "reading: open book={} title={} local_chapters={}",
+                book.book_id,
+                book.title,
+                book.local_latest_chapter
+            );
+            *reading = Some(ReadingSession::open(
+                index,
+                book.book_id,
+                book.title,
+                book.local_latest_chapter,
+                0,
+                &text,
+                reader_core::reading_layout(font_px),
+                Resume::Start,
+            ));
+            ui_state.shelf_notice = None;
+            Screen::Reading
+        }
+        Err(message) => {
+            log::warn!("reading: open book={} failed: {message}", book.book_id);
+            ui_state.shelf_notice = Some(message);
+            Screen::Shelf
+        }
+    }
+}
+
+/// 开机恢复阅读位置：书签须与当前书架对得上（下标在界内、
+/// 校验值匹配、章节在本地章数内）且章节文件读得到，
+/// 任一不成立返回 None 进书架，绝不打开错书。
+fn restore_reading(
+    bookmark: reader_core::ShelfBookmark,
+    sync_service: &sync::SyncService,
+    font_px: u16,
+) -> Option<ReadingSession> {
+    let book = sync_service.shelf_books().get(bookmark.shelf_index)?;
+    if !bookmark.matches(bookmark.shelf_index, &book.book_id) {
+        log::warn!(
+            "reading: bookmark shelf_index={} does not match book={} (shelf reordered?), ignoring",
+            bookmark.shelf_index,
+            book.book_id
+        );
+        return None;
+    }
+    if bookmark.chapter_index >= book.local_latest_chapter {
+        log::warn!(
+            "reading: bookmark chapter={} beyond local {} chapters, ignoring",
+            bookmark.chapter_index + 1,
+            book.local_latest_chapter
+        );
+        return None;
+    }
+    match sync_service.load_local_chapter(&book.book_id, bookmark.chapter_index) {
+        Ok(text) => {
+            log::info!(
+                "reading: restored book={} chapter={} char_offset={}",
+                book.book_id,
+                bookmark.chapter_index + 1,
+                bookmark.char_offset
+            );
+            Some(ReadingSession::open(
+                bookmark.shelf_index,
+                book.book_id.clone(),
+                book.title.clone(),
+                book.local_latest_chapter,
+                bookmark.chapter_index,
+                &text,
+                reader_core::reading_layout(font_px),
+                Resume::CharOffset(bookmark.char_offset),
+            ))
+        }
+        Err(message) => {
+            log::warn!("reading: restore failed: {message}");
+            None
+        }
+    }
+}
+
+/// 翻一页（dir>0 下一页、dir<0 上一页），跨章时加载相邻
+/// 章节：章末下一页进下一章第一页，章首上一页回上一章
+/// 末页。返回位置是否真的移动（决定是否落书签）；到书
+/// 首/书末或章节文件缺失只设屏上 notice、不移动。
+fn turn_page(
+    dir: i32,
+    reading: &mut Option<ReadingSession>,
+    sync_service: &sync::SyncService,
+) -> bool {
+    let Some(session) = reading.as_mut() else {
+        return false;
+    };
+    // 同步更新可能刚下载了新章节，本地章数以书架为准。
+    if let Some(book) = sync_service
+        .shelf_books()
+        .iter()
+        .find(|b| b.book_id == session.book_id())
+    {
+        session.set_local_chapters(book.local_latest_chapter);
+    }
+    let outcome = if dir > 0 {
+        session.next_page()
+    } else {
+        session.prev_page()
+    };
+    let moved = match outcome {
+        PageTurn::Turned => true,
+        PageTurn::NeedChapter {
+            chapter_index,
+            resume,
+        } => match sync_service.load_local_chapter(session.book_id(), chapter_index) {
+            Ok(text) => {
+                session.load_chapter(chapter_index, &text, resume);
+                true
+            }
+            Err(message) => {
+                log::warn!(
+                    "reading: load chapter {} failed: {message}",
+                    chapter_index + 1
+                );
+                session.note_load_failed(message);
+                false
+            }
+        },
+        PageTurn::AtStart | PageTurn::AtEnd => false,
+    };
+    log::info!(
+        "reading: turn dir={dir} moved={moved} book={} chapter={}/{} page={}/{}",
+        session.book_id(),
+        session.chapter_index() + 1,
+        session.local_chapters(),
+        session.page_index() + 1,
+        session.page_count()
+    );
+    moved
+}
+
+/// 当前阅读位置落 NVS 书签（单 u64 原子写）。调用时机：
+/// 整帧刷新之后（bookmark 模块头顺序口径）。无打开的书
+/// 或书架下标超打包范围时只打日志，不写坏值。
+fn save_reading_bookmark(reading: Option<&ReadingSession>) {
+    let Some(session) = reading else {
+        return;
+    };
+    match session.bookmark() {
+        Some(bookmark) => {
+            if let Err(e) = bookmark::save(bookmark) {
+                log::error!("bookmark save failed: {e:?}");
+            }
+        }
+        None => log::warn!(
+            "bookmark not saved: shelf_index={} exceeds packed format",
+            session.shelf_index()
+        ),
     }
 }
 

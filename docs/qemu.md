@@ -6,7 +6,7 @@ UART/NVS 是真的，板级外设没有模型。定位是**固件冒烟机**—�
 （docs/acceptance.md）一件都替代不了。
 
 2026-12-25 沙箱实测跑通：固件启动到 `ready:`、虚拟 RGB 面板
-320×480 渲染阅读占位页与设置页、串口注入点按翻页/进设置。
+320×480 渲染书架/阅读页与设置页、串口注入点按开书/翻页/跨章。
 
 ## 搭建（沙箱，无 sudo）
 
@@ -79,8 +79,9 @@ python3 firmware/tools/qemu_smoke.py
 flash 镜像挂 mtd、UART0 与 monitor 走 unix socket、图形走
 SDL dummy 驱动——该预编译包只有 none/sdl 两种 display 后端，
 没有 VNC），等串口出现 `ready:`，用 monitor `screendump`
-截 PPM，再串口注入 `n`（翻页）、`m`（进设置）、`t 160 220`
-（点设置行）、`help`，逐步截图，串口日志存
+截 PPM，再串口注入 `t 160 150`（点书架第一本书进阅读页）、
+`n`（翻页）、`n`（章末翻页进下一章）、`m`（回书架）、
+`help`，逐步截图，串口日志存
 `/tmp/qemu-serial.log`。PPM 转 PNG 用 PIL 一行即可。
 
 手动跑（交互看日志）：
@@ -99,7 +100,7 @@ SDL_VIDEODRIVER=dummy qemu-system-xtensa -machine esp32s3 -m 8M \
 | 显示 | `espressif/esp_lcd_qemu_rgb` 1.0.2 虚拟 RGB 面板 320×480 RGB565；flush 拷进组件专用帧缓冲再 refresh | GP-SPI 无模型；PSRAM 帧缓冲指针设备模型读不到（实测全黑），必须用专用帧缓冲 |
 | 触摸 | 串口注入合成点按（`n`/`p`/`m`/`t x y`/`help`），喂 main 现有分发 | I2C/INT 无模型；ESP-IDF 默认 stdin 不接 UART 驱动，stub 里装 UART0 驱动并切 VFS stdin |
 | 背光 | 空操作记百分比 | LEDC 在 esp32s3 machine 无模型 |
-| SD 卡 | 跳过挂载，走无卡降级 | SDMMC 新版刚加、成熟度未验证；冒烟不依赖它 |
+| SD 卡 | 跳过挂载，书架与章节走 mock 注入（注明 mock、未落盘） | SDMMC 新版刚加、成熟度未验证；冒烟不依赖它 |
 | Wi-Fi | 不构造 WifiService，Wi-Fi 屏渲染走 None 分支 | 无射频模型 |
 | BOOT 键 | 不读 | GPIO 浅模型且 GPIO0 恒低，实测开机误翻一页 |
 | 睡眠 | 本就默认关 | 无睡眠/唤醒模型，分支 A/B 测不了 |

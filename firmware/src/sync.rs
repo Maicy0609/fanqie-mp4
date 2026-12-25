@@ -295,6 +295,57 @@ impl SyncService {
         self.flow.config().is_some()
     }
 
+    /// 读一章本地正文（阅读页打开/跨章翻页时调用）。
+    /// 返回存储格式原文（标题行+空行+段落），标题拆分与
+    /// 分页在 reader-core。无卡/无此章文件/读失败都返回
+    /// 给用户看的中文原因，调用方原样上屏，不静默失败。
+    /// QEMU 无 TF：返回 mock 章节（与 mock 书架章数一致，
+    /// 超出本地章数同样报无此章）。
+    #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
+    pub fn load_local_chapter(&self, book_id: &str, chapter_index: u32) -> Result<String, String> {
+        #[cfg(feature = "qemu")]
+        {
+            return mock_chapter_text(book_id, chapter_index)
+                .ok_or_else(|| format!("本地无第 {} 章（mock），先同步更新", chapter_index + 1));
+        }
+        #[cfg(not(feature = "qemu"))]
+        {
+            if !self.sd_mounted {
+                return Err(String::from("无 TF 卡，本地章节不可用"));
+            }
+            // book_id 来自书架索引文件（可被手改）：拼路径前
+            // 必须验纯数字，防 ../ 穿越到卡上别处。
+            if book_id.is_empty() || !book_id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(String::from("书籍编号不合法，无法打开本地章节"));
+            }
+            let path = format!("{BOOKS_DIR}/{book_id}/{chapter_index}.txt");
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    // 单章正文正常几 KB；封顶防坏文件吃光 RAM。
+                    const MAX_CHAPTER_BYTES: usize = 2 * 1024 * 1024;
+                    if bytes.len() > MAX_CHAPTER_BYTES {
+                        log::warn!(
+                            "sync: chapter file {path} too large ({} bytes)",
+                            bytes.len()
+                        );
+                        return Err(String::from("章节文件过大，无法打开"));
+                    }
+                    // 本层写入时是 UTF-8；手拷文件若有坏字节，
+                    // lossy 替换显示，不让整章打不开。
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                    "本地无第 {} 章文件，先同步更新下载",
+                    chapter_index + 1
+                )),
+                Err(e) => {
+                    log::warn!("sync: read chapter {path} failed: {e}");
+                    Err(String::from("章节读取失败，请检查 TF 卡"))
+                }
+            }
+        }
+    }
+
     pub fn search_hits(&self) -> &[SearchHit] {
         &self.search_hits
     }
@@ -946,4 +997,36 @@ fn mock_search_hits() -> Vec<SearchHit> {
             chapter_count: Some(12),
         },
     ]
+}
+
+/// QEMU mock 章节正文：与 mock 书架的本地章数对齐
+/// （111 本地 10 章、222 本地 5 章、333 本地 0 章），
+/// 存储格式与真机落盘一致（标题行+空行+段落逐行）。
+/// 每章约两页（16px 默认版式），够演示翻页与跨章。
+/// 正文用常用字写成（GB2312 子集内），避免缺字 □。
+#[cfg(feature = "qemu")]
+fn mock_chapter_text(book_id: &str, chapter_index: u32) -> Option<String> {
+    let (book, local) = match book_id {
+        "111" => ("山外山", 10),
+        "222" => ("雾桥夜话集", 5),
+        _ => return None,
+    };
+    if chapter_index >= local {
+        return None;
+    }
+    let n = chapter_index + 1;
+    let paragraphs = [
+        format!("第{n}章的故事，从清晨的雾气里开始。山路弯弯，石阶上还带着夜里的潮气，挑担的人走得很慢，担子两头的水桶轻轻晃着，洒出细细的水花。"),
+        String::from("镇口的老桥已经站了许多年，桥栏上的石狮子被摸得发亮。卖茶的人支起小摊，壶里的水刚烧开，白汽一团一团地往上冒，混在雾里分不清楚。"),
+        String::from("少年背着书箱从桥上走过，心里想着先生昨日说的话：读书不是把字记在纸上，而是把路走进心里。他走一步，默念一句，脚步越来越稳。"),
+        String::from("半山腰有一座小亭，亭里坐着看山的人。老人说，山外还有山，河外还有河，人这一辈子，就是从一座山走到另一座山，中间歇脚的地方叫做日子。"),
+        String::from("风从松林里穿过来，带着松针和泥土的味道。少年停下来，望着远处层层叠叠的山影，忽然明白，路再长，也是一步一步走出来的，不必着急。"),
+        String::from("太阳升起来的时候，雾气慢慢散了。镇子里的炊烟一缕一缕飘向天空，桥下的河水亮得像一条银带。少年加快脚步，向着书院的方向走去。"),
+    ];
+    let mut text = format!("第{n}章 {book}（mock）\n\n");
+    for paragraph in &paragraphs {
+        text.push_str(paragraph);
+        text.push('\n');
+    }
+    Some(text)
 }

@@ -32,6 +32,33 @@
 //! - **char_offset** (bits 31..=0): full `u32` char offset into the
 //!   book's text (chars, not bytes — matches [`crate::layout::Line`]
 //!   offsets and survives re-pagination).
+//!
+//! # Shelf bookmark (version 2, [`ShelfBookmark`])
+//!
+//! Real sync-service book ids are numeric strings up to 19 digits
+//! — they do not fit a `u32` (or leave room for chapter + offset
+//! in a `u64`), so the firmware's reading bookmark cannot store
+//! the id itself. Instead version 2 stores the book's **shelf
+//! index** plus a 10-bit check value derived from the id string:
+//!
+//! ```text
+//!  63..60 59..50      49..40   39..20         19..0
+//! ┌──────┬───────────┬────────┬──────────────┬──────────────┐
+//! │ ver=2│ shelf_idx │ check  │ chapter_idx  │ char_offset  │
+//! │  (4) │   (10)    │  (10)  │    (20)      │    (20)      │
+//! └──────┴───────────┴────────┴──────────────┴──────────────┘
+//! ```
+//!
+//! The shelf only ever appends (search-add) and its TF index
+//! preserves order, so the index is stable across reboots; if the
+//! shelf is ever reordered or the book removed, the check value
+//! mismatches and the caller ignores the bookmark instead of
+//! opening the wrong book (1/1024 false-accept on a collision).
+//! Chapter index and char offset are 20 bits each (about a
+//! million chapters / a million chars per chapter — far beyond
+//! real chapters); out-of-range values clamp on construction
+//! rather than truncating into a different position silently
+//! wrapping. Still one NVS key, still atomic.
 
 /// A reading position: which book, and how far into it (in chars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +114,99 @@ impl Bookmark {
     }
 }
 
+/// Version-2 reading bookmark: shelf index + id check + chapter
+/// index + char offset within the chapter, packed into one `u64`
+/// for the same single NVS key. See the module docs for why the
+/// book id itself cannot be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShelfBookmark {
+    /// Index into the local shelf's book list (0-based).
+    pub shelf_index: usize,
+    /// 10-bit check derived from the book id string
+    /// ([`ShelfBookmark::check_for`]).
+    pub book_check: u16,
+    /// 0-based chapter index within the book.
+    pub chapter_index: u32,
+    /// Char offset of the current page within the chapter body.
+    pub char_offset: u32,
+}
+
+impl ShelfBookmark {
+    /// Layout version stored in bits 63..=60.
+    pub const VERSION: u64 = 2;
+    /// Largest shelf index representable in 10 bits.
+    pub const MAX_SHELF_INDEX: usize = (1 << 10) - 1;
+    /// Largest chapter index / char offset representable in 20 bits.
+    pub const MAX_FIELD: u32 = (1 << 20) - 1;
+
+    const CHECK_MASK: u64 = 0x3FF;
+    const FIELD_MASK: u64 = 0xF_FFFF;
+
+    /// Build from a live reading position. Chapter/offset clamp
+    /// to the 20-bit field (a longer chapter resumes near its
+    /// end, never wraps to its start); a shelf index beyond the
+    /// format returns `None` instead of pointing at another book.
+    pub fn new(
+        shelf_index: usize,
+        book_id: &str,
+        chapter_index: u32,
+        char_offset: u32,
+    ) -> Option<Self> {
+        if shelf_index > Self::MAX_SHELF_INDEX {
+            return None;
+        }
+        Some(Self {
+            shelf_index,
+            book_check: Self::check_for(book_id),
+            chapter_index: chapter_index.min(Self::MAX_FIELD),
+            char_offset: char_offset.min(Self::MAX_FIELD),
+        })
+    }
+
+    /// 10-bit check value for a book id string. FNV-1a folded to
+    /// 10 bits — a reorder detector, not a security hash.
+    pub fn check_for(book_id: &str) -> u16 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in book_id.bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        ((hash >> 10) ^ hash) as u16 & (Self::CHECK_MASK as u16)
+    }
+
+    /// True when this bookmark still points at `book_id` sitting
+    /// at `shelf_index` on the shelf (i.e. the shelf was not
+    /// reordered under it).
+    pub fn matches(&self, shelf_index: usize, book_id: &str) -> bool {
+        self.shelf_index == shelf_index && self.book_check == Self::check_for(book_id)
+    }
+
+    pub fn pack(&self) -> u64 {
+        (Self::VERSION << 60)
+            | ((self.shelf_index as u64 & Self::CHECK_MASK) << 50)
+            | ((u64::from(self.book_check) & Self::CHECK_MASK) << 40)
+            | ((u64::from(self.chapter_index) & Self::FIELD_MASK) << 20)
+            | (u64::from(self.char_offset) & Self::FIELD_MASK)
+    }
+
+    /// Unpack a raw NVS value. Returns `None` for `0` (no
+    /// bookmark), for version-1 values and for the firmware's
+    /// old placeholder packing (`book_id << 32 | offset` with a
+    /// small book id reads as version 0) — all mean "no usable
+    /// reading position, start from the shelf".
+    pub fn unpack(raw: u64) -> Option<Self> {
+        if raw >> 60 != Self::VERSION {
+            return None;
+        }
+        Some(Self {
+            shelf_index: ((raw >> 50) & Self::CHECK_MASK) as usize,
+            book_check: ((raw >> 40) & Self::CHECK_MASK) as u16,
+            chapter_index: ((raw >> 20) & Self::FIELD_MASK) as u32,
+            char_offset: (raw & Self::FIELD_MASK) as u32,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +255,31 @@ mod tests {
             let raw = (version << 60) | (7u64 << 32) | 99;
             assert_eq!(Bookmark::unpack(raw), None, "version {version}");
         }
+    }
+
+    #[test]
+    fn shelf_bookmark_round_trip_and_match() {
+        let bm = ShelfBookmark::new(3, "7234567890123456789", 42, 12_345).unwrap();
+        assert_eq!(ShelfBookmark::unpack(bm.pack()), Some(bm));
+        assert!(bm.matches(3, "7234567890123456789"));
+        assert!(!bm.matches(2, "7234567890123456789"), "moved on shelf");
+        assert!(!bm.matches(3, "111"), "different book at same slot");
+        // Extremes round-trip; fields clamp instead of wrapping.
+        let max =
+            ShelfBookmark::new(ShelfBookmark::MAX_SHELF_INDEX, "1", u32::MAX, u32::MAX).unwrap();
+        assert_eq!(max.chapter_index, ShelfBookmark::MAX_FIELD);
+        assert_eq!(ShelfBookmark::unpack(max.pack()), Some(max));
+        assert!(ShelfBookmark::new(ShelfBookmark::MAX_SHELF_INDEX + 1, "1", 0, 0).is_none());
+    }
+
+    #[test]
+    fn shelf_bookmark_rejects_old_formats() {
+        assert_eq!(ShelfBookmark::unpack(0), None);
+        // Version-1 Bookmark values are not shelf bookmarks.
+        let v1 = Bookmark::new(7, 99).try_pack().unwrap();
+        assert_eq!(ShelfBookmark::unpack(v1), None);
+        // Firmware placeholder packing (book_id 0, offset only).
+        assert_eq!(ShelfBookmark::unpack(4096), None);
     }
 
     #[test]
