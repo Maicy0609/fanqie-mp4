@@ -26,6 +26,7 @@ fn main() {
         .unwrap_or("http://127.0.0.1:18921");
     let token = args.get(2).map(String::as_str).unwrap_or("fqtest");
     let query = args.get(3).map(String::as_str).unwrap_or("剑来");
+    let search_only = args.iter().any(|a| a == "--search-only");
 
     let cfg = match SyncConfig::new(base, token) {
         Ok(c) => c,
@@ -75,6 +76,9 @@ fn main() {
             Err(e) => println!("[search] 传输失败：{e}"),
         },
         Err(e) => println!("[search] 请求构造失败：{e:?}"),
+    }
+    if search_only {
+        return;
     }
     pace();
 
