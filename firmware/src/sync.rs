@@ -18,11 +18,16 @@
 //! ## 省电口径
 //!
 //! 不自动联网：构造、进屏都不发请求；只有用户手动点
-//! 「开始同步」/搜索/「同步更新」才联网。搜索与一键
+//! 「开始同步」/搜索/更新屏「同步更新·每本100章」或
+//! 「强制下载全部」/读完提醒屏下载键才联网。搜索与一键
 //! 更新在 Wi-Fi 未连接时用已保存凭证自动连（不扫描，
 //! 见 wifi::WifiService::connect_saved_blocking），
 //! 结束后断开本次自动连的连接省电；用户手动连的
 //! 不断。账号「开始同步」仍要求已连接、只提示。
+//! 下载策略（Maicy 2026-12-26）：普通更新每本单次
+//! 最多 100 章（新书本地 0 章与已有本地章节同一上限），
+//! 更新屏「强制下载全部」对书架全部书不受上限一次
+//! 下完远端缺失；读完提醒屏两条下载路只针对当前书。
 //! 一键更新正文走 UpdateFlow 的 chapters/batch 分批
 //! （20 章/批、单章回退，状态机内部决定），固件只按
 //! 动作驱动：Http 阻塞执行、ChapterReady 逐章落盘；
@@ -94,6 +99,11 @@ pub struct SyncService {
     update_headline: String,
     update_detail: String,
     update_failed: bool,
+    /// 上一轮更新的强制口径与范围（None=书架全部书）：
+    /// 失败后「重试更新」按原口径续跑；换口径点选则
+    /// 新建状态机按当前书架重检。
+    last_update_force_all: bool,
+    last_update_only_book_id: Option<String>,
     /// 同步屏提示行（未连 Wi-Fi 等本地拦截原因）。
     notice: Option<String>,
     /// 上次节流请求（account/补书名目录）开始时刻，
@@ -120,8 +130,10 @@ impl SyncService {
             search_query: String::new(),
             update_flow: None,
             update_headline: String::from("一键更新"),
-            update_detail: String::from("点「同步更新」检测并下载新章节"),
+            update_detail: String::from("同步更新每本最多100章，或强制下载全部"),
             update_failed: false,
+            last_update_force_all: false,
+            last_update_only_book_id: None,
             notice: None,
             last_paced_at: None,
         }
@@ -408,6 +420,50 @@ impl SyncService {
         self.update_failed
     }
 
+    /// 更新屏选择态横幅细节：书架本地/远端章数汇总
+    /// （远端未知单独计数，不拿未知当 0 章吓人）。
+    pub fn update_choice_detail(&self) -> String {
+        let books = self.shelf.books();
+        let local: u64 = books
+            .iter()
+            .map(|b| u64::from(b.local_latest_chapter))
+            .sum();
+        let remote: u64 = books
+            .iter()
+            .filter_map(|b| b.remote_latest_chapter)
+            .map(u64::from)
+            .sum();
+        let unknown = books
+            .iter()
+            .filter(|b| b.remote_latest_chapter.is_none())
+            .count();
+        if unknown > 0 {
+            format!(
+                "书架 {} 本 · 本地 {} 章 / 远端 {} 章（{} 本远端未知）",
+                books.len(),
+                local,
+                remote,
+                unknown
+            )
+        } else {
+            format!(
+                "书架 {} 本 · 本地 {} 章 / 远端 {} 章",
+                books.len(),
+                local,
+                remote
+            )
+        }
+    }
+
+    /// 上一轮更新参数（force_all, 只更新哪本）：失败后
+    /// 「重试更新」原样传回 [`Self::run_update`] 续跑。
+    pub fn update_retry_params(&self) -> (bool, Option<String>) {
+        (
+            self.last_update_force_all,
+            self.last_update_only_book_id.clone(),
+        )
+    }
+
     /// 搜索小说（阻塞执行一个请求）。调用方负责先连
     /// Wi-Fi（已存凭证自动连）与事后断开省电；本方法
     /// 只发请求+解析，结果存 search_hits 供结果屏画。
@@ -486,20 +542,39 @@ impl SyncService {
     /// 已有、重试续跑不重下）。`progress(headline,
     /// detail)` 在每个 UpdateEvent 时回调，调用方刷屏。
     /// 调用方负责 Wi-Fi 自动连与事后断开省电。
+    /// `force_all` 强制下载全部（不受每本单次 100 章
+    /// 上限）；`only_book_id` 只更新一本（读完提醒屏
+    /// 两条下载路），None 为书架全部书（更新屏两键）。
     /// QEMU：mock 假进度演示（注明 mock，不联网不落盘）。
-    pub fn run_update(&mut self, progress: &mut dyn FnMut(&str, &str)) {
+    pub fn run_update(
+        &mut self,
+        progress: &mut dyn FnMut(&str, &str),
+        force_all: bool,
+        only_book_id: Option<&str>,
+    ) {
+        // last_* 由 real/mock 在判定完续跑口径后写入
+        // （real 要先拿旧值比对是否同口径续跑）。
+        log::info!(
+            "sync: update start force_all={force_all} only_book={}",
+            only_book_id.unwrap_or("-")
+        );
         #[cfg(feature = "qemu")]
         {
-            self.run_update_mock(progress);
+            self.run_update_mock(progress, force_all, only_book_id);
         }
         #[cfg(not(feature = "qemu"))]
         {
-            self.run_update_real(progress);
+            self.run_update_real(progress, force_all, only_book_id);
         }
     }
 
     #[cfg(not(feature = "qemu"))]
-    fn run_update_real(&mut self, progress: &mut dyn FnMut(&str, &str)) {
+    fn run_update_real(
+        &mut self,
+        progress: &mut dyn FnMut(&str, &str),
+        force_all: bool,
+        only_book_id: Option<&str>,
+    ) {
         if self.shelf.is_empty() {
             self.set_update("书架是空的", "先搜索加入书籍，再同步更新", true, progress);
             return;
@@ -513,22 +588,33 @@ impl SyncService {
             );
             return;
         }
-        // 失败/取消后保留同一状态机重试续跑；其余情况
-        // （首次/已完成）新建，按当前书架快照重新检测。
+        // 失败/取消后同口径（force_all 与范围都一致）保留
+        // 同一状态机重试续跑；换口径/首次/已完成则新建，
+        // 按当前书架快照重新检测（已下载章节在书架里，
+        // 不重下）。last_* 还是上一轮参数，先比对再覆盖。
         let resumable = self.update_flow.as_ref().is_some_and(|flow| {
             matches!(
                 flow.state(),
                 UpdateState::Failed { .. } | UpdateState::Cancelled { .. }
-            )
-        });
+            ) && flow.force_all() == force_all
+        }) && self.last_update_only_book_id.as_deref() == only_book_id;
+        self.last_update_force_all = force_all;
+        self.last_update_only_book_id = only_book_id.map(String::from);
         if !resumable {
             self.update_flow = Some(UpdateFlow::new(self.flow.config().cloned()));
         }
         let mut flow = self.update_flow.take().expect("update flow present");
+        let books: Vec<LocalBook> = self
+            .shelf
+            .books()
+            .iter()
+            .filter(|b| only_book_id.is_none_or(|id| b.book_id == id))
+            .cloned()
+            .collect();
         let mut step = if resumable {
             flow.retry()
         } else {
-            flow.start(self.shelf.books().to_vec())
+            flow.start_with_force_all(books, force_all)
         };
         let mut persist_failed: Option<String> = None;
         loop {
@@ -722,15 +808,26 @@ impl SyncService {
 
     /// QEMU mock 一键更新：假书架逐章假进度，逐步
     /// 回调刷屏并短暂停顿，让串口注入能截到进度屏。
+    /// 下载策略与真机同口径：普通更新每本最多 100 章、
+    /// force_all 不截断、only_book_id 只更新一本。
     /// 文案全程注明 mock，不联网、不落盘。
     #[cfg(feature = "qemu")]
-    fn run_update_mock(&mut self, progress: &mut dyn FnMut(&str, &str)) {
-        let books: Vec<(String, u32, u32)> = self
+    fn run_update_mock(
+        &mut self,
+        progress: &mut dyn FnMut(&str, &str),
+        force_all: bool,
+        only_book_id: Option<&str>,
+    ) {
+        self.last_update_force_all = force_all;
+        self.last_update_only_book_id = only_book_id.map(String::from);
+        let books: Vec<(String, String, u32, u32)> = self
             .shelf
             .books()
             .iter()
+            .filter(|b| only_book_id.is_none_or(|id| b.book_id == id))
             .map(|b| {
                 (
+                    b.book_id.clone(),
                     b.title.clone(),
                     b.local_latest_chapter,
                     b.remote_latest_chapter.unwrap_or(b.local_latest_chapter),
@@ -739,7 +836,7 @@ impl SyncService {
             .collect();
         let mut downloaded = 0usize;
         let mut updated_books = 0usize;
-        for (pos, (title, local, remote)) in books.iter().enumerate() {
+        for (pos, (book_id, title, local, remote)) in books.iter().enumerate() {
             self.set_update(
                 "更新中（mock）",
                 &format!("检测（{}/{}）：《{}》…", pos + 1, books.len(), title),
@@ -747,12 +844,26 @@ impl SyncService {
                 progress,
             );
             std::thread::sleep(Duration::from_millis(600));
-            // 与真机口径一致：每本单次最多下 100 章
-            // （MAX_CHAPTERS_PER_UPDATE），mock 进度按
-            // 每 10 章一报快进演示，不逐章等。
-            let pending = remote
-                .saturating_sub(*local)
-                .min(sync_client::MAX_CHAPTERS_PER_UPDATE as u32);
+            // 与真机口径一致：普通更新每本单次最多下
+            // 100 章（MAX_CHAPTERS_PER_UPDATE），强制
+            // 下载全部不截断；mock 进度按每 10 章一报
+            // 快进演示，不逐章等。
+            let missing = remote.saturating_sub(*local);
+            let pending = if force_all {
+                missing
+            } else {
+                missing.min(sync_client::MAX_CHAPTERS_PER_UPDATE as u32)
+            };
+            self.set_update(
+                "更新中（mock）",
+                &format!(
+                    "《{}》本地 {} 章 / 远端 {} 章，待下载 {} 章",
+                    title, local, remote, pending
+                ),
+                false,
+                progress,
+            );
+            std::thread::sleep(Duration::from_millis(400));
             if pending > 0 {
                 updated_books += 1;
             }
@@ -777,8 +888,7 @@ impl SyncService {
                 std::thread::sleep(Duration::from_millis(250));
             }
             // mock 推进 RAM 书架章数，书架屏能看到变化。
-            let book_id = self.shelf.books()[pos].book_id.clone();
-            self.shelf.mark_downloaded(&book_id, local + pending);
+            self.shelf.mark_downloaded(book_id, local + pending);
         }
         self.set_update(
             "更新完成（mock）",

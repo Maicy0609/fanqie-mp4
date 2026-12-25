@@ -1526,9 +1526,12 @@ impl Display {
         self.draw_button(crate::ui::library_page_button_rect(1), "下一页", false);
     }
 
-    /// 一键更新进度屏：大横幅（标题+进度细节）、说明、
-    /// 重试/返回书架两键。阻塞执行期间靠回调反复调用
-    /// 本方法刷屏；完成/失败后停在本屏等点按。
+    /// 一键更新屏：大横幅（标题+本地/远端汇总或进度
+    /// 细节）、说明、三键（同步更新·每本100章 / 强制
+    /// 下载全部 / 返回书架；失败后第一键变重试更新）。
+    /// 进屏不联网，点下载键才阻塞执行、靠回调反复调用
+    /// 本方法刷屏；完成/失败后停在本屏等点按。几何与
+    /// 命中同在 ui 模块，颜色全走 theme token。
     pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool) {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("一键更新");
@@ -1554,15 +1557,87 @@ impl Display {
         for (i, line) in lines.iter().take(2).enumerate() {
             self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
         }
-        self.draw_centered("更新后自动断开 Wi-Fi 省电", 210, 13, self.theme.muted565());
         self.draw_centered(
-            "失败保留已下载章节，可重试续跑",
-            236,
+            "同步更新每本最多100章 · 强制下载全部不受上限",
+            188,
             13,
             self.theme.muted565(),
         );
-        self.draw_button(crate::ui::update_button_rect(0), "重试更新", failed);
-        self.draw_button(crate::ui::update_button_rect(1), "返回书架", false);
+        let primary = if failed {
+            "重试更新"
+        } else {
+            "同步更新 · 每本100章"
+        };
+        self.draw_button(crate::ui::update_button_rect(0), primary, true);
+        self.draw_button(crate::ui::update_button_rect(1), "强制下载全部", false);
+        self.draw_button(crate::ui::update_button_rect(2), "返回书架", false);
+        self.draw_centered(
+            "更新后自动断开 Wi-Fi 省电 · 失败可重试续跑",
+            424,
+            12,
+            self.theme.muted565(),
+        );
+    }
+
+    /// 读完下载提醒屏：本地最后一章读完、远端还有时
+    /// 弹出。大横幅（本地/远端/还差章数）+ 说明 + 四键
+    /// （再下100章 / 强制下载全部 / 返回书架 / 继续
+    /// 停留，文案取 DownloadChoice::label）。不自动
+    /// 联网，点下载键才走同步更新（main 分发）；几何
+    /// 与命中同在 ui 模块，颜色全走 theme token，
+    /// 深色模式不漏浅色块。
+    pub fn render_download_prompt(&mut self, session: &reader_core::ReadingSession) {
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("本地已读完");
+        let banner = crate::ui::update_banner_rect();
+        self.framebuffer.fill_rect(
+            banner.x,
+            banner.y,
+            banner.w,
+            banner.h,
+            self.theme.accent565(),
+        );
+        self.framebuffer.stroke_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            self.theme.border565(),
+        );
+        self.draw_centered(
+            "已读完本地最后一章",
+            i32::from(banner.y) + 48,
+            24,
+            self.theme.on_accent565(),
+        );
+        if let Some(prompt) = session.download_prompt() {
+            let detail = prompt.message(session.book_title());
+            let lines = self.wrap_text(&detail, 15, i32::from(banner.w) - 28);
+            for (i, line) in lines.iter().take(2).enumerate() {
+                self.draw_centered(
+                    line,
+                    i32::from(banner.y) + 82 + i as i32 * 24,
+                    15,
+                    self.theme.on_accent565(),
+                );
+            }
+        }
+        self.draw_centered("不自动联网 · 点选后才下载", 188, 13, self.theme.muted565());
+        for (index, choice) in [
+            reader_core::DownloadChoice::Next100,
+            reader_core::DownloadChoice::ForceAll,
+            reader_core::DownloadChoice::BackToShelf,
+            reader_core::DownloadChoice::Stay,
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.draw_button(
+                crate::ui::download_prompt_button_rect(index),
+                choice.label(),
+                index == 0,
+            );
+        }
     }
 
     /// 通用阻塞进度屏（连 Wi-Fi/搜索中）：大横幅标题+

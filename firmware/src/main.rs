@@ -74,8 +74,9 @@ use reader_core::{
 /// 由 reader-core `Nav` 状态机决定，本枚举是它的固件侧展开：
 /// Nav 的 Ebook(Settings) 在这里细分为 Settings/Wifi/Sync/
 /// ServerKeyboard/PinManage/PinSetup 子屏，Ebook(Shelf) 细分为
-/// Shelf/Search/SearchResults/Update 子屏，Ebook(Reading) 即
-/// Reading（本地章节）。子屏之间不惊动 Nav，进出子屏组时才
+/// Shelf/Search/SearchResults/Update 子屏，Ebook(Reading) 细分
+/// 为 Reading（本地章节）与 DownloadPrompt（读完下载提醒）。
+/// 子屏之间不惊动 Nav，进出子屏组时才
 /// 喂 NavEvent（OpenSettings/Back 等），保证两边状态不漂移。
 /// 不要在此长出第二套顶层导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,13 +88,16 @@ enum Screen {
     /// 占位应用「敬请期待」页。
     Placeholder(AppId),
     Reading,
-    /// 本地书架（阅读中间热区进；搜索/同步更新/设置入口）。
+    /// 读完下载提醒（本地读完、远端还有时由阅读页弹出；
+    /// 再下100章/强制下载全部/返回书架/继续停留，不自动联网）。
+    DownloadPrompt,
+    /// 本地书架（阅读中间热区进；搜索/更新/设置入口）。
     Shelf,
     /// 搜索屏：拼音输入法 + 英文键盘。
     Search,
     /// 搜索结果（点行加入本地书架）。
     SearchResults,
-    /// 一键更新进度/汇总屏。
+    /// 一键更新屏（选择同步更新/强制下载全部 + 进度/汇总）。
     Update,
     Settings,
     /// PIN 管理页（已设 PIN：更改/关闭/返回设置）。
@@ -520,6 +524,29 @@ fn main() {
                                 }
                             };
                         }
+                        Screen::DownloadPrompt => {
+                            screen = handle_download_prompt_tap(
+                                point.x,
+                                point.y,
+                                &mut display,
+                                wifi_service.as_mut(),
+                                &mut sync_service,
+                                &mut ui_state,
+                                &mut reading,
+                                &mut nav,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                reading.as_ref(),
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
                         Screen::Shelf => {
                             screen = handle_shelf_tap(
                                 point.x,
@@ -763,6 +790,23 @@ fn main() {
         if let Some(dir) = page_turn {
             idle.note_activity(now_secs);
             let moved = turn_page(dir, &mut reading, &sync_service);
+            // 本地读完且远端还有：弹下载提醒屏（不自动
+            // 联网，用户点选下载路才走同步更新流程）。
+            if screen == Screen::Reading
+                && reading
+                    .as_ref()
+                    .is_some_and(|session| session.download_prompt().is_some())
+            {
+                if let Some(session) = reading.as_ref() {
+                    log::info!(
+                        "reading: download prompt book={} local={} remote={:?}",
+                        session.book_id(),
+                        session.local_chapters(),
+                        session.remote_chapters()
+                    );
+                }
+                screen = Screen::DownloadPrompt;
+            }
             // 顺序（方案书 §5.3/§5.4）：先整帧刷新，后写书签 commit。
             render_screen(
                 &mut display,
@@ -857,6 +901,10 @@ fn render_screen(
         Screen::Placeholder(app) => display.render_placeholder(app),
         Screen::Reading => match reading {
             Some(session) => display.render_reading(session),
+            None => display.render_reading_empty(),
+        },
+        Screen::DownloadPrompt => match reading {
+            Some(session) => display.render_download_prompt(session),
             None => display.render_reading_empty(),
         },
         Screen::Shelf => display.render_shelf(
@@ -1404,17 +1452,17 @@ fn visible_on_page(total: usize, page: usize) -> usize {
 
 /// 书架屏点按：搜索/更新/阅读/设置/主屏五键 + 点书打开
 /// 本地章节阅读 + 列表翻页。
-/// 同步更新是阻塞联网入口：自动连已存 Wi-Fi →
-/// UpdateFlow 逐本检测逐章下载（进度回调刷屏）→
-/// 断开 Wi-Fi 省电（仅本次自动连的）。
-// 参数即 main 持有的服务集合（显示/Wi-Fi/同步/UI 状态/
-// 阅读会话/字号），打包成结构体只为过 lint 不划算。
+/// 「更新」先进更新屏选下载方式（进屏不联网）：同步
+/// 更新每本最多 100 章，或强制下载全部；点下载键才
+/// 自动连已存 Wi-Fi 阻塞下载（handle_update_tap）。
+// 参数即 main 持有的服务集合（同步/UI 状态/阅读会话/
+// 字号），打包成结构体只为过 lint 不划算。
 #[allow(clippy::too_many_arguments)]
 fn handle_shelf_tap(
     x: u16,
     y: u16,
-    display: &mut Option<display::Display>,
-    wifi_service: Option<&mut wifi::WifiService>,
+    _display: &mut Option<display::Display>,
+    _wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
     reading: &mut Option<ReadingSession>,
@@ -1429,7 +1477,11 @@ fn handle_shelf_tap(
             Screen::Search
         }
         Some(ui::ShelfTap::SyncUpdate) => {
-            run_update_blocking(display, wifi_service, sync_service, ui_state)
+            // 先进更新屏选下载方式（进屏不联网）：同步
+            // 更新每本最多 100 章，或强制下载全部。
+            let detail = sync_service.update_choice_detail();
+            sync_service.set_update_message("一键更新", &detail, false);
+            Screen::Update
         }
         Some(ui::ShelfTap::Reading) => {
             if let Some(session) = reading.as_mut() {
@@ -1440,6 +1492,7 @@ fn handle_shelf_tap(
                     .find(|b| b.book_id == session.book_id())
                 {
                     session.set_local_chapters(book.local_latest_chapter);
+                    session.set_remote_chapters(book.remote_latest_chapter);
                 }
                 nav.handle(NavEvent::OpenBook);
                 Screen::Reading
@@ -1496,9 +1549,10 @@ fn open_book(
         .as_ref()
         .is_some_and(|r| r.book_id() == book.book_id)
     {
-        // 书架可能刚同步更新过本地章数，刷新后再回阅读页。
+        // 书架可能刚同步更新过本地/远端章数，刷新后再回阅读页。
         if let Some(session) = reading.as_mut() {
             session.set_local_chapters(book.local_latest_chapter);
+            session.set_remote_chapters(book.remote_latest_chapter);
         }
         ui_state.shelf_notice = None;
         return Screen::Reading;
@@ -1522,7 +1576,7 @@ fn open_book(
                 book.display_title(),
                 book.local_latest_chapter
             );
-            *reading = Some(ReadingSession::open(
+            let mut session = ReadingSession::open(
                 index,
                 book.book_id.clone(),
                 book.display_title(),
@@ -1531,7 +1585,9 @@ fn open_book(
                 &text,
                 reader_core::reading_layout(font_px),
                 Resume::Start,
-            ));
+            );
+            session.set_remote_chapters(book.remote_latest_chapter);
+            *reading = Some(session);
             ui_state.shelf_notice = None;
             Screen::Reading
         }
@@ -1576,7 +1632,7 @@ fn restore_reading(
                 bookmark.chapter_index + 1,
                 bookmark.char_offset
             );
-            Some(ReadingSession::open(
+            let mut session = ReadingSession::open(
                 bookmark.shelf_index,
                 book.book_id.clone(),
                 book.display_title(),
@@ -1585,7 +1641,9 @@ fn restore_reading(
                 &text,
                 reader_core::reading_layout(font_px),
                 Resume::CharOffset(bookmark.char_offset),
-            ))
+            );
+            session.set_remote_chapters(book.remote_latest_chapter);
+            Some(session)
         }
         Err(message) => {
             log::warn!("reading: restore failed: {message}");
@@ -1606,13 +1664,14 @@ fn turn_page(
     let Some(session) = reading.as_mut() else {
         return false;
     };
-    // 同步更新可能刚下载了新章节，本地章数以书架为准。
+    // 同步更新可能刚下载了新章节，本地/远端章数以书架为准。
     if let Some(book) = sync_service
         .shelf_books()
         .iter()
         .find(|b| b.book_id == session.book_id())
     {
         session.set_local_chapters(book.local_latest_chapter);
+        session.set_remote_chapters(book.remote_latest_chapter);
     }
     let outcome = if dir > 0 {
         session.next_page()
@@ -1797,7 +1856,10 @@ fn handle_results_tap(
     }
 }
 
-/// 更新屏点按：重试更新（失败续跑）/返回书架。
+/// 更新屏点按：同步更新（每本最多 100 章；上一轮失败
+/// 时为重试续跑、原口径不变）/ 强制下载全部（书架
+/// 全部书不受上限）/ 返回书架。进屏不联网，点下载
+/// 键才走 run_update_blocking 自动连 Wi-Fi。
 fn handle_update_tap(
     x: u16,
     y: u16,
@@ -1807,11 +1869,72 @@ fn handle_update_tap(
     ui_state: &mut UiState,
 ) -> Screen {
     match ui::update_tap_at(x, y) {
-        Some(ui::UpdateTap::Retry) => {
-            run_update_blocking(display, wifi_service, sync_service, ui_state)
+        Some(ui::UpdateTap::SyncUpdate) => {
+            if sync_service.update_failed() {
+                let (force_all, only_book_id) = sync_service.update_retry_params();
+                run_update_blocking(
+                    display,
+                    wifi_service,
+                    sync_service,
+                    ui_state,
+                    force_all,
+                    only_book_id.as_deref(),
+                )
+            } else {
+                run_update_blocking(display, wifi_service, sync_service, ui_state, false, None)
+            }
+        }
+        Some(ui::UpdateTap::ForceAll) => {
+            run_update_blocking(display, wifi_service, sync_service, ui_state, true, None)
         }
         Some(ui::UpdateTap::Back) => Screen::Shelf,
         None => Screen::Update,
+    }
+}
+
+/// 读完下载提醒屏点按：再下100章/强制下载全部只针对
+/// 当前书走同步更新流程（自动连 Wi-Fi 等与更新屏
+/// 同一路径，下载完停更新屏看汇总）；返回书架/继续
+/// 停留不联网。提醒产生本身从不联网，必须点选。
+#[allow(clippy::too_many_arguments)]
+fn handle_download_prompt_tap(
+    x: u16,
+    y: u16,
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    nav: &mut Nav,
+) -> Screen {
+    let Some(choice) = ui::download_prompt_choice_at(x, y) else {
+        return Screen::DownloadPrompt;
+    };
+    let Some(session) = reading.as_mut() else {
+        return Screen::Shelf;
+    };
+    let book_id = session.book_id().to_string();
+    let force_all = session.resolve_download_prompt(choice);
+    log::info!("reading: download prompt choice={choice:?} book={book_id} force_all={force_all:?}");
+    match choice {
+        reader_core::DownloadChoice::Next100 | reader_core::DownloadChoice::ForceAll => {
+            // 更新屏是书架子屏：Nav 先 Reading→Shelf，
+            // 下载完返回书架、点「阅读」回阅读页。
+            nav.handle(NavEvent::Back);
+            run_update_blocking(
+                display,
+                wifi_service,
+                sync_service,
+                ui_state,
+                force_all.unwrap_or(false),
+                Some(&book_id),
+            )
+        }
+        reader_core::DownloadChoice::BackToShelf => {
+            nav.handle(NavEvent::Back);
+            Screen::Shelf
+        }
+        reader_core::DownloadChoice::Stay => Screen::Reading,
     }
 }
 
@@ -1900,11 +2023,16 @@ fn run_search_blocking(
 /// 阻塞一键更新：自动连 Wi-Fi → UpdateFlow 动作驱动
 /// （进度事件回调刷更新屏）→ 断开自动连的 Wi-Fi →
 /// 停在更新屏看汇总/失败（可重试续跑）。
+/// `force_all` 强制下载全部不受每本 100 章上限；
+/// `only_book_id` 只更新一本（读完提醒屏），None 为
+/// 书架全部书（更新屏两键）。
 fn run_update_blocking(
     display: &mut Option<display::Display>,
     mut wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
+    force_all: bool,
+    only_book_id: Option<&str>,
 ) -> Screen {
     if sync_service.shelf_books().is_empty() {
         ui_state.shelf_notice = Some(String::from("书架是空的，先搜索加入书籍"));
@@ -1924,7 +2052,7 @@ fn run_update_blocking(
                 let _ = d.flush_full_frame();
             }
         };
-        sync_service.run_update(&mut progress);
+        sync_service.run_update(&mut progress, force_all, only_book_id);
     }
     disconnect_if_auto(wifi_service, auto_connected);
     Screen::Update

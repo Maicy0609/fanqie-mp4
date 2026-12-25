@@ -630,37 +630,82 @@ pub fn results_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ResultsTap
     library_row_at(x, y, visible_count).map(ResultsTap::Row)
 }
 
-// ---- 一键更新进度屏几何 ----
+// ---- 一键更新屏几何 ----
 //
-// 大横幅（状态标题+进度细节）+ 明细行 + 底部两键
-// （重试更新 / 返回书架）。更新阻塞执行期间点按不处理，
-// 两键在完成/失败后生效；进度靠阻塞循环里回调刷屏。
+// 书架「更新」先进本屏选下载方式（进屏不联网）：
+// 大横幅（本地/远端汇总或进度细节）+ 说明行 + 三个
+// 纵向大按钮（同步更新·每本100章 / 强制下载全部 /
+// 返回书架，56px 高）。点下载键才自动连 Wi-Fi 阻塞
+// 执行，期间点按不处理、进度靠回调刷屏；失败后第一
+// 键变「重试更新」续跑上一轮（范围/强制口径不变）。
 
-/// 更新进度大横幅区域。
+/// 更新屏大横幅区域。
 pub fn update_banner_rect() -> Rect {
     Rect::new(8, 44, board::LCD_WIDTH - 16, 120)
 }
 
-/// 更新屏底部按钮：0=重试更新，1=返回书架。
+/// 更新屏按钮数：同步更新（或重试）/ 强制下载全部 / 返回书架。
+pub const UPDATE_BUTTON_COUNT: usize = 3;
+
+/// 更新屏纵向大按钮：第 `index` 个，高 56px、间距 8px。
 pub fn update_button_rect(index: usize) -> Rect {
-    library_page_button_rect(index)
+    Rect::new(8, 204 + index as u16 * 64, board::LCD_WIDTH - 16, BUTTON_H)
 }
 
 /// 更新屏一次点按的语义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateTap {
-    Retry,
+    /// 同步更新（普通更新，每本单次最多 100 章）；
+    /// 上一轮失败时为重试续跑。
+    SyncUpdate,
+    /// 强制下载全部（书架全部书，远端缺失一次下完）。
+    ForceAll,
     Back,
 }
 
 pub fn update_tap_at(x: u16, y: u16) -> Option<UpdateTap> {
-    if update_button_rect(0).contains(x, y) {
-        Some(UpdateTap::Retry)
-    } else if update_button_rect(1).contains(x, y) {
-        Some(UpdateTap::Back)
-    } else {
-        None
-    }
+    (0..UPDATE_BUTTON_COUNT)
+        .find(|&index| update_button_rect(index).contains(x, y))
+        .map(|index| match index {
+            0 => UpdateTap::SyncUpdate,
+            1 => UpdateTap::ForceAll,
+            _ => UpdateTap::Back,
+        })
+}
+
+// ---- 读完下载提醒屏几何 ----
+//
+// 阅读末页试图进下一章、本地无而远端还有时弹出
+// （reader-core DownloadPrompt）：大横幅（本地/远端
+// 章数）+ 说明行 + 四个纵向大按钮，顺序与
+// reader_core::DownloadChoice 一致（再下100章 /
+// 强制下载全部 / 返回书架 / 继续停留），56px 高。
+// 不自动联网，点下载键才走同步更新流程。
+
+/// 提醒屏按钮数（与 DownloadChoice 四路一致）。
+pub const DOWNLOAD_PROMPT_BUTTON_COUNT: usize = 4;
+
+/// 提醒屏纵向大按钮：第 `index` 个，高 56px、间距 6px。
+pub fn download_prompt_button_rect(index: usize) -> Rect {
+    Rect::new(8, 204 + index as u16 * 62, board::LCD_WIDTH - 16, BUTTON_H)
+}
+
+/// 提醒屏一次点按的语义（命中即对应 DownloadChoice）。
+pub fn download_prompt_choice_at(x: u16, y: u16) -> Option<reader_core::DownloadChoice> {
+    use reader_core::DownloadChoice;
+    [
+        DownloadChoice::Next100,
+        DownloadChoice::ForceAll,
+        DownloadChoice::BackToShelf,
+        DownloadChoice::Stay,
+    ]
+    .into_iter()
+    .enumerate()
+    .find_map(|(index, choice)| {
+        download_prompt_button_rect(index)
+            .contains(x, y)
+            .then_some(choice)
+    })
 }
 
 // ---- 搜索屏（拼音输入法 + 英文键盘）几何 ----
