@@ -116,7 +116,14 @@ fn draw_top_bar(fb: &mut Framebuffer, renderer: &TextRenderer, title: &str) {
     renderer.draw_text(fb, title, MARGIN, baseline, 13.0, fb.theme.ink);
     let status = "21:36 · 电量 --%";
     let w = renderer.text_width(status, 12.0);
-    renderer.draw_text(fb, status, WIDTH as f32 - MARGIN - w, baseline, 12.0, fb.theme.muted);
+    renderer.draw_text(
+        fb,
+        status,
+        WIDTH as f32 - MARGIN - w,
+        baseline,
+        12.0,
+        fb.theme.muted,
+    );
     fb.hline(0, TOP_BAR_H - 1, WIDTH as i32, fb.theme.border);
 }
 
@@ -137,7 +144,11 @@ fn draw_bottom_nav(fb: &mut Framebuffer, renderer: &TextRenderer, cells: &[NavCe
         if i > 0 {
             fb.vline(x as i32, top, BOTTOM_NAV_H, fb.theme.border);
         }
-        let color = if cell.active { fb.theme.accent } else { fb.theme.ink };
+        let color = if cell.active {
+            fb.theme.accent
+        } else {
+            fb.theme.ink
+        };
         let w = renderer.text_width(cell.label, 15.0);
         renderer.draw_text(
             fb,
@@ -183,7 +194,13 @@ pub fn render_page(
     };
     let bar_y = HEIGHT as i32 - BOTTOM_NAV_H - 3;
     fb.fill_rect(0, bar_y, WIDTH as i32, 3, fb.theme.border);
-    fb.fill_rect(0, bar_y, (WIDTH as f32 * progress) as i32, 3, fb.theme.accent);
+    fb.fill_rect(
+        0,
+        bar_y,
+        (WIDTH as f32 * progress) as i32,
+        3,
+        fb.theme.accent,
+    );
 
     // Bottom nav: 主屏 | 书架 | 目录 | progress (display) | 设置.
     // The progress cell is display-only (it replaces the 阅读 tab on
@@ -235,16 +252,37 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
             fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, fb.theme.highlight);
         }
         let title = truncate_text(renderer, title, 16.0, 176.0);
-        renderer.draw_text(fb, &title, MARGIN + 6.0, y as f32 + 26.0, 16.0, fb.theme.ink);
+        renderer.draw_text(
+            fb,
+            &title,
+            MARGIN + 6.0,
+            y as f32 + 26.0,
+            16.0,
+            fb.theme.ink,
+        );
         let meta = format!("{author} · {progress}");
         let meta = truncate_text(renderer, &meta, 12.0, 176.0);
-        renderer.draw_text(fb, &meta, MARGIN + 6.0, y as f32 + 46.0, 12.0, fb.theme.muted);
+        renderer.draw_text(
+            fb,
+            &meta,
+            MARGIN + 6.0,
+            y as f32 + 46.0,
+            12.0,
+            fb.theme.muted,
+        );
         if i == 0 {
             let tag = "在读";
             let tw = renderer.text_width(tag, 12.0);
             let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
             fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, fb.theme.accent);
-            renderer.draw_text(fb, tag, tag_x as f32 + 8.0, y as f32 + 32.0, 12.0, fb.theme.on_accent);
+            renderer.draw_text(
+                fb,
+                tag,
+                tag_x as f32 + 8.0,
+                y as f32 + 32.0,
+                12.0,
+                fb.theme.on_accent,
+            );
         }
         fb.hline(0, y + LIST_ROW_H - 1, WIDTH as i32, fb.theme.border);
     }
@@ -416,7 +454,9 @@ pub fn draw_keypad_keys(
         } else {
             match key.action {
                 KeyAction::Digit(_) => (fb.theme.surface, fb.theme.ink, 20.0),
-                KeyAction::Backspace | KeyAction::Cancel | KeyAction::Clear => (fb.theme.nav_bg, fb.theme.ink, 16.0),
+                KeyAction::Backspace | KeyAction::Cancel | KeyAction::Clear => {
+                    (fb.theme.nav_bg, fb.theme.ink, 16.0)
+                }
                 KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 16.0),
             }
         };
@@ -459,7 +499,13 @@ pub fn render_catalog_jump(
         MIN_TAP_H,
         fb.theme.surface,
     );
-    fb.stroke_rect(MARGIN as i32, input_y, WIDTH as i32 - 16, MIN_TAP_H, fb.theme.border);
+    fb.stroke_rect(
+        MARGIN as i32,
+        input_y,
+        WIDTH as i32 - 16,
+        MIN_TAP_H,
+        fb.theme.border,
+    );
     let baseline = input_y as f32 + 32.0;
     let mut pen = renderer.draw_text(fb, "跳到第 ", MARGIN + 14.0, baseline, 15.0, fb.theme.ink);
     pen = renderer.draw_text(fb, input, pen, baseline + 3.0, 24.0, fb.theme.accent);
@@ -497,7 +543,14 @@ pub fn render_catalog_jump(
             let tw = renderer.text_width(tag, 11.0);
             let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
             fb.fill_rect(tag_x, y + 19, tw as i32 + 16, 18, fb.theme.accent);
-            renderer.draw_text(fb, tag, tag_x as f32 + 8.0, y as f32 + 32.0, 11.0, fb.theme.on_accent);
+            renderer.draw_text(
+                fb,
+                tag,
+                tag_x as f32 + 8.0,
+                y as f32 + 32.0,
+                11.0,
+                fb.theme.on_accent,
+            );
         }
         fb.hline(0, y + LIST_ROW_H - 1, WIDTH as i32, fb.theme.border);
     }
@@ -673,7 +726,14 @@ pub fn render_lock(
         );
         draw_centered(fb, renderer, &text, 238.0, 15.0, fb.theme.accent);
     } else if error {
-        draw_centered(fb, renderer, "密码错误，请重试", 238.0, 15.0, fb.theme.accent);
+        draw_centered(
+            fb,
+            renderer,
+            "密码错误，请重试",
+            238.0,
+            15.0,
+            fb.theme.accent,
+        );
     }
 
     draw_keypad_keys(fb, renderer, &lock_key_rects(), cooldown_secs.is_some());
@@ -790,8 +850,20 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             32.0,
             fb.theme.on_accent,
         );
-        draw_centered_at(fb, renderer, app.name, (x, w), y as f32 + 100.0, 20.0, fb.theme.ink);
-        let sub_color = if app.enabled { fb.theme.muted } else { fb.theme.accent };
+        draw_centered_at(
+            fb,
+            renderer,
+            app.name,
+            (x, w),
+            y as f32 + 100.0,
+            20.0,
+            fb.theme.ink,
+        );
+        let sub_color = if app.enabled {
+            fb.theme.muted
+        } else {
+            fb.theme.accent
+        };
         draw_centered_at(
             fb,
             renderer,
@@ -803,7 +875,14 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
         );
     }
 
-    draw_centered(fb, renderer, "点按方块打开应用", 404.0, 13.0, fb.theme.muted);
+    draw_centered(
+        fb,
+        renderer,
+        "点按方块打开应用",
+        404.0,
+        13.0,
+        fb.theme.muted,
+    );
 }
 
 /// Center text horizontally within `[x, x + w)` (`span` = `(x, w)`).
@@ -897,7 +976,11 @@ fn draw_big_button(
         rect.y as i32,
         rect.w as i32,
         rect.h as i32,
-        if primary { fb.theme.accent } else { fb.theme.border },
+        if primary {
+            fb.theme.accent
+        } else {
+            fb.theme.border
+        },
     );
     let px = 16.0;
     let w = renderer.text_width(label, px);
@@ -919,7 +1002,11 @@ fn draw_signal_bars(fb: &mut Framebuffer, right_x: i32, center_y: i32, bars: u8)
     let total_w = 4 * bar_w + 3 * gap;
     let mut x = right_x - total_w;
     for (i, h) in heights.iter().enumerate() {
-        let color = if (i as u8) < bars { fb.theme.ink } else { fb.theme.border };
+        let color = if (i as u8) < bars {
+            fb.theme.ink
+        } else {
+            fb.theme.border
+        };
         fb.fill_rect(x, center_y + 9 - h, bar_w, *h, color);
         x += bar_w + gap;
     }
@@ -952,7 +1039,11 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
         scan.y as i32,
         scan.w as i32,
         scan.h as i32,
-        if scanning { fb.theme.highlight } else { fb.theme.accent },
+        if scanning {
+            fb.theme.highlight
+        } else {
+            fb.theme.accent
+        },
     );
     fb.stroke_rect(
         scan.x as i32,
@@ -961,7 +1052,11 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
         scan.h as i32,
         fb.theme.accent,
     );
-    let label_color = if scanning { fb.theme.accent } else { fb.theme.on_accent };
+    let label_color = if scanning {
+        fb.theme.accent
+    } else {
+        fb.theme.on_accent
+    };
     let notice = flow.notice();
     let label_baseline = if notice.is_some() && !scanning {
         scan.y as f32 + 25.0
@@ -998,7 +1093,14 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
             "尚未扫描"
         };
         draw_centered(fb, renderer, main, 210.0, 18.0, fb.theme.ink);
-        draw_centered(fb, renderer, "点上方按钮手动扫描一次", 242.0, 14.0, fb.theme.muted);
+        draw_centered(
+            fb,
+            renderer,
+            "点上方按钮手动扫描一次",
+            242.0,
+            14.0,
+            fb.theme.muted,
+        );
         draw_centered(
             fb,
             renderer,
@@ -1016,10 +1118,20 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
             let row = wifi_row_rect(visible);
             let connected = flow.is_connected(&network.ssid);
             if connected {
-                fb.fill_rect(0, row.y as i32, WIDTH as i32, row.h as i32, fb.theme.highlight);
+                fb.fill_rect(
+                    0,
+                    row.y as i32,
+                    WIDTH as i32,
+                    row.h as i32,
+                    fb.theme.highlight,
+                );
             }
             let baseline = row.y as f32 + 35.0;
-            let ssid_color = if scanning { fb.theme.muted } else { fb.theme.ink };
+            let ssid_color = if scanning {
+                fb.theme.muted
+            } else {
+                fb.theme.ink
+            };
             let ssid = truncate_text(renderer, &network.ssid, 16.0, 168.0);
             renderer.draw_text(fb, &ssid, MARGIN + 6.0, baseline, 16.0, ssid_color);
             // 右侧：已连接/已保存标签 + 加密方式 + 信号格。
@@ -1028,7 +1140,14 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
             right -= 38;
             let security = network.security.label();
             let sw = renderer.text_width(security, 12.0);
-            renderer.draw_text(fb, security, right as f32 - sw, baseline, 12.0, fb.theme.muted);
+            renderer.draw_text(
+                fb,
+                security,
+                right as f32 - sw,
+                baseline,
+                12.0,
+                fb.theme.muted,
+            );
             right -= sw as i32 + 8;
             let tag = if connected {
                 Some("已连接")
@@ -1121,11 +1240,24 @@ pub fn render_keyboard_screen(
         );
     } else {
         let shown = tail_text(renderer, &input.display_text(), 19.0, text_max_w);
-        renderer.draw_text(fb, &shown, box_rect.x as f32 + 14.0, baseline, 19.0, fb.theme.ink);
+        renderer.draw_text(
+            fb,
+            &shown,
+            box_rect.x as f32 + 14.0,
+            baseline,
+            19.0,
+            fb.theme.ink,
+        );
         // 光标：文本尾后一根竖线，让人知道输入位置在末尾。
         let cursor_x = box_rect.x as f32 + 16.0 + renderer.text_width(&shown, 19.0);
         if cursor_x < box_rect.x as f32 + text_max_w + 14.0 {
-            fb.fill_rect(cursor_x as i32, box_rect.y as i32 + 14, 2, 28, fb.theme.accent);
+            fb.fill_rect(
+                cursor_x as i32,
+                box_rect.y as i32 + 14,
+                2,
+                28,
+                fb.theme.accent,
+            );
         }
     }
     if input.masked() {
@@ -1310,7 +1442,14 @@ pub fn render_wifi_status(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &
     let detail = truncate_text(renderer, &detail, 14.0, 288.0);
     draw_centered(fb, renderer, &detail, 200.0, 14.0, fb.theme.muted);
     let radio = if flow.radio_on() { "开" } else { "关" };
-    draw_centered(fb, renderer, &format!("射频{radio}"), 228.0, 12.0, fb.theme.muted);
+    draw_centered(
+        fb,
+        renderer,
+        &format!("射频{radio}"),
+        228.0,
+        12.0,
+        fb.theme.muted,
+    );
 
     for (index, (label, primary)) in buttons.iter().enumerate() {
         draw_big_button(

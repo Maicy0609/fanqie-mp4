@@ -462,8 +462,14 @@ impl Display {
         ];
         let mut baseline = 96;
         for line in lines {
-            self.fonts
-                .draw_text(&mut self.framebuffer, line, 16, baseline, 16, self.theme.ink565());
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                line,
+                16,
+                baseline,
+                16,
+                self.theme.ink565(),
+            );
             baseline += 28;
         }
         let offset_text = format!("书签偏移 {offset}");
@@ -517,7 +523,8 @@ impl Display {
         ];
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
-            self.framebuffer.fill_rect(x, y, w, h, self.theme.surface565());
+            self.framebuffer
+                .fill_rect(x, y, w, h, self.theme.surface565());
             self.framebuffer.stroke_rect(
                 i32::from(x),
                 i32::from(y),
@@ -589,9 +596,17 @@ impl Display {
             scan.y,
             scan.w,
             scan.h,
-            if scanning { self.theme.highlight565() } else { self.theme.accent565() },
+            if scanning {
+                self.theme.highlight565()
+            } else {
+                self.theme.accent565()
+            },
         );
-        let label_color = if scanning { self.theme.accent565() } else { self.theme.on_accent565() };
+        let label_color = if scanning {
+            self.theme.accent565()
+        } else {
+            self.theme.on_accent565()
+        };
         let notice = flow.notice().filter(|_| !scanning);
         let label_baseline = if notice.is_some() {
             i32::from(scan.y) + 25
@@ -622,8 +637,13 @@ impl Display {
                 let row = wifi_row_rect(visible);
                 let connected = flow.is_connected(&network.ssid);
                 if connected {
-                    self.framebuffer
-                        .fill_rect(0, row.y, board::LCD_WIDTH, row.h, self.theme.highlight565());
+                    self.framebuffer.fill_rect(
+                        0,
+                        row.y,
+                        board::LCD_WIDTH,
+                        row.h,
+                        self.theme.highlight565(),
+                    );
                 }
                 let baseline = i32::from(row.y) + 35;
                 let ssid = self.truncate(&network.ssid, 16, 168);
@@ -633,7 +653,11 @@ impl Display {
                     14,
                     baseline,
                     16,
-                    if scanning { self.theme.muted565() } else { self.theme.ink565() },
+                    if scanning {
+                        self.theme.muted565()
+                    } else {
+                        self.theme.ink565()
+                    },
                 );
                 // 右侧：信号格 + 加密方式 + 已连接/已保存标签。
                 let mut right = i32::from(board::LCD_WIDTH) - 14;
@@ -668,8 +692,13 @@ impl Display {
                         self.theme.accent565(),
                     );
                 }
-                self.framebuffer
-                    .fill_rect(0, row.bottom() - 1, board::LCD_WIDTH, 1, self.theme.border565());
+                self.framebuffer.fill_rect(
+                    0,
+                    row.bottom() - 1,
+                    board::LCD_WIDTH,
+                    1,
+                    self.theme.border565(),
+                );
             }
         }
 
@@ -762,8 +791,13 @@ impl Display {
         );
 
         let box_rect = input_box_rect();
-        self.framebuffer
-            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, self.theme.surface565());
+        self.framebuffer.fill_rect(
+            box_rect.x,
+            box_rect.y,
+            box_rect.w,
+            box_rect.h,
+            self.theme.surface565(),
+        );
         self.framebuffer.stroke_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
@@ -797,14 +831,24 @@ impl Display {
                 self.theme.ink565(),
             );
             if end_x < i32::from(box_rect.x) + text_max_w + 14 {
-                self.framebuffer
-                    .fill_rect((end_x + 2) as u16, box_rect.y + 14, 2, 28, self.theme.accent565());
+                self.framebuffer.fill_rect(
+                    (end_x + 2) as u16,
+                    box_rect.y + 14,
+                    2,
+                    28,
+                    self.theme.accent565(),
+                );
             }
         }
         if input.masked() {
             let reveal = reveal_button_rect();
-            self.framebuffer
-                .fill_rect(reveal.x, reveal.y, reveal.w, reveal.h, self.theme.nav_bg565());
+            self.framebuffer.fill_rect(
+                reveal.x,
+                reveal.y,
+                reveal.w,
+                reveal.h,
+                self.theme.nav_bg565(),
+            );
             self.framebuffer.stroke_rect(
                 i32::from(reveal.x),
                 i32::from(reveal.y),
@@ -865,10 +909,26 @@ impl Display {
 
         for key in input.layout(keyboard_area()) {
             let (bg, fg, border) = match key.kind {
-                KeyKind::Normal => (self.theme.surface565(), self.theme.ink565(), self.theme.border565()),
-                KeyKind::Function => (self.theme.nav_bg565(), self.theme.ink565(), self.theme.border565()),
-                KeyKind::ActiveFunction => (self.theme.highlight565(), self.theme.accent565(), self.theme.accent565()),
-                KeyKind::Confirm => (self.theme.accent565(), self.theme.on_accent565(), self.theme.accent565()),
+                KeyKind::Normal => (
+                    self.theme.surface565(),
+                    self.theme.ink565(),
+                    self.theme.border565(),
+                ),
+                KeyKind::Function => (
+                    self.theme.nav_bg565(),
+                    self.theme.ink565(),
+                    self.theme.border565(),
+                ),
+                KeyKind::ActiveFunction => (
+                    self.theme.highlight565(),
+                    self.theme.accent565(),
+                    self.theme.accent565(),
+                ),
+                KeyKind::Confirm => (
+                    self.theme.accent565(),
+                    self.theme.on_accent565(),
+                    self.theme.accent565(),
+                ),
             };
             self.framebuffer
                 .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
@@ -929,7 +989,9 @@ impl Display {
         let banner = sync_client::sync_status_banner_rect();
         let (bg, fg) = match state {
             SyncState::Idle => (self.theme.surface565(), self.theme.ink565()),
-            SyncState::Running { .. } | SyncState::Done(_) => (self.theme.accent565(), self.theme.on_accent565()),
+            SyncState::Running { .. } | SyncState::Done(_) => {
+                (self.theme.accent565(), self.theme.on_accent565())
+            }
             SyncState::Failed { .. } => (self.theme.ink565(), self.theme.on_accent565()),
         };
         self.framebuffer
@@ -964,7 +1026,12 @@ impl Display {
         for (index, label) in labels.iter().enumerate() {
             self.draw_button(sync_client::sync_button_rect(index), label, index == 0);
         }
-        self.draw_centered("不自动联网 · 失败不自动重试", 468, 12, self.theme.muted565());
+        self.draw_centered(
+            "不自动联网 · 失败不自动重试",
+            468,
+            12,
+            self.theme.muted565(),
+        );
     }
 
     /// 本地书架屏：操作行（搜索/同步更新/设置/返回）+
@@ -1075,7 +1142,12 @@ impl Display {
         self.draw_centered(&hint, 110, 13, self.theme.muted565());
         if hits.is_empty() {
             self.draw_centered("没有找到小说", 220, 20, self.theme.ink565());
-            self.draw_centered("换个关键词再搜（拼音/英文/片段）", 254, 14, self.theme.muted565());
+            self.draw_centered(
+                "换个关键词再搜（拼音/英文/片段）",
+                254,
+                14,
+                self.theme.muted565(),
+            );
         }
         for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
             let Some(hit) = hits.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
@@ -1088,7 +1160,11 @@ impl Display {
                 row.y,
                 row.w,
                 row.h,
-                if in_shelf { self.theme.highlight565() } else { self.theme.surface565() },
+                if in_shelf {
+                    self.theme.highlight565()
+                } else {
+                    self.theme.surface565()
+                },
             );
             self.framebuffer.stroke_rect(
                 i32::from(row.x),
@@ -1169,7 +1245,12 @@ impl Display {
             self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
         }
         self.draw_centered("更新后自动断开 Wi-Fi 省电", 210, 13, self.theme.muted565());
-        self.draw_centered("失败保留已下载章节，可重试续跑", 236, 13, self.theme.muted565());
+        self.draw_centered(
+            "失败保留已下载章节，可重试续跑",
+            236,
+            13,
+            self.theme.muted565(),
+        );
         self.draw_button(crate::ui::update_button_rect(0), "重试更新", failed);
         self.draw_button(crate::ui::update_button_rect(1), "返回书架", false);
     }
@@ -1180,8 +1261,13 @@ impl Display {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("请稍候");
         let banner = crate::ui::update_banner_rect();
-        self.framebuffer
-            .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.accent565());
+        self.framebuffer.fill_rect(
+            banner.x,
+            banner.y,
+            banner.w,
+            banner.h,
+            self.theme.accent565(),
+        );
         self.framebuffer.stroke_rect(
             i32::from(banner.x),
             i32::from(banner.y),
@@ -1190,10 +1276,20 @@ impl Display {
             self.theme.border565(),
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
-        self.draw_centered(&headline, i32::from(banner.y) + 48, 24, self.theme.on_accent565());
+        self.draw_centered(
+            &headline,
+            i32::from(banner.y) + 48,
+            24,
+            self.theme.on_accent565(),
+        );
         let lines = self.wrap_text(detail, 15, i32::from(banner.w) - 28);
         for (i, line) in lines.iter().take(2).enumerate() {
-            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, self.theme.on_accent565());
+            self.draw_centered(
+                line,
+                i32::from(banner.y) + 82 + i as i32 * 24,
+                15,
+                self.theme.on_accent565(),
+            );
         }
     }
 
@@ -1231,8 +1327,13 @@ impl Display {
         self.draw_top_bar("搜索小说");
         // 关键词框：已上屏文本 + 拼音缓冲（强调色尾随显示）。
         let box_rect = crate::ui::search_box_rect();
-        self.framebuffer
-            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, self.theme.surface565());
+        self.framebuffer.fill_rect(
+            box_rect.x,
+            box_rect.y,
+            box_rect.w,
+            box_rect.h,
+            self.theme.surface565(),
+        );
         self.framebuffer.stroke_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
@@ -1305,7 +1406,11 @@ impl Display {
                     i32::from(rect.h),
                     self.theme.border565(),
                 );
-                let color = if enabled { self.theme.ink565() } else { self.theme.muted565() };
+                let color = if enabled {
+                    self.theme.ink565()
+                } else {
+                    self.theme.muted565()
+                };
                 // 候选栏压矮到 38px 后两字横排（15px×2 放得下 40px 宽）。
                 let tw = self.fonts.text_width(label, 15);
                 self.fonts.draw_text(
@@ -1318,7 +1423,12 @@ impl Display {
                 );
             }
             if ime.candidates().is_empty() {
-                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 25, 14, self.theme.accent565());
+                self.draw_centered(
+                    "无候选，退格修改拼音",
+                    i32::from(bar.y) + 25,
+                    14,
+                    self.theme.accent565(),
+                );
             }
             for (index, candidate) in ime.candidates().iter().enumerate() {
                 let rect = crate::ui::search_candidate_rect(index);
@@ -1347,10 +1457,26 @@ impl Display {
         // 英文键盘（半屏约束，键高 36px）。
         for key in input.layout(crate::ui::search_keyboard_area()) {
             let (bg, fg, border) = match key.kind {
-                KeyKind::Normal => (self.theme.surface565(), self.theme.ink565(), self.theme.border565()),
-                KeyKind::Function => (self.theme.nav_bg565(), self.theme.ink565(), self.theme.border565()),
-                KeyKind::ActiveFunction => (self.theme.highlight565(), self.theme.accent565(), self.theme.accent565()),
-                KeyKind::Confirm => (self.theme.accent565(), self.theme.on_accent565(), self.theme.accent565()),
+                KeyKind::Normal => (
+                    self.theme.surface565(),
+                    self.theme.ink565(),
+                    self.theme.border565(),
+                ),
+                KeyKind::Function => (
+                    self.theme.nav_bg565(),
+                    self.theme.ink565(),
+                    self.theme.border565(),
+                ),
+                KeyKind::ActiveFunction => (
+                    self.theme.highlight565(),
+                    self.theme.accent565(),
+                    self.theme.accent565(),
+                ),
+                KeyKind::Confirm => (
+                    self.theme.accent565(),
+                    self.theme.on_accent565(),
+                    self.theme.accent565(),
+                ),
             };
             // 确认键在搜索屏就是「搜索」。
             let label = if key.key == reader_core::keyboard::TextKey::Confirm {
@@ -1449,7 +1575,11 @@ impl Display {
             i32::from(rect.y),
             i32::from(rect.w),
             i32::from(rect.h),
-            if primary { self.theme.accent565() } else { self.theme.border565() },
+            if primary {
+                self.theme.accent565()
+            } else {
+                self.theme.border565()
+            },
         );
         let tw = self.fonts.text_width(label, 16);
         self.fonts.draw_text(
@@ -1467,7 +1597,11 @@ impl Display {
         let total_w = 4 * 5 + 3 * 2;
         let mut x = right_x - total_w;
         for (i, h) in heights.iter().enumerate() {
-            let color = if (i as u8) < bars { self.theme.ink565() } else { self.theme.border565() };
+            let color = if (i as u8) < bars {
+                self.theme.ink565()
+            } else {
+                self.theme.border565()
+            };
             self.framebuffer
                 .fill_rect(x as u16, (center_y + 9 - h) as u16, 5, *h as u16, color);
             x += 7;
