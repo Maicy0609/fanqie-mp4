@@ -206,7 +206,12 @@ dirty。缓存可序列化为 JSON 落盘（固件落盘时机随
   `book_id/serial_count/genre_type` 等、**无书名作者**
   （书名由同步流程逐本查目录 `book_info` 补齐并落
   本地索引，见「本地书架与一键同步更新」节；host
-  验证工具 `tools/sync-probe --shelf-titles`）；进度
+  验证工具 `tools/sync-probe --shelf-titles` 已于
+  2026-12-26 对真实书架只读验证：11 本全缺书名、
+  逐本目录补齐 11/11 成功，`book_info.book_name/
+  author/book_id` 为字符串、章数字段
+  `content_chapter_number`，索引往返 11 本均有书名）；
+  进度
   `payload.data[]` 为整行小说对象，含
   `book_id/item_id/read_timestamp/genre_type`，
   **无 index/read_progress 字段**（有 progress_rate

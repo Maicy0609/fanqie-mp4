@@ -410,7 +410,23 @@ fn run_shelf_titles(cfg: &SyncConfig) -> i32 {
                     // 书名作者值可见，其余字符串只报长度），
                     // 联调核对真实字段名。
                     dump_body("directory", &body, |v| {
-                        v.get("data").and_then(|d| d.get("book_info")).cloned()
+                        // 只转储补齐用到的字段，book_info 本体
+                        // 有上百个键（简介/封面/统计），不全刷。
+                        let info = v.get("data").and_then(|d| d.get("book_info"))?;
+                        let mut picked = serde_json::Map::new();
+                        for key in [
+                            "book_id",
+                            "book_name",
+                            "author",
+                            "word_number",
+                            "serial_count",
+                            "content_chapter_number",
+                        ] {
+                            if let Some(value) = info.get(key) {
+                                picked.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        Some(serde_json::Value::Object(picked))
                     });
                     dumped_book_info = true;
                 }

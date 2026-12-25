@@ -1122,9 +1122,18 @@ fn parse_book_info(obj: &Value) -> Option<BookInfo> {
         title: field_text(obj, &["book_name", "title", "name"]),
         author: field_text(obj, &["author", "author_name", "authorName"]),
         word_count: field_count(obj, &["word_count", "word_number", "word_num", "wordCount"]),
+        // 真实 book_info 章数字段为 content_chapter_number
+        // （2026-12-26 联调实测，字符串数字）；其余候选为
+        // 搜索/书架同口径容错。
         chapter_count: field_count(
             obj,
-            &["chapter_count", "serial_count", "chapter_num", "serial_num"],
+            &[
+                "content_chapter_number",
+                "chapter_count",
+                "serial_count",
+                "chapter_num",
+                "serial_num",
+            ],
         ),
     };
     if info.title.is_none() && info.author.is_none() && info.book_id.is_none() {
@@ -1652,7 +1661,7 @@ mod tests {
         // 字符串形态）；章节列表同一次请求顺带拿到。
         let body = r#"{"code":0,"data":{
             "book_info":{"book_id":"111","book_name":"剑来","author":"烽火戏诸侯",
-                         "word_number":"9000000","serial_count":"1200"},
+                         "word_number":"9000000","content_chapter_number":"1200"},
             "item_data_list":[
                 {"item_id":"9001","title":"第一章"},
                 {"item_id":"9002","title":"第二章"}
