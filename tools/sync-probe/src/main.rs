@@ -42,6 +42,25 @@ fn main() {
         Ok(req) => match run(&req) {
             Ok((status, body)) => {
                 print_head("search", status, &body);
+                dump_body("search", &body, |v| {
+                    let tabs = v.get("search_tabs")?.as_array()?;
+                    let mut brief = Vec::new();
+                    for tab in tabs {
+                        brief.push(serde_json::json!({
+                            "tab_type": tab.get("tab_type"),
+                            "tab_name": tab.get("tab_name"),
+                            "data_len": tab.get("data").and_then(|d| d.as_array()).map(|a| a.len()),
+                        }));
+                    }
+                    let first = tabs
+                        .iter()
+                        .find(|t| t.get("tab_type").and_then(|x| x.as_u64()) == Some(3))
+                        .and_then(|t| t.get("data"))
+                        .and_then(|d| d.as_array())
+                        .and_then(|a| a.first())
+                        .cloned();
+                    Some(serde_json::json!({"tabs": brief, "novel_first_entry": first}))
+                });
                 match sync_client::parse_search(status, &body) {
                     Ok(hits) => {
                         println!("[search] 解析成功，{} 条", hits.len());
@@ -105,6 +124,12 @@ fn main() {
                 Ok(req) => match run(&req) {
                     Ok((status, body)) => {
                         print_head("chapters/batch", status, &body);
+                        dump_body("batch", &body, |v| {
+                            v.get("data")
+                                .and_then(|d| d.as_object())
+                                .and_then(|m| m.values().next())
+                                .cloned()
+                        });
                         match sync_client::parse_chapters_batch(status, &body, book_id, &refs) {
                             Ok(chapters) => {
                                 println!(
@@ -144,6 +169,7 @@ fn main() {
     match run(&cfg.shelf_request()) {
         Ok((status, body)) => {
             print_head("shelf", status, &body);
+            dump_body("shelf", &body, |v| v.get("payload").cloned());
             match sync_client::parse_shelf(status, &body) {
                 Ok(books) => {
                     println!("[shelf] 解析成功，{} 本", books.len());
@@ -165,6 +191,13 @@ fn main() {
     match run(&cfg.progress_list_request()) {
         Ok((status, body)) => {
             print_head("progress", status, &body);
+            dump_body("progress", &body, |v| {
+                v.get("payload")
+                    .and_then(|p| p.get("data"))
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .cloned()
+            });
             match sync_client::parse_progress_list(status, &body) {
                 Ok(rows) => {
                     println!("[progress] 解析成功，{} 行", rows.len());
@@ -337,5 +370,68 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         }
         out.extend_from_slice(&rest[..size]);
         rest = &rest[size + 2..];
+    }
+}
+
+/// 结构转储：递归打印 keys/类型/长度；字符串值只在
+/// 键名像标题/作者/正文时截断打印，其余只报长度。
+/// 用于联调定位真实字段名，不刷整包、不碰凭证类键。
+fn dump(step: &str, label: &str, value: &serde_json::Value) {
+    fn walk(path: &str, value: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+        use serde_json::Value;
+        match value {
+            Value::Object(map) => {
+                if depth >= 4 {
+                    out.push(format!("{path} = {{ {} keys }}", map.len()));
+                    return;
+                }
+                for (k, v) in map {
+                    walk(&format!("{path}.{k}"), v, depth + 1, out);
+                }
+            }
+            Value::Array(items) => {
+                out.push(format!("{path} = [len={}]", items.len()));
+                if let Some(first) = items.first() {
+                    walk(&format!("{path}[0]"), first, depth + 1, out);
+                }
+            }
+            Value::String(s) => {
+                let key = path.rsplit('.').next().unwrap_or("");
+                let show = [
+                    "name", "title", "author", "content", "text", "abstract", "desc",
+                ]
+                .iter()
+                .any(|hint| key.to_ascii_lowercase().contains(hint));
+                if show {
+                    let head: String = s.chars().take(60).collect();
+                    out.push(format!("{path} = str({}) {head:?}", s.chars().count()));
+                } else {
+                    out.push(format!("{path} = str({})", s.chars().count()));
+                }
+            }
+            Value::Number(n) => out.push(format!("{path} = num({n})")),
+            Value::Bool(b) => out.push(format!("{path} = bool({b})")),
+            Value::Null => out.push(format!("{path} = null")),
+        }
+    }
+    let mut lines = Vec::new();
+    walk(label, value, 0, &mut lines);
+    for line in lines.iter().take(160) {
+        println!("[{step}:dump] {line}");
+    }
+    if lines.len() > 160 {
+        println!("[{step}:dump] …其余 {} 行省略", lines.len() - 160);
+    }
+}
+
+fn dump_body(
+    step: &str,
+    body: &[u8],
+    pick: impl Fn(&serde_json::Value) -> Option<serde_json::Value>,
+) {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(sub) = pick(&value) {
+            dump(step, step, &sub);
+        }
     }
 }
