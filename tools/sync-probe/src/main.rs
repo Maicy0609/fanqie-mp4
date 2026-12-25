@@ -1,0 +1,341 @@
+//! sync-probe：host 端只读联调工具。
+//!
+//! 复用 sync-client 的请求构造与响应解析（与固件同一套
+//! 代码），HTTP 传输用 std TcpStream 手写最小实现，
+//! 依次验证：搜索 → 目录 → chapters/batch 前几章正文 →
+//! 书架（只读）→ 进度读。每步间隔 ≥1s，搜索只发一次。
+//!
+//! 用法：sync-probe [base_url] [token] [query]
+//! 默认 base_url=http://127.0.0.1:18921 token=fqtest query=剑来
+//!
+//! 输出只含状态/业务 code/解析字段与响应结构概要
+//! （顶层 keys、数组长度），不打印整包 JSON，
+//! 不打印 token/Cookie。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use sync_client::{HttpMethod, HttpRequest, SyncConfig};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let base = args
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or("http://127.0.0.1:18921");
+    let token = args.get(2).map(String::as_str).unwrap_or("fqtest");
+    let query = args.get(3).map(String::as_str).unwrap_or("剑来");
+
+    let cfg = match SyncConfig::new(base, token) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[probe] 配置不合法：{}", e.message());
+            std::process::exit(2);
+        }
+    };
+    println!("[probe] base={} query={query}（只读验证）", cfg.base_url());
+
+    // 1. 搜索（只发一次）
+    let mut book_id: Option<String> = None;
+    match cfg.search_request(query) {
+        Ok(req) => match run(&req) {
+            Ok((status, body)) => {
+                print_head("search", status, &body);
+                match sync_client::parse_search(status, &body) {
+                    Ok(hits) => {
+                        println!("[search] 解析成功，{} 条", hits.len());
+                        for hit in hits.iter().take(5) {
+                            println!(
+                                "[search]   book_id={} 书名={} 作者={} 总字数={} 总章节={}",
+                                hit.book_id,
+                                hit.title,
+                                hit.author.as_deref().unwrap_or("--"),
+                                hit.word_count.map_or("--".into(), |n| n.to_string()),
+                                hit.chapter_count.map_or("--".into(), |n| n.to_string()),
+                            );
+                        }
+                        book_id = hits.first().map(|h| h.book_id.clone());
+                    }
+                    Err(e) => println!("[search] 解析失败：{e:?}"),
+                }
+            }
+            Err(e) => println!("[search] 传输失败：{e}"),
+        },
+        Err(e) => println!("[search] 请求构造失败：{e:?}"),
+    }
+    pace();
+
+    // 2. 目录 + 3. chapters/batch 前 3 章
+    if let Some(book_id) = &book_id {
+        let mut item_ids: Vec<String> = Vec::new();
+        match cfg.directory_request(book_id) {
+            Ok(req) => match run(&req) {
+                Ok((status, body)) => {
+                    print_head("directory", status, &body);
+                    match sync_client::parse_directory(status, &body) {
+                        Ok(chapters) => {
+                            println!("[directory] 解析成功，{} 章", chapters.len());
+                            for ch in chapters.iter().take(3) {
+                                println!(
+                                    "[directory]   index={} item_id={} 标题={}",
+                                    ch.index, ch.item_id, ch.title
+                                );
+                            }
+                            if let Some(last) = chapters.last() {
+                                println!(
+                                    "[directory]   末章 index={} item_id={} 标题={}",
+                                    last.index, last.item_id, last.title
+                                );
+                            }
+                            item_ids = chapters.iter().take(3).map(|c| c.item_id.clone()).collect();
+                        }
+                        Err(e) => println!("[directory] 解析失败：{e:?}"),
+                    }
+                }
+                Err(e) => println!("[directory] 传输失败：{e}"),
+            },
+            Err(e) => println!("[directory] 请求构造失败：{e:?}"),
+        }
+        pace();
+
+        if !item_ids.is_empty() {
+            let refs: Vec<&str> = item_ids.iter().map(String::as_str).collect();
+            match cfg.chapters_batch_request(&refs) {
+                Ok(req) => match run(&req) {
+                    Ok((status, body)) => {
+                        print_head("chapters/batch", status, &body);
+                        match sync_client::parse_chapters_batch(status, &body, book_id, &refs) {
+                            Ok(chapters) => {
+                                println!(
+                                    "[batch] 解析成功，请求 {} 章、拿到 {} 章",
+                                    refs.len(),
+                                    chapters.len()
+                                );
+                                for ch in &chapters {
+                                    let head: String = ch
+                                        .paragraphs
+                                        .first()
+                                        .map(|p| p.chars().take(100).collect())
+                                        .unwrap_or_default();
+                                    println!(
+                                        "[batch]   item_id={} 标题={} 段落={} 字数={} 首段前100字={head}",
+                                        ch.item_id,
+                                        ch.title,
+                                        ch.paragraphs.len(),
+                                        ch.char_count(),
+                                    );
+                                }
+                            }
+                            Err(e) => println!("[batch] 解析失败：{e:?}"),
+                        }
+                    }
+                    Err(e) => println!("[batch] 传输失败：{e}"),
+                },
+                Err(e) => println!("[batch] 请求构造失败：{e:?}"),
+            }
+            pace();
+        }
+    } else {
+        println!("[probe] 搜索无结果，跳过目录/batch");
+    }
+
+    // 4. 书架（只读）
+    match run(&cfg.shelf_request()) {
+        Ok((status, body)) => {
+            print_head("shelf", status, &body);
+            match sync_client::parse_shelf(status, &body) {
+                Ok(books) => {
+                    println!("[shelf] 解析成功，{} 本", books.len());
+                    for book in books.iter().take(5) {
+                        println!(
+                            "[shelf]   book_id={} 书名={} 作者={}",
+                            book.book_id, book.title, book.author
+                        );
+                    }
+                }
+                Err(e) => println!("[shelf] 解析失败：{e:?}"),
+            }
+        }
+        Err(e) => println!("[shelf] 传输失败：{e}"),
+    }
+    pace();
+
+    // 5. 进度读（只读，不写回）
+    match run(&cfg.progress_list_request()) {
+        Ok((status, body)) => {
+            print_head("progress", status, &body);
+            match sync_client::parse_progress_list(status, &body) {
+                Ok(rows) => {
+                    println!("[progress] 解析成功，{} 行", rows.len());
+                    for row in rows.iter().take(5) {
+                        println!(
+                            "[progress]   book_id={} item_id={} index={} read_progress={} genre_type={} read_timestamp={}",
+                            row.book_id,
+                            row.item_id,
+                            row.index,
+                            row.read_progress.map_or("--".into(), |n| n.to_string()),
+                            row.genre_type.map_or("--".into(), |n| n.to_string()),
+                            row.read_timestamp,
+                        );
+                    }
+                }
+                Err(e) => println!("[progress] 解析失败：{e:?}"),
+            }
+        }
+        Err(e) => println!("[progress] 传输失败：{e}"),
+    }
+
+    println!("[probe] 完成（全程只读）");
+}
+
+fn pace() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+/// 打印 HTTP 状态、业务 code 与响应结构概要（不刷整包）。
+fn print_head(step: &str, status: u16, body: &[u8]) {
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .map(|v| {
+            let c = v.get("code").and_then(|c| c.as_i64());
+            let summary = summarize(&v, 0);
+            (c.unwrap_or(i64::MIN), summary)
+        });
+    match code {
+        Some((i64::MIN, summary)) => {
+            println!(
+                "[{step}] HTTP {status}，无顶层 code，body {} 字节，结构 {summary}",
+                body.len()
+            )
+        }
+        Some((c, summary)) => {
+            println!(
+                "[{step}] HTTP {status}，业务 code={c}，body {} 字节，结构 {summary}",
+                body.len()
+            )
+        }
+        None => println!("[{step}] HTTP {status}，body {} 字节，非 JSON", body.len()),
+    }
+}
+
+/// 结构概要：对象列 keys（至多 12 个，值递归一层类型/长度），
+/// 数组列长度与首元素概要，字符串只报长度不报内容。
+fn summarize(value: &serde_json::Value, depth: usize) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            if depth >= 2 {
+                return format!("{{{} keys}}", map.len());
+            }
+            let parts: Vec<String> = map
+                .iter()
+                .take(12)
+                .map(|(k, v)| format!("{k}:{}", summarize(v, depth + 1)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => match items.first() {
+            Some(first) if depth < 2 => {
+                format!("[len={} {}]", items.len(), summarize(first, depth + 1))
+            }
+            _ => format!("[len={}]", items.len()),
+        },
+        Value::String(s) => format!("str({})", s.chars().count()),
+        Value::Number(n) => format!("num({n})"),
+        Value::Bool(b) => format!("bool({b})"),
+        Value::Null => "null".into(),
+    }
+}
+
+/// 最小 HTTP/1.1 阻塞执行：只支持 http://（自托管局域网
+/// 场景），处理 Content-Length 与 chunked 两种响应体。
+fn run(req: &HttpRequest) -> Result<(u16, Vec<u8>), String> {
+    let rest = req
+        .url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("只支持 http://，收到 {}", req.url))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let mut stream =
+        TcpStream::connect(hostport).map_err(|e| format!("connect {hostport}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let method = match req.method {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+    };
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    for (name, value) in &req.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = &req.body {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("write head: {e}"))?;
+    if let Some(body) = &req.body {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read: {e}"))?;
+    parse_response(&raw)
+}
+
+fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("响应无 header/body 分隔")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or("响应状态行不可解析")?;
+    let body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if chunked {
+        Ok((status, decode_chunked(body)?))
+    } else {
+        Ok((status, body.to_vec()))
+    }
+}
+
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("chunked: 缺 size 行")?;
+        let size_str = String::from_utf8_lossy(&rest[..line_end]);
+        let size = usize::from_str_radix(size_str.trim().split(';').next().unwrap_or(""), 16)
+            .map_err(|_| "chunked: size 不可解析")?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if rest.len() < size + 2 {
+            return Err("chunked: 数据截断".into());
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
