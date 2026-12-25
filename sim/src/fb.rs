@@ -17,14 +17,6 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
 /// light values for tests/defaults; drawing code must use
 /// `fb.theme.*` so dark mode applies everywhere.
 pub const PAPER: Color = reader_core::theme::LIGHT.bg;
-pub const INK: Color = reader_core::theme::LIGHT.ink;
-pub const MUTED: Color = reader_core::theme::LIGHT.muted;
-pub const ACCENT: Color = reader_core::theme::LIGHT.accent;
-pub const RULE: Color = reader_core::theme::LIGHT.border;
-pub const SURFACE: Color = reader_core::theme::LIGHT.surface;
-pub const NAV_BG: Color = reader_core::theme::LIGHT.nav_bg;
-pub const BORDER: Color = reader_core::theme::LIGHT.border;
-pub const HIGHLIGHT: Color = reader_core::theme::LIGHT.highlight;
 
 pub struct Framebuffer {
     pub pixels: Vec<Color>,
