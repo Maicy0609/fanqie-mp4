@@ -414,6 +414,7 @@ fn main() {
     let mut last_tick = Instant::now();
     let mut last_redraw = Instant::now();
     let mut last_lockout_persist = Instant::now();
+    let mut last_battery_persist = Instant::now();
 
     loop {
         let now_secs = start.elapsed().as_secs();
@@ -424,6 +425,20 @@ fn main() {
         // 扫描上限不能因此被拉长）。
         let delta_ms = last_tick.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         last_tick = Instant::now();
+        // 电量估计累计：主循环运行期按 Active 记账（睡眠
+        // 时长在入睡/唤醒处单独记，见下方空闲状态机）；
+        // 每分钟落盘一次，突然断电最多丢一分钟。
+        device_settings
+            .battery
+            .accumulate_ms(reader_core::PowerState::Active, u64::from(delta_ms));
+        if device_settings.battery.is_calibrated()
+            && last_battery_persist.elapsed() >= Duration::from_secs(60)
+        {
+            if let Err(e) = settings::save_battery(&device_settings.battery) {
+                log::error!("battery estimate persist failed: {e:?}");
+            }
+            last_battery_persist = Instant::now();
+        }
         if let Some(service) = wifi_service.as_mut() {
             service.tick(delta_ms);
         }
@@ -902,13 +917,25 @@ fn main() {
             ReaderAction::StayAwake => {}
             ReaderAction::EnterLightSleep => {
                 if SLEEP_ENABLED {
+                    // 入睡前落盘估计，唤醒后按实际睡眠时长
+                    // 以 LightSleep 电流记账（主循环 tick 在
+                    // 睡眠期间不跑，不会重复计 Active）。
+                    if let Err(e) = settings::save_battery(&device_settings.battery) {
+                        log::error!("battery estimate persist before sleep failed: {e:?}");
+                    }
+                    let sleep_start = Instant::now();
                     match power::enter_light_sleep(WAKE_BRANCH) {
                         Ok(cause) => {
+                            device_settings.battery.accumulate_ms(
+                                reader_core::PowerState::LightSleep,
+                                sleep_start.elapsed().as_millis() as u64,
+                            );
                             log::info!("light sleep wake: {cause:?}");
                             idle.note_activity(start.elapsed().as_secs());
                         }
                         Err(e) => log::error!("light sleep failed: {e:?}"),
                     }
+                    last_tick = Instant::now();
                 }
             }
             ReaderAction::EnterDeepSleep => {
@@ -916,6 +943,12 @@ fn main() {
                     // 入睡前：存书签 + 关背光（不发 Sleep In，
                     // 禁止 Deep Standby，见 power 模块头）。
                     save_reading_bookmark(reading.as_ref());
+                    // 电量估计落盘：深睡时长无 RTC 无法在
+                    // 唤醒后追记（功放静态约 13mA 的消耗会
+                    // 低估），真机有 RTC/唤醒计时后再补记。
+                    if let Err(e) = settings::save_battery(&device_settings.battery) {
+                        log::error!("battery estimate persist before deep sleep failed: {e:?}");
+                    }
                     // 冷却剩余落盘：深睡时间不抵扣冷却。
                     persist_lockout(
                         &ui_state,
@@ -977,6 +1010,7 @@ fn render_screen(
     // 主题真相源在 settings：每次渲染前同步，设置页切换
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);
+    display.set_battery_percent(device_settings.battery.percent());
     match screen {
         Screen::Lock => {
             let remaining_ms = ui_state.pin_gate.remaining_lockout_ms(now_ms);
@@ -1333,7 +1367,7 @@ fn handle_settings_tap(
     // 上一轮反馈横幅先清：本次点按若再不可用会重新设，
     // 其它动作则恢复完整设置页（含被横幅盖住的末行）。
     ui_state.settings_notice = None;
-    // 底部双键：深色模式切换 / 返回书架（Nav 的 Settings
+    // 底部三键：深色模式切换 / 充满重置电量 / 返回书架（Nav 的 Settings
     // Back 回到打开设置处，即书架）。
     if ui::settings_bottom_rect(0).contains(x, y) {
         device_settings.packed.dark_mode = !device_settings.packed.dark_mode;
@@ -1351,6 +1385,17 @@ fn handle_settings_tap(
         return Screen::Settings;
     }
     if ui::settings_bottom_rect(1).contains(x, y) {
+        // 电量估计校准：用户确认已充满，累计清零并立即
+        // 落盘，横幅反馈新估计值（顶栏同步显示「估」）。
+        device_settings.battery.reset_full();
+        match settings::save_battery(&device_settings.battery) {
+            Ok(()) => log::info!("settings: battery estimate reset to full (calibrated)"),
+            Err(e) => log::error!("settings: save battery estimate failed: {e:?}"),
+        }
+        ui_state.settings_notice = Some(String::from("电量估计已重置为 100%（估算值）"));
+        return Screen::Settings;
+    }
+    if ui::settings_bottom_rect(2).contains(x, y) {
         return firmware_screen(nav.handle(NavEvent::Back).screen);
     }
     match ui::settings_row_at(x, y) {

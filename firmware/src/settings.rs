@@ -17,6 +17,7 @@
 //! | `settings` | u64 | reader-core `Settings` 打包（背光/字号/Wi-Fi 扫描时长等）|
 //! | `wifi_cred` | blob | Wi-Fi 凭据明文（wifi 模块，理由见其模块头）|
 //! | `sync_srv` | blob | 同步服务器地址（wifi 模块）|
+//! | `batt_est` | u64 | 电量估计打包（reader-core `BatteryEstimate`，充满校准后累计消耗；0=未校准）|
 //!
 //! 同步 Bearer token 不占 NVS key：硬编码在 sync 模块
 //! `SYNC_TOKEN` 常量（Maicy 2026-12-25 定，自用不对外）；
@@ -70,6 +71,8 @@ pub const KEY_PIN_LOCK: &CStr = c"pin_lock";
 pub const KEY_POWERED_SECS: &CStr = c"pwr_secs";
 /// reader-core Settings 打包（见模块头过渡说明）。
 pub const KEY_SETTINGS_PACK: &CStr = c"settings";
+/// 电量估计打包（reader-core `BatteryEstimate::pack`）。
+pub const KEY_BATTERY_ESTIMATE: &CStr = c"batt_est";
 
 /// 深睡唤醒回哪一页（设置项，默认回阅读页）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +119,9 @@ pub struct Settings {
     /// pin_enabled/wake_target
     /// 镜像（真相源是独立 key，见模块头）。
     pub packed: reader_core::Settings,
+    /// 电量估计（无电量计，充满校准后累计放电量模型，
+    /// reader-core battery）。未校准时状态栏显示占位。
+    pub battery: reader_core::BatteryEstimate,
 }
 
 /// 读全部设置。任何一项缺失/失败都用默认值兜底，不阻塞开机；
@@ -152,8 +158,13 @@ pub fn load() -> Settings {
         Ok(None) => {}
         Err(e) => log::warn!("settings pack load failed: {e:?} (using defaults)"),
     }
+    match get_u64(KEY_BATTERY_ESTIMATE) {
+        Ok(Some(raw)) => s.battery = reader_core::BatteryEstimate::unpack(raw),
+        Ok(None) => {}
+        Err(e) => log::warn!("settings batt_est load failed: {e:?} (uncalibrated)"),
+    }
     log::info!(
-        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_remaining_ms={} powered_secs={} wifi_scan_timeout={}s font_size={}px dark_mode={}",
+        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_remaining_ms={} powered_secs={} wifi_scan_timeout={}s font_size={}px dark_mode={} battery_est={:?}",
         s.pin_hash
             .and_then(reader_core::PinCredential::unpack)
             .is_some(),
@@ -163,7 +174,8 @@ pub fn load() -> Settings {
         s.powered_secs_total,
         s.packed.wifi_scan_timeout_secs,
         s.packed.font_px(),
-        s.packed.dark_mode
+        s.packed.dark_mode,
+        s.battery.percent()
     );
     s
 }
@@ -197,6 +209,12 @@ pub fn save_pin_lock(state: reader_core::LockoutState) -> Result<()> {
 /// 周期落盘累计通电秒（建议每分钟 + 进睡眠前）。
 pub fn save_powered_secs(total: u64) -> Result<()> {
     set_u64(KEY_POWERED_SECS, total)
+}
+
+/// 落盘电量估计（校准重置后立即、运行中每分钟、进睡眠前）。
+/// 突然断电最多丢一个落盘周期，误差方向是高估剩余电量。
+pub fn save_battery(estimate: &reader_core::BatteryEstimate) -> Result<()> {
+    set_u64(KEY_BATTERY_ESTIMATE, estimate.pack())
 }
 
 fn get_u64(key: &CStr) -> Result<Option<u64>> {

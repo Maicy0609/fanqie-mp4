@@ -363,12 +363,12 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 
 // ---- 设置页行（PIN / 深睡唤醒 / 阅读字号 / Wi-Fi / 同步）----
 //
-// 七行列表 + 底部双键（深色模式切换 / 返回书架，各高
+// 七行列表 + 底部三键（深色模式切换 / 充满重置电量 / 返回书架，各高
 // 56px）：返回出口必须是真的大按钮，不能靠点顶栏小字。
 // 顺序：锁屏 PIN、深睡唤醒、阅读字号、Wi-Fi 网络、扫描
 // 时长、同步服务器、手动同步。
 // 行高 48px（= MIN_TOUCH_TARGET_H 下限）：七行 56px 加
-// 底部双键一屏放不下（7x56+6x6+56+顶栏 > 480），与其
+// 底部三键一屏放不下（7x56+6x6+56+顶栏 > 480），与其
 // 把同步行藏进滚动/分页，不如全行同高 48 一屏全可见；
 // 字号三段按钮同为 48px 高。书架/目录列表行仍 56px。
 // 扫描时长档位表与步进、字号档位与降级判定纯逻辑在
@@ -379,7 +379,7 @@ pub const SETTINGS_ROW_Y0: u16 = 32;
 /// 设置行高（触摸下限，理由见上）。
 pub const SETTINGS_ROW_H: u16 = MIN_TOUCH_TARGET_H;
 /// 设置行步距（行高 48 + 间距 6）。七行止于
-/// 32 + 6x54 + 48 = 404，底部双键 y=412..468。
+/// 32 + 6x54 + 48 = 404，底部三键 y=412..468。
 pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,7 +457,7 @@ pub const SETTINGS_ROW_TEXT_PAD_LEFT: u16 = 14;
 pub const SETTINGS_ROW_TEXT_PAD_RIGHT: u16 = 24;
 
 /// 设置页提示横幅（Wi-Fi/服务器不可用等点按反馈）：覆盖
-/// 最后一行（手动同步行）整行，底部双键不遮。设置页七行
+/// 最后一行（手动同步行）整行，底部三键不遮。设置页七行
 /// 已占满纵向空间，没有空位放常驻提示行，横幅只能做
 /// 覆盖式 toast；下一次设置点按先清掉它再执行动作，
 /// 不会把手动同步入口长期挡住。
@@ -498,9 +498,12 @@ pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
         })
 }
 
-/// 设置页底部双键：0=深色模式切换，1=返回书架。
+/// 设置页底部三键：0=深色模式切换，1=已充满重置电量
+/// （电量估计校准，reader-core battery），2=返回书架。
+/// 七行已占满纵向空间，电量校准入口与深色/返回同排
+/// 底部大键（各 100x56px），不挤占设置行。
 pub fn settings_bottom_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)
+    Rect::new(8 + index as u16 * 106, 412, 100, BUTTON_H)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----
