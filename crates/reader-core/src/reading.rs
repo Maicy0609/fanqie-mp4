@@ -35,6 +35,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use crate::bookmark::ShelfBookmark;
 use crate::layout::{find_page, paginate, LayoutConfig, Page};
+use crate::settings::FontSize;
 
 /// Footer （底栏） baseline on the 480px panel. The body must
 /// end well above it: last body baseline is capped at
@@ -47,31 +48,46 @@ pub const READING_FOOTER_BASELINE_PX: u16 = 470;
 /// clear space between the last line and the footer.
 pub const READING_LAST_BASELINE_MAX_PX: u16 = READING_FOOTER_BASELINE_PX - 24;
 
-/// Reading-page geometry for a 320×480 panel: 12px side margins
-/// (room for one hanging kinsoku punctuation glyph inside the
-/// screen), body starting under the 30px top bar, footer progress
-/// line at the bottom. `font_px` comes from the settings font
-/// level (14/16/18/20); anything else is clamped into that range
-/// so a corrupt setting cannot produce a degenerate grid.
+/// Reading-page geometry for a 320×480 panel at one of the
+/// three font tiers (16/20/24px, [`FontSize`]): body starting
+/// under the 30px top bar, footer progress line at the bottom.
+/// Non-tier values snap to the nearest tier at or below the
+/// next boundary (<=16 → 16, 17..=20 → 20, >20 → 24) so a
+/// corrupt setting cannot produce a degenerate grid.
+///
+/// The character grid is centred and the side margin always
+/// leaves room for one hanging kinsoku punctuation glyph
+/// inside the screen (`margin_x + chars*font_px + font_px
+/// <= 320`): 16px → 18 chars/line, margin 16; 20px → 14,
+/// margin 20; 24px → 11, margin 28 (12 chars would leave no
+/// hanging room). Line height is font + 6.
 ///
 /// The renderer must draw with the same numbers: first baseline =
 /// `margin_y_px + font_px`, line step = `line_height_px`, left
 /// edge = `margin_x_px`.
 pub fn reading_layout(font_px: u16) -> LayoutConfig {
-    let font_px = font_px.clamp(14, 20);
-    let margin_x_px = 12;
-    // 32 (not 34): body shifts up 2px and the baseline cap
-    // drops 6px, so the last line clears the footer without
-    // losing a line at any font level (14/16/18/20 keep
-    // 21/19/17/16 lines; first glyph top stays ≥5px under
-    // the 30px top bar divider).
+    let font_px = match font_px {
+        0..=16 => 16,
+        17..=20 => 20,
+        _ => 24,
+    };
+    let chars_per_line = match font_px {
+        16 => 18,
+        20 => 14,
+        _ => 11,
+    };
+    let margin_x_px = (320 - chars_per_line * font_px) / 2;
+    // 32 (not 34): body shifts up 2px so the last line clears
+    // the footer cap without losing a line at any tier
+    // (16/20/24 keep 19/16/14 lines; first glyph top stays
+    // >=5px under the 30px top bar divider).
     let margin_y_px = 32;
     let line_height_px = font_px + 6;
     let first_baseline = margin_y_px + font_px;
     let lines_per_page =
         (READING_LAST_BASELINE_MAX_PX.saturating_sub(first_baseline) / line_height_px) + 1;
     LayoutConfig {
-        chars_per_line: (320 - 2 * margin_x_px) / font_px,
+        chars_per_line,
         lines_per_page,
         indent_chars: 2,
         font_px,
@@ -79,6 +95,21 @@ pub fn reading_layout(font_px: u16) -> LayoutConfig {
         margin_x_px,
         margin_y_px,
     }
+}
+
+/// 字号档位 → 阅读版式 + 是否降级。20/24 档缺 TF 字库时
+/// 按 16px 分页（[`FontSize::effective_px`]），且每页少排
+/// 3 行给底部降级横幅留位（横幅压正文会遮字；少排三行
+/// 后末行基线 378，横幅 y=396..452 不遮正文）。返回的
+/// bool 为 true 时固件必须上屏说明需 TF 字库、已回退
+/// 16px、档位保留。
+pub fn reading_layout_for_tier(tier: FontSize, has_tf_tier: bool) -> (LayoutConfig, bool) {
+    let degraded = tier.is_degraded(has_tf_tier);
+    let mut layout = reading_layout(tier.effective_px(has_tf_tier));
+    if degraded {
+        layout.lines_per_page = layout.lines_per_page.saturating_sub(3).max(1);
+    }
+    (layout, degraded)
 }
 
 /// Split a stored chapter file into `(title, body)`.
@@ -217,6 +248,11 @@ pub struct ReadingSession {
     download_prompt: Option<DownloadPrompt>,
     chapter_index: u32,
     chapter_title: String,
+    /// Current chapter body, retained so a font-size change
+    /// can re-paginate in place ([`ReadingSession::relayout`])
+    /// without re-reading the chapter file. One chapter of
+    /// text (tens of KB) in PSRAM is the accepted cost.
+    chapter_body: String,
     pages: Vec<Page>,
     page_index: usize,
     /// Screen notice （已是最后一章 / 本地无此章…), cleared by the
@@ -250,6 +286,7 @@ impl ReadingSession {
             download_prompt: None,
             chapter_index,
             chapter_title: String::new(),
+            chapter_body: String::new(),
             pages: Vec::new(),
             page_index: 0,
             notice: None,
@@ -269,12 +306,30 @@ impl ReadingSession {
             title
         };
         self.chapter_index = chapter_index;
+        self.chapter_body = String::from(body);
         self.pages = paginate(body, &self.layout);
         self.page_index = match resume {
             Resume::Start => 0,
             Resume::End => self.pages.len().saturating_sub(1),
             Resume::CharOffset(offset) => find_page(&self.pages, offset as usize).unwrap_or(0),
         };
+        self.notice = None;
+        self.download_prompt = None;
+    }
+
+    /// Re-paginate the current chapter under a new layout
+    /// (font-size tier changed in settings), keeping the
+    /// reading position: the new page is the one containing
+    /// the current page's first char offset. Notice/download
+    /// prompt are cleared — they described the old pagination.
+    pub fn relayout(&mut self, layout: LayoutConfig) {
+        if layout == self.layout {
+            return;
+        }
+        let offset = self.char_offset() as usize;
+        self.layout = layout;
+        self.pages = paginate(&self.chapter_body, &self.layout);
+        self.page_index = find_page(&self.pages, offset).unwrap_or(0);
         self.notice = None;
         self.download_prompt = None;
     }
@@ -490,36 +545,109 @@ mod tests {
     }
 
     #[test]
-    fn layout_grid_for_font_levels() {
-        // 16px default: 18 chars/line (288px + 12px margins,
-        // hanging punctuation still on screen), 19 lines.
-        let cfg = reading_layout(16);
-        assert_eq!((cfg.chars_per_line, cfg.lines_per_page), (18, 19));
-        assert_eq!(reading_layout(14).chars_per_line, 21);
-        assert_eq!(reading_layout(20).chars_per_line, 14);
-        // Corrupt levels clamp instead of degenerating.
-        assert_eq!(reading_layout(0).font_px, 14);
-        assert_eq!(reading_layout(99).font_px, 20);
-        // Body must end above the footer for every level.
-        for px in [14, 16, 18, 20] {
-            let cfg = reading_layout(px);
+    fn layout_grid_for_font_tiers() {
+        // 三档网格：16px 18字x19行、20px 14x16、24px 11x14，
+        // 字号越大每页字数越少（分页随档位重排）。
+        let grids: Vec<(u16, u16, u16)> = FontSize::ALL
+            .iter()
+            .map(|tier| {
+                let cfg = reading_layout(tier.px());
+                (cfg.font_px, cfg.chars_per_line, cfg.lines_per_page)
+            })
+            .collect();
+        assert_eq!(grids, vec![(16, 18, 19), (20, 14, 16), (24, 11, 14)]);
+        // 非档位值吸附到档位，损坏设置不产生退化网格。
+        assert_eq!(reading_layout(0).font_px, 16);
+        assert_eq!(reading_layout(18).font_px, 20);
+        assert_eq!(reading_layout(99).font_px, 24);
+        for tier in FontSize::ALL {
+            let cfg = reading_layout(tier.px());
             let last_baseline =
                 cfg.margin_y_px + cfg.font_px + (cfg.lines_per_page - 1) * cfg.line_height_px;
             assert!(
                 last_baseline <= READING_LAST_BASELINE_MAX_PX,
-                "{px}px last baseline {last_baseline}"
+                "{tier:?} last baseline {last_baseline}"
             );
             // Clear gap to the footer baseline, not just
             // "above it": the last line must not look pressed
             // against the bottom bar.
             assert!(
                 READING_FOOTER_BASELINE_PX - last_baseline >= 24,
-                "{px}px footer gap {}",
+                "{tier:?} footer gap {}",
                 READING_FOOTER_BASELINE_PX - last_baseline
             );
-            let text_right = cfg.margin_x_px + cfg.chars_per_line * cfg.font_px;
-            assert!(text_right <= 320, "{px}px text right {text_right}");
+            // 正文右缘 + 一个悬挂标点字格仍在屏内。
+            let hanging_right = cfg.margin_x_px + cfg.chars_per_line * cfg.font_px + cfg.font_px;
+            assert!(
+                hanging_right <= 320,
+                "{tier:?} hanging right {hanging_right}"
+            );
+            assert_eq!(cfg.line_height_px, cfg.font_px + 6);
         }
+    }
+
+    #[test]
+    fn layout_for_tier_degrades_without_tf() {
+        // 有 TF 档：真字号分页，不降级。
+        for tier in FontSize::ALL {
+            let (cfg, degraded) = reading_layout_for_tier(tier, true);
+            assert!(!degraded);
+            assert_eq!(cfg, reading_layout(tier.px()));
+        }
+        // 16px 无 TF 也不降级（内置兜底）。
+        let (cfg, degraded) = reading_layout_for_tier(FontSize::Px16, false);
+        assert!(!degraded);
+        assert_eq!(cfg.font_px, 16);
+        assert_eq!(cfg.lines_per_page, 19);
+        // 20/24 无 TF：回退 16px 分页且少排 3 行给降级
+        // 横幅留位，末行基线在横幅顶（396）之上。
+        for tier in [FontSize::Px20, FontSize::Px24] {
+            let (cfg, degraded) = reading_layout_for_tier(tier, false);
+            assert!(degraded, "{tier:?}");
+            assert_eq!(cfg.font_px, 16);
+            assert_eq!(cfg.chars_per_line, 18);
+            assert_eq!(cfg.lines_per_page, 16);
+            let last_baseline =
+                cfg.margin_y_px + cfg.font_px + (cfg.lines_per_page - 1) * cfg.line_height_px;
+            assert!(
+                last_baseline < 396,
+                "{tier:?} last baseline {last_baseline}"
+            );
+        }
+    }
+
+    #[test]
+    fn relayout_repaginates_and_keeps_position() {
+        let mut s = open(1, 0, Resume::Start);
+        assert_eq!(s.layout().font_px, 16);
+        let pages16 = s.page_count();
+        assert_eq!(s.next_page(), PageTurn::Turned);
+        let offset = s.char_offset();
+        assert!(offset > 0);
+        // 切 24px：页数变多，当前页仍包含原位置偏移。
+        s.relayout(reading_layout(24));
+        assert_eq!(s.layout().font_px, 24);
+        assert!(
+            s.page_count() > pages16,
+            "24px pages {} > 16px {pages16}",
+            s.page_count()
+        );
+        let page = s.current_page().expect("page");
+        assert!(page.char_offset <= offset as usize);
+        let next_offset = s
+            .pages
+            .get(s.page_index() + 1)
+            .map_or(usize::MAX, |p| p.char_offset);
+        assert!(
+            (offset as usize) < next_offset,
+            "offset stays on current page"
+        );
+        // 切回 16px 回到原分页；同版式 relayout 是空操作。
+        s.relayout(reading_layout(16));
+        assert_eq!(s.page_count(), pages16);
+        let page_index = s.page_index();
+        s.relayout(reading_layout(16));
+        assert_eq!(s.page_index(), page_index);
     }
 
     #[test]

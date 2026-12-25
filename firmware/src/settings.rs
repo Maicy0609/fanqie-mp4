@@ -112,7 +112,8 @@ pub struct Settings {
     pub pin_lock: reader_core::LockoutState,
     pub powered_secs_total: u64,
     /// reader-core 打包设置：Wi-Fi 扫描时长（默认 30 秒）、
-    /// 深色模式、home_back_locks，以及 pin_enabled/wake_target
+    /// 阅读字号档位、深色模式、home_back_locks，以及
+    /// pin_enabled/wake_target
     /// 镜像（真相源是独立 key，见模块头）。
     pub packed: reader_core::Settings,
 }
@@ -152,7 +153,7 @@ pub fn load() -> Settings {
         Err(e) => log::warn!("settings pack load failed: {e:?} (using defaults)"),
     }
     log::info!(
-        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_remaining_ms={} powered_secs={} wifi_scan_timeout={}s",
+        "settings: pin_set={} wake_target={:?} pin_fails={} cooldown_remaining_ms={} powered_secs={} wifi_scan_timeout={}s font_size={}px dark_mode={}",
         s.pin_hash
             .and_then(reader_core::PinCredential::unpack)
             .is_some(),
@@ -160,7 +161,9 @@ pub fn load() -> Settings {
         s.pin_lock.failures,
         s.pin_lock.remaining_ms,
         s.powered_secs_total,
-        s.packed.wifi_scan_timeout_secs
+        s.packed.wifi_scan_timeout_secs,
+        s.packed.font_px(),
+        s.packed.dark_mode
     );
     s
 }

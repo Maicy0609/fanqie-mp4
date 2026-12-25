@@ -39,14 +39,24 @@
 //!   to the lock screen (only meaningful with a PIN set).
 //! - **backlight level** (56..=53): `0..=`[`MAX_BACKLIGHT_LEVEL`],
 //!   see [`Settings::backlight_percent`].
-//! - **font size level** (52..=49): `0..=`[`MAX_FONT_SIZE_LEVEL`],
-//!   see [`Settings::font_px`].
+//! - **font size level** (52..=49): legacy 14/16/18/20px level,
+//!   kept as an approximation for old firmware (see below).
+//! - **font tier** (39 + 38..=37): bit 39 marks the three-tier
+//!   [`FontSize`] (16/20/24px, the TF font tiers) as present and
+//!   bits 38..=37 hold its index. Carved out of the reserved
+//!   bits like the scan timeout, so no version bump: values
+//!   packed before tiers existed have bit 39 = 0 and unpack by
+//!   mapping the legacy level (14/16px → 16px tier, 18/20px →
+//!   20px tier — 18px rounds up, preserving "larger than
+//!   default" intent). New packs also write the legacy level
+//!   (16px → 1, 20/24px → 3) so downgrading firmware lands on
+//!   the closest size it knows instead of the default.
 //! - **Wi-Fi scan timeout** (48..=41): single-scan time cap in
 //!   seconds, see [`Settings::wifi_scan_timeout_secs`]. This field
 //!   was carved out of the reserved bits, so values packed before it
 //!   existed carry `0` here and unpack as the default (30s) — old
 //!   NVS data keeps working without a version bump.
-//! - **reserved** (40..=0): written as 0, ignored on unpack, for
+//! - **reserved** (36..=0): written as 0, ignored on unpack, for
 //!   future settings (sleep-timeout档位， …) within version 1;
 //!   bit 40 is `dark_mode` (carved out the same way, old data = light).
 //!
@@ -64,14 +74,100 @@ pub const BACKLIGHT_PERCENTS: [u8; MAX_BACKLIGHT_LEVEL as usize + 1] = [5, 15, 3
 /// Default backlight level (35%).
 pub const DEFAULT_BACKLIGHT_LEVEL: u8 = 2;
 
-/// Highest font size level (levels are `0..=MAX`, 4 steps).
-pub const MAX_FONT_SIZE_LEVEL: u8 = 3;
-/// Font pixel size per level, index = level. Level 1 = 16px, the
-/// [`crate::layout::LayoutConfig`] default; other levels need the
-/// caller to recompute chars/lines per page from the pixel size.
-pub const FONT_SIZE_PX: [u16; MAX_FONT_SIZE_LEVEL as usize + 1] = [14, 16, 18, 20];
-/// Default font size level (16px).
-pub const DEFAULT_FONT_SIZE_LEVEL: u8 = 1;
+/// 阅读字号三档像素值，index = [`FontSize`] 档位序。与 TF
+/// 字库三档（`font/font{16,20,24}.bin`，4bpp）一一对应；
+/// 16px 另有内置 1bpp 兜底字库，无 TF 也能真显示。
+pub const FONT_SIZE_TIERS_PX: [u16; 3] = [16, 20, 24];
+
+/// 阅读字号档位（设置页三段直选、点标题循环）。档位是用户
+/// 偏好、持久化在 settings 打包里（见模块头 font tier 位）；
+/// 实际显示像素由 [`FontSize::effective_px`] 按 TF 字库
+/// 是否齐备决定——20/24 档缺 TF 字库时回退 16px 显示并
+/// 上屏提示，档位本身保留，插卡重启即恢复真字号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontSize {
+    /// 16px（默认）：内置兜底字库可显示，无 TF 不降级。
+    #[default]
+    Px16,
+    /// 20px：需 TF `font/font20.bin`。
+    Px20,
+    /// 24px：需 TF `font/font24.bin`。
+    Px24,
+}
+
+impl FontSize {
+    /// 三档（设置页分段顺序）。
+    pub const ALL: [FontSize; 3] = [FontSize::Px16, FontSize::Px20, FontSize::Px24];
+
+    /// 档位像素值（16/20/24）。
+    pub fn px(self) -> u16 {
+        FONT_SIZE_TIERS_PX[self.index()]
+    }
+
+    /// 档位序 0/1/2（打包 bits 38..=37 的值）。
+    pub fn index(self) -> usize {
+        match self {
+            FontSize::Px16 => 0,
+            FontSize::Px20 => 1,
+            FontSize::Px24 => 2,
+        }
+    }
+
+    /// 由档位序还原；越界钳到最大档（新固件的额外档位在
+    /// 旧固件上降级为最大档，不丢整包设置，模块头口径）。
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index.min(Self::ALL.len() - 1)]
+    }
+
+    /// 设置页点标题循环：16 → 20 → 24 → 16。
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+
+    /// 该档需要的 TF 字库文件名（降级提示上屏用）。
+    pub fn tf_file_name(self) -> &'static str {
+        match self {
+            FontSize::Px16 => "font16.bin",
+            FontSize::Px20 => "font20.bin",
+            FontSize::Px24 => "font24.bin",
+        }
+    }
+
+    /// 是否降级显示：16px 有内置兜底恒不降级；20/24px
+    /// 缺对应 TF 字库档（无卡/文件缺失/损坏）时降级。
+    pub fn is_degraded(self, has_tf_tier: bool) -> bool {
+        self != FontSize::Px16 && !has_tf_tier
+    }
+
+    /// 实际显示/分页像素：不降级为档位值，降级回退 16px
+    /// （不把 16px 字形放大冒充大字号——放大糊且分页与
+    /// 提示口径不一致；回退后分页、字形、提示三者一致）。
+    pub fn effective_px(self, has_tf_tier: bool) -> u16 {
+        if self.is_degraded(has_tf_tier) {
+            FontSize::Px16.px()
+        } else {
+            self.px()
+        }
+    }
+
+    /// 旧打包 legacy level（14/16/18/20px）→ 档位映射，
+    /// 旧 NVS 数据迁移用（见模块头）。
+    fn from_legacy_level(level: u8) -> Self {
+        match level {
+            0 | 1 => FontSize::Px16,
+            _ => FontSize::Px20,
+        }
+    }
+
+    /// 档位 → legacy level 近似值，新打包顺带写入，降级
+    /// 旧固件时落到它认识的最近字号。
+    fn legacy_level(self) -> u8 {
+        match self {
+            FontSize::Px16 => 1,
+            FontSize::Px20 | FontSize::Px24 => 3,
+        }
+    }
+}
 
 /// Wi-Fi 单次扫描时长上限默认值（秒）。扫描开着射频最耗电，
 /// 默认 30 秒足够扫完一轮信道，又不至于忘记关时一直烧电；
@@ -155,8 +251,9 @@ pub struct Settings {
     pub home_back_locks: bool,
     /// `0..=`[`MAX_BACKLIGHT_LEVEL`], clamped on pack/unpack.
     pub backlight_level: u8,
-    /// `0..=`[`MAX_FONT_SIZE_LEVEL`], clamped on pack/unpack.
-    pub font_size_level: u8,
+    /// 阅读字号档位（16/20/24px），默认 16px。打包见模块头
+    /// font tier 位；旧数据由 legacy level 映射迁移。
+    pub font_size: FontSize,
     /// Wi-Fi 单次扫描时长上限（秒），默认 30，归一规则见
     /// [`normalize_wifi_scan_timeout_secs`]。只在用户手动点
     /// 「扫描」时生效一次，不自动扫描（省电，见 `wifi` 模块）。
@@ -174,7 +271,7 @@ impl Default for Settings {
             wake_target: WakeTarget::default(),
             home_back_locks: false,
             backlight_level: DEFAULT_BACKLIGHT_LEVEL,
-            font_size_level: DEFAULT_FONT_SIZE_LEVEL,
+            font_size: FontSize::default(),
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
         }
@@ -189,7 +286,6 @@ impl Settings {
     pub fn normalized(&self) -> Self {
         Self {
             backlight_level: self.backlight_level.min(MAX_BACKLIGHT_LEVEL),
-            font_size_level: self.font_size_level.min(MAX_FONT_SIZE_LEVEL),
             wifi_scan_timeout_secs: normalize_wifi_scan_timeout_secs(self.wifi_scan_timeout_secs),
             ..*self
         }
@@ -200,9 +296,10 @@ impl Settings {
         BACKLIGHT_PERCENTS[usize::from(self.backlight_level.min(MAX_BACKLIGHT_LEVEL))]
     }
 
-    /// Font pixel size for the current level (clamped).
+    /// 档位像素值（16/20/24）。实际显示像素还要过 TF
+    /// 字库降级判定，见 [`FontSize::effective_px`]。
     pub fn font_px(&self) -> u16 {
-        FONT_SIZE_PX[usize::from(self.font_size_level.min(MAX_FONT_SIZE_LEVEL))]
+        self.font_size.px()
     }
 
     /// Pack into one `u64` for a single NVS key. Levels are clamped
@@ -214,9 +311,13 @@ impl Settings {
             | (u64::from(s.wake_target == WakeTarget::LockScreen) << 58)
             | (u64::from(s.home_back_locks) << 57)
             | (u64::from(s.backlight_level) << 53)
-            | (u64::from(s.font_size_level) << 49)
+            // legacy level 近似值：降级旧固件落最近字号。
+            | (u64::from(s.font_size.legacy_level()) << 49)
             | (u64::from(s.wifi_scan_timeout_secs) << 41)
             | (u64::from(s.dark_mode) << 40)
+            // font tier 存在位 + 档位序（模块头）。
+            | (1u64 << 39)
+            | ((s.font_size.index() as u64) << 37)
     }
 
     /// Unpack a raw NVS value. `None` for `0` (nothing stored) and
@@ -238,7 +339,13 @@ impl Settings {
                 },
                 home_back_locks: raw & (1 << 57) != 0,
                 backlight_level: ((raw >> 53) & 0xF) as u8,
-                font_size_level: ((raw >> 49) & 0xF) as u8,
+                // bit 39 有值读三档档位；旧数据此位为 0，
+                // 由 legacy level 映射迁移（模块头）。
+                font_size: if raw & (1 << 39) != 0 {
+                    FontSize::from_index(((raw >> 37) & 0x3) as usize)
+                } else {
+                    FontSize::from_legacy_level(((raw >> 49) & 0xF) as u8)
+                },
                 // 旧数据此段为 0，normalized 会回退默认 30 秒。
                 wifi_scan_timeout_secs: ((raw >> 41) & 0xFF) as u16,
                 dark_mode: raw & (1 << 40) != 0,
@@ -270,13 +377,13 @@ mod tests {
             for wake_target in [WakeTarget::Reader, WakeTarget::LockScreen] {
                 for home_back_locks in [false, true] {
                     for backlight_level in 0..=MAX_BACKLIGHT_LEVEL {
-                        for font_size_level in 0..=MAX_FONT_SIZE_LEVEL {
+                        for font_size in FontSize::ALL {
                             let s = Settings {
                                 pin_enabled,
                                 wake_target,
                                 home_back_locks,
                                 backlight_level,
-                                font_size_level,
+                                font_size,
                                 wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
                                 dark_mode: false,
                             };
@@ -295,7 +402,7 @@ mod tests {
             wake_target: WakeTarget::LockScreen,
             home_back_locks: true,
             backlight_level: 4,
-            font_size_level: 3,
+            font_size: FontSize::Px24,
             wifi_scan_timeout_secs: 45,
             dark_mode: true,
         };
@@ -305,15 +412,18 @@ mod tests {
         assert_ne!(raw & (1 << 58), 0, "wake=LockScreen");
         assert_ne!(raw & (1 << 57), 0, "home_back_locks");
         assert_eq!((raw >> 53) & 0xF, 4, "backlight level");
-        assert_eq!((raw >> 49) & 0xF, 3, "font size level");
+        assert_eq!((raw >> 49) & 0xF, 3, "legacy font level approx");
+        assert_ne!(raw & (1 << 39), 0, "font tier present");
+        assert_eq!((raw >> 37) & 0x3, 2, "font tier index 24px");
         assert_eq!((raw >> 41) & 0xFF, 45, "wifi scan timeout");
         assert_ne!(raw & (1 << 40), 0, "dark_mode");
-        assert_eq!(raw & ((1u64 << 40) - 1), 0, "reserved written as 0");
-        // Default value, computed by hand:
-        // 1<<60 | backlight 2<<53 | font 1<<49 | scan timeout 30<<41.
+        assert_eq!(raw & ((1u64 << 37) - 1), 0, "reserved written as 0");
+        // Default value, computed by hand: 1<<60 | backlight
+        // 2<<53 | legacy font 1<<49 | scan 30<<41 | tier bit 39
+        // (index 0 = 16px).
         assert_eq!(
             Settings::default().pack(),
-            (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41)
+            (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41) | (1u64 << 39)
         );
     }
 
@@ -334,29 +444,27 @@ mod tests {
             wake_target: WakeTarget::LockScreen,
             home_back_locks: false,
             backlight_level: MAX_BACKLIGHT_LEVEL,
-            font_size_level: MAX_FONT_SIZE_LEVEL,
+            font_size: FontSize::Px24,
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
         }
         .pack()
-            | ((1u64 << 40) - 1) // all reserved bits set
+            | ((1u64 << 37) - 1) // all reserved bits set
             | (0xFu64 << 53) // backlight level 15
-            | (0xFu64 << 49); // font level 15
+            | (0x3u64 << 37); // font tier index 3 (future tier)
         let s = Settings::unpack(raw).expect("version 1");
         assert!(s.pin_enabled);
         assert_eq!(s.wake_target, WakeTarget::LockScreen);
         assert_eq!(s.backlight_level, MAX_BACKLIGHT_LEVEL);
-        assert_eq!(s.font_size_level, MAX_FONT_SIZE_LEVEL);
+        assert_eq!(s.font_size, FontSize::Px24, "future tier clamps to max");
         // Packing an out-of-range struct clamps instead of spilling
         // into neighbouring fields.
         let wild = Settings {
             backlight_level: 200,
-            font_size_level: 255,
             ..Settings::default()
         };
         assert_eq!(Settings::unpack(wild.pack()), Some(wild.normalized()));
         assert_eq!(wild.backlight_percent(), 100);
-        assert_eq!(wild.font_px(), 20);
     }
 
     #[test]
@@ -433,7 +541,65 @@ mod tests {
     #[test]
     fn level_tables_are_monotonic() {
         assert!(BACKLIGHT_PERCENTS.windows(2).all(|w| w[0] < w[1]));
-        assert!(FONT_SIZE_PX.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(FONT_SIZE_PX[DEFAULT_FONT_SIZE_LEVEL as usize], 16);
+        assert_eq!(FONT_SIZE_TIERS_PX, [16, 20, 24]);
+        assert_eq!(FontSize::default().px(), 16);
+    }
+
+    #[test]
+    fn font_size_old_data_migrates_from_legacy_level() {
+        // 三档位出现之前打包的值：bit 39 为 0，legacy level
+        // 0/1/2/3 = 14/16/18/20px，映射 16/16/20/20 档，
+        // 其余设置不受影响（不用升版本号）。
+        for (level, expected) in [
+            (0u64, FontSize::Px16),
+            (1, FontSize::Px16),
+            (2, FontSize::Px20),
+            (3, FontSize::Px20),
+            (15, FontSize::Px20),
+        ] {
+            let old_raw = (1u64 << 60) | (2u64 << 53) | (level << 49) | (30u64 << 41);
+            let s = Settings::unpack(old_raw).expect("version 1");
+            assert_eq!(s.font_size, expected, "legacy level {level}");
+            assert_eq!(s.backlight_level, 2);
+            // 迁移后重新打包再解包，档位稳定不漂移。
+            assert_eq!(Settings::unpack(s.pack()), Some(s));
+        }
+        // 旧默认打包（level 1）迁移后仍是 16px，不被新档位
+        // 编码误读成 20px。
+        let old_default = (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41);
+        assert_eq!(Settings::unpack(old_default).expect("v1").font_px(), 16);
+    }
+
+    #[test]
+    fn font_size_tiers_round_trip_and_cycle() {
+        for tier in FontSize::ALL {
+            let s = Settings {
+                font_size: tier,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::unpack(s.pack()), Some(s), "{tier:?}");
+            assert_eq!(s.font_px(), tier.px());
+        }
+        // 点按循环 16 -> 20 -> 24 -> 16。
+        assert_eq!(FontSize::Px16.next(), FontSize::Px20);
+        assert_eq!(FontSize::Px20.next(), FontSize::Px24);
+        assert_eq!(FontSize::Px24.next(), FontSize::Px16);
+        assert_eq!(FontSize::from_index(99), FontSize::Px24);
+    }
+
+    #[test]
+    fn font_size_degrades_without_tf_tier() {
+        // 16px 内置兜底恒可显示；20/24 缺 TF 档回退 16px，
+        // 有 TF 档真显示。档位本身不因降级改变。
+        assert!(!FontSize::Px16.is_degraded(false));
+        assert_eq!(FontSize::Px16.effective_px(false), 16);
+        for tier in [FontSize::Px20, FontSize::Px24] {
+            assert!(tier.is_degraded(false), "{tier:?}");
+            assert_eq!(tier.effective_px(false), 16);
+            assert!(!tier.is_degraded(true));
+            assert_eq!(tier.effective_px(true), tier.px());
+        }
+        assert_eq!(FontSize::Px20.tf_file_name(), "font20.bin");
+        assert_eq!(FontSize::Px24.tf_file_name(), "font24.bin");
     }
 }

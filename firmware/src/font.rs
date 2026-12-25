@@ -14,8 +14,11 @@
 //!   `firmware/assets/` 的 `LICENSE-OFL.txt`，随字库一起分发。
 //!
 //! 请求字号在档位之间时从不小于它的档位双线性缩放（与 sim 同
-//! 口径），保证布局宽度不随字库来源漂移；无 TF 时大字号从
-//! 16px 兜底放大，会糊但不溢出、不缺字。
+//! 口径），保证布局宽度不随字库来源漂移。例外是阅读正文
+//! 字号档位（16/20/24）：20/24 档缺 TF 字库时不放大 16px
+//! 冒充大字，而是回退 16px 显示+分页并上屏提示、档位保留
+//! （reader-core `FontSize::effective_px` /
+//! `reading_layout_for_tier`），界面小字缩放不受影响。
 
 use reader_core::{BitmapFont, MissingGlyphCounter};
 
@@ -87,6 +90,15 @@ impl Fonts {
     /// TF 三档是否齐全（设置页/日志显示字库状态用）。
     pub fn tf_tier_count(&self) -> usize {
         self.tf_tiers.len()
+    }
+
+    /// 某档 TF 字库是否已成功加载（解析+CRC 通过）。
+    /// 阅读字号降级判定用：20/24 档无此档字库即回退
+    /// 16px 显示（见模块头）。
+    pub fn has_tf_tier(&self, px: u16) -> bool {
+        self.tf_tiers
+            .iter()
+            .any(|(tier_px, _)| u16::from(*tier_px) == px)
     }
 
     /// 选档：不小于请求字号的最小 TF 档；没有则最大 TF 档；

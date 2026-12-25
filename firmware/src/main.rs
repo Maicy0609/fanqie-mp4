@@ -244,6 +244,22 @@ fn main() {
     };
     let sd_mounted = _sdcard.is_some();
 
+    // --- 字库：TF 挂载后立即加载（20/24 档齐不齐决定阅读
+    // 字号是否降级回退 16px，恢复阅读会话分页前就要知道；
+    // Display 建好后接管所有权）。无卡/无文件降级内置
+    // 16px 兜底，不阻塞开机。
+    let fonts = font::Fonts::load();
+    {
+        let tier = device_settings.packed.font_size;
+        let has_tf = fonts.has_tf_tier(tier.px());
+        log::info!(
+            "font size tier={}px tf_tiers={} degraded={}",
+            tier.px(),
+            fonts.tf_tier_count(),
+            tier.is_degraded(has_tf)
+        );
+    }
+
     #[cfg_attr(feature = "qemu", allow(unused_variables))]
     let peripherals = Peripherals::take().expect("peripherals already taken");
 
@@ -284,8 +300,12 @@ fn main() {
     // 上面的 Nav 定（冷启动无 PIN 进主屏、已设 PIN 进锁屏），
     // 预恢复只让深睡唤醒回阅读页、书架「阅读」键与点同一本
     // 书能直接接着读，不抢首屏。
-    let mut reading: Option<ReadingSession> = saved_bookmark
-        .and_then(|bm| restore_reading(bm, &sync_service, device_settings.packed.font_px()));
+    let (restore_layout, _) = reader_core::reading_layout_for_tier(
+        device_settings.packed.font_size,
+        fonts.has_tf_tier(device_settings.packed.font_px()),
+    );
+    let mut reading: Option<ReadingSession> =
+        saved_bookmark.and_then(|bm| restore_reading(bm, &sync_service, restore_layout));
     if screen == Screen::Reading && reading.is_none() {
         // 深睡唤醒选了回阅读页、书签也在，但校验/读文件没
         // 过：没有可读的会话就退回主屏（Nav 同步 Back 两级：
@@ -309,7 +329,7 @@ fn main() {
     let boot_button: Option<PinDriver<'_, esp_idf_svc::hal::gpio::Input>> = None;
 
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
-    let mut display = match display::Display::new() {
+    let mut display = match display::Display::new(fonts) {
         Ok(d) => Some(d),
         Err(e) => {
             log::error!("display init failed: {e:?} (continuing headless)");
@@ -548,6 +568,10 @@ fn main() {
                             last_redraw = Instant::now();
                         }
                         Screen::Shelf => {
+                            let (layout, _) = reading_layout_now(
+                                device_settings.packed.font_size,
+                                display.as_ref(),
+                            );
                             screen = handle_shelf_tap(
                                 point.x,
                                 point.y,
@@ -556,7 +580,7 @@ fn main() {
                                 &mut sync_service,
                                 &mut ui_state,
                                 &mut reading,
-                                device_settings.packed.font_px(),
+                                layout,
                                 &mut nav,
                             );
                             render_screen(
@@ -638,6 +662,7 @@ fn main() {
                             last_redraw = Instant::now();
                         }
                         Screen::Settings => {
+                            let tf_tiers = tf_tier_flags(display.as_ref());
                             screen = handle_settings_tap(
                                 point.x,
                                 point.y,
@@ -646,6 +671,8 @@ fn main() {
                                 &mut sync_service,
                                 &mut nav,
                                 &mut ui_state,
+                                &mut reading,
+                                tf_tiers,
                             );
                             render_screen(
                                 &mut display,
@@ -867,6 +894,23 @@ fn main() {
     }
 }
 
+/// 当前字号档位 + TF 字库齐备情况 → 阅读版式与是否降级。
+/// display 未建成（无头降级）时按无 TF 处理：20/24 档
+/// 回退 16px 分页，档位保留。
+fn reading_layout_now(
+    tier: reader_core::FontSize,
+    display: Option<&display::Display>,
+) -> (reader_core::LayoutConfig, bool) {
+    let has_tf = display.is_some_and(|d| d.fonts.has_tf_tier(tier.px()));
+    reader_core::reading_layout_for_tier(tier, has_tf)
+}
+
+/// TF 三档字库齐备标记（index = FontSize 档位序），设置页
+/// 改档位时算新档位版式/降级用。
+fn tf_tier_flags(display: Option<&display::Display>) -> [bool; 3] {
+    reader_core::FontSize::ALL.map(|tier| display.is_some_and(|d| d.fonts.has_tf_tier(tier.px())))
+}
+
 /// 按当前屏渲染真文字界面并整帧刷新（字库见 font 模块：
 /// TF 三档为主、内置 16px 兜底）。参数是各屏渲染所需的
 /// 状态借用集合，拆结构体只会多一层转发，故放行参数个数。
@@ -900,7 +944,13 @@ fn render_screen(
         Screen::Home => display.render_home(),
         Screen::Placeholder(app) => display.render_placeholder(app),
         Screen::Reading => match reading {
-            Some(session) => display.render_reading(session),
+            Some(session) => {
+                let tier = device_settings.packed.font_size;
+                let degraded = tier
+                    .is_degraded(display.fonts.has_tf_tier(tier.px()))
+                    .then_some(tier);
+                display.render_reading(session, degraded)
+            }
             None => display.render_reading_empty(),
         },
         Screen::DownloadPrompt => match reading {
@@ -947,6 +997,11 @@ fn render_screen(
             display.render_settings(
                 pin_setting_label(device_settings),
                 wake_setting_label(device_settings),
+                device_settings.packed.font_size,
+                device_settings
+                    .packed
+                    .font_size
+                    .is_degraded(display.fonts.has_tf_tier(device_settings.packed.font_px())),
                 &wifi_label,
                 device_settings.packed.wifi_scan_timeout_secs,
                 wifi_service.and_then(|service| service.server_address()),
@@ -968,6 +1023,11 @@ fn render_screen(
             None => display.render_settings(
                 pin_setting_label(device_settings),
                 wake_setting_label(device_settings),
+                device_settings.packed.font_size,
+                device_settings
+                    .packed
+                    .font_size
+                    .is_degraded(display.fonts.has_tf_tier(device_settings.packed.font_px())),
                 "Wi-Fi 不可用",
                 device_settings.packed.wifi_scan_timeout_secs,
                 None,
@@ -1197,9 +1257,11 @@ fn handle_pin_setup_tap(
 }
 
 /// 设置屏点按：PIN 行进设置/管理流程，深睡唤醒行切换目标，
+/// 字号行三段直选/标题循环并重排已打开的书，
 /// Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
 /// 扫描时长行左半减小/右半增大档位并落盘，服务器行进
 /// 键盘，行外区域回阅读屏。返回下一屏。
+#[allow(clippy::too_many_arguments)] // 参数即 main 持有的服务集合，同 handle_shelf_tap 口径
 fn handle_settings_tap(
     x: u16,
     y: u16,
@@ -1208,6 +1270,8 @@ fn handle_settings_tap(
     sync_service: &mut sync::SyncService,
     nav: &mut Nav,
     ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    tf_tiers: [bool; 3],
 ) -> Screen {
     // 上一轮反馈横幅先清：本次点按若再不可用会重新设，
     // 其它动作则恢复完整设置页（含被横幅盖住的末行）。
@@ -1262,6 +1326,37 @@ fn handle_settings_tap(
                 "settings: deep sleep wake target -> {:?}",
                 device_settings.wake_target
             );
+            Screen::Settings
+        }
+        Some(ui::SettingsRow::FontSize) => {
+            // 三段按钮直选档位；点标题区（段外）循环下一档。
+            let current = device_settings.packed.font_size;
+            let next = ui::font_size_at(x, y).unwrap_or_else(|| current.next());
+            if next != current {
+                device_settings.packed.font_size = next;
+                match settings::save_packed(&device_settings.packed) {
+                    Ok(()) => log::info!(
+                        "settings: font size {}px -> {}px (degraded={})",
+                        current.px(),
+                        next.px(),
+                        next.is_degraded(tf_tiers[next.index()])
+                    ),
+                    Err(e) => log::error!("settings: save font size failed: {e:?}"),
+                }
+                // 已打开的书立即按新档位（或降级 16px）重排
+                // 分页并保留阅读位置，不用重开书。
+                if let Some(session) = reading.as_mut() {
+                    let (layout, _) =
+                        reader_core::reading_layout_for_tier(next, tf_tiers[next.index()]);
+                    session.relayout(layout);
+                    log::info!(
+                        "reading: relayout font={}px page={}/{}",
+                        layout.font_px,
+                        session.page_index() + 1,
+                        session.page_count()
+                    );
+                }
+            }
             Screen::Settings
         }
         Some(ui::SettingsRow::Wifi) => {
@@ -1491,7 +1586,7 @@ fn handle_shelf_tap(
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
     reading: &mut Option<ReadingSession>,
-    font_px: u16,
+    layout: reader_core::LayoutConfig,
     nav: &mut Nav,
 ) -> Screen {
     let total = sync_service.shelf_books().len();
@@ -1538,7 +1633,7 @@ fn handle_shelf_tap(
             // 点书真开本地章节（reading 分支）；shelf-titles
             // 的 display_title 兜底在 open_book/恢复里保留，
             // 书名还没补齐时提示与阅读页标题不空白。
-            let dest = open_book(index, sync_service, ui_state, reading, font_px);
+            let dest = open_book(index, sync_service, ui_state, reading, layout);
             if dest == Screen::Reading {
                 nav.handle(NavEvent::OpenBook);
             }
@@ -1565,7 +1660,7 @@ fn open_book(
     sync_service: &sync::SyncService,
     ui_state: &mut UiState,
     reading: &mut Option<ReadingSession>,
-    font_px: u16,
+    layout: reader_core::LayoutConfig,
 ) -> Screen {
     let Some(book) = sync_service.shelf_books().get(index).cloned() else {
         return Screen::Shelf;
@@ -1608,7 +1703,7 @@ fn open_book(
                 book.local_latest_chapter,
                 0,
                 &text,
-                reader_core::reading_layout(font_px),
+                layout,
                 Resume::Start,
             );
             session.set_remote_chapters(book.remote_latest_chapter);
@@ -1630,7 +1725,7 @@ fn open_book(
 fn restore_reading(
     bookmark: reader_core::ShelfBookmark,
     sync_service: &sync::SyncService,
-    font_px: u16,
+    layout: reader_core::LayoutConfig,
 ) -> Option<ReadingSession> {
     let book = sync_service.shelf_books().get(bookmark.shelf_index)?;
     if !bookmark.matches(bookmark.shelf_index, &book.book_id) {
@@ -1664,7 +1759,7 @@ fn restore_reading(
                 book.local_latest_chapter,
                 bookmark.chapter_index,
                 &text,
-                reader_core::reading_layout(font_px),
+                layout,
                 Resume::CharOffset(bookmark.char_offset),
             );
             session.set_remote_chapters(book.remote_latest_chapter);

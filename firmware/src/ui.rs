@@ -310,20 +310,26 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 // 配色 token 在 reader_core::theme（浅米白/深色两套），
 // 固件各屏统一取色，禁止硬编码颜色。
 
-// ---- 设置页行（PIN / 深睡唤醒 / Wi-Fi / 同步）----
+// ---- 设置页行（PIN / 深睡唤醒 / 阅读字号 / Wi-Fi / 同步）----
 //
-// 六行列表（行高 56px 整行可点）+ 底部双键（深色模式切换 /
-// 返回书架，各高 56px）：返回出口必须是真的大按钮，不能靠点
-// 顶栏小字。顺序照 docs/ui.md 设置清单：锁屏 PIN、深睡唤醒、
-// Wi-Fi 网络、扫描时长、同步服务器、手动同步。
-// 扫描时长档位表与步进纯逻辑在 reader-core settings
-// （WIFI_SCAN_TIMEOUT_OPTIONS_SECS，默认 30 秒），这里只定行。
+// 七行列表 + 底部双键（深色模式切换 / 返回书架，各高
+// 56px）：返回出口必须是真的大按钮，不能靠点顶栏小字。
+// 顺序：锁屏 PIN、深睡唤醒、阅读字号、Wi-Fi 网络、扫描
+// 时长、同步服务器、手动同步。
+// 行高 48px（= MIN_TOUCH_TARGET_H 下限）：七行 56px 加
+// 底部双键一屏放不下（7x56+6x6+56+顶栏 > 480），与其
+// 把同步行藏进滚动/分页，不如全行同高 48 一屏全可见；
+// 字号三段按钮同为 48px 高。书架/目录列表行仍 56px。
+// 扫描时长档位表与步进、字号档位与降级判定纯逻辑在
+// reader-core settings，这里只定行与分段几何。
 
-/// 设置行起始 y（顶栏 30px 下方留 6px）。
-pub const SETTINGS_ROW_Y0: u16 = 36;
-/// 设置行步距（行高 56 + 间距 6，满足按钮间距 ≥6 硬指标）。
-/// 六行止于 36 + 5×62 + 56 = 402，底部双键 y=412..468。
-pub const SETTINGS_ROW_STRIDE: u16 = LIST_ROW_H + 6;
+/// 设置行起始 y（顶栏 30px 下方留 2px）。
+pub const SETTINGS_ROW_Y0: u16 = 32;
+/// 设置行高（触摸下限，理由见上）。
+pub const SETTINGS_ROW_H: u16 = MIN_TOUCH_TARGET_H;
+/// 设置行步距（行高 48 + 间距 6）。七行止于
+/// 32 + 6x54 + 48 = 404，底部双键 y=412..468。
+pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
@@ -333,6 +339,10 @@ pub enum SettingsRow {
     Pin,
     /// 深睡唤醒目标：整行点按在回阅读页（默认）/回锁屏间切换。
     WakeTarget,
+    /// 阅读字号：右侧三段按钮直选 16/20/24px，点标题区
+    /// 循环下一档。20/24 缺 TF 字库时行内小字提示回退
+    /// 16px、档位保留（降级判定在 reader-core）。
+    FontSize,
     /// Wi-Fi 网络：显示未连接/已连接 SSID，点进 Wi-Fi 屏。
     /// 进屏不自动扫描（省电，手动点「扫描」才扫）。
     Wifi,
@@ -346,9 +356,10 @@ pub enum SettingsRow {
 }
 
 /// 设置页行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 6] = [
+pub const SETTINGS_ROWS: [SettingsRow; 7] = [
     SettingsRow::Pin,
     SettingsRow::WakeTarget,
+    SettingsRow::FontSize,
     SettingsRow::Wifi,
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
@@ -360,6 +371,7 @@ impl SettingsRow {
         match self {
             SettingsRow::Pin => "锁屏 PIN",
             SettingsRow::WakeTarget => "深睡唤醒",
+            SettingsRow::FontSize => "阅读字号",
             SettingsRow::Wifi => "Wi-Fi 网络",
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
@@ -374,7 +386,7 @@ pub fn settings_row_rect(index: usize) -> (u16, u16, u16, u16) {
         PAGE_MARGIN,
         SETTINGS_ROW_Y0 + index as u16 * SETTINGS_ROW_STRIDE,
         board::LCD_WIDTH - 2 * PAGE_MARGIN,
-        LIST_ROW_H,
+        SETTINGS_ROW_H,
     )
 }
 
@@ -394,13 +406,45 @@ pub const SETTINGS_ROW_TEXT_PAD_LEFT: u16 = 14;
 pub const SETTINGS_ROW_TEXT_PAD_RIGHT: u16 = 24;
 
 /// 设置页提示横幅（Wi-Fi/服务器不可用等点按反馈）：覆盖
-/// 最后一行（手动同步行）整行，底部双键不遮。设置页六行
+/// 最后一行（手动同步行）整行，底部双键不遮。设置页七行
 /// 已占满纵向空间，没有空位放常驻提示行，横幅只能做
 /// 覆盖式 toast；下一次设置点按先清掉它再执行动作，
 /// 不会把手动同步入口长期挡住。
 pub fn settings_notice_rect() -> Rect {
     let (x, y, w, h) = settings_row_rect(SETTINGS_ROWS.len() - 1);
     Rect::new(x, y, w, h)
+}
+
+/// 字号行在 SETTINGS_ROWS 中的下标（分段几何锚点）。
+pub const FONT_SIZE_ROW_INDEX: usize = 2;
+/// 字号分段按钮宽（高 = 行高 48，间距 6）：标题区占行
+/// 左侧约 100px，三段 57x3 + 6x2 = 183，右缘留 5px。
+pub const FONT_SIZE_SEGMENT_W: u16 = 57;
+pub const FONT_SIZE_SEGMENT_GAP: u16 = 6;
+pub const FONT_SIZE_SEGMENT_X0: u16 = 116;
+
+/// 第 `index` 个字号分段按钮区域（0=16px，1=20px，2=24px）。
+pub fn font_size_segment_rect(index: usize) -> Rect {
+    let (_, row_y, _, _) = settings_row_rect(FONT_SIZE_ROW_INDEX);
+    Rect::new(
+        FONT_SIZE_SEGMENT_X0 + index as u16 * (FONT_SIZE_SEGMENT_W + FONT_SIZE_SEGMENT_GAP),
+        row_y,
+        FONT_SIZE_SEGMENT_W,
+        SETTINGS_ROW_H,
+    )
+}
+
+/// 字号分段命中：点中哪一档。段间间距与标题区返回 None
+/// （标题区由 main 按整行点按循环下一档处理）。
+pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
+    reader_core::FontSize::ALL
+        .iter()
+        .enumerate()
+        .find_map(|(index, tier)| {
+            font_size_segment_rect(index)
+                .contains(x, y)
+                .then_some(*tier)
+        })
 }
 
 /// 设置页底部双键：0=深色模式切换，1=返回书架。
