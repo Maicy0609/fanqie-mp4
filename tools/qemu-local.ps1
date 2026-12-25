@@ -43,7 +43,11 @@ if ($bytes.Length -lt 16MB) {
     [IO.File]::WriteAllBytes($Flash, $padded)
 }
 
-& $Qemu -machine esp32s3 -m 8M `
+$Rom = @("G:\envs\qemu\share\qemu\esp32s3_rev0_rom.bin",
+         "G:\envs\qemu\qemu\share\qemu\esp32s3_rev0_rom.bin") |
+       Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Rom) { throw "找不到 esp32s3_rev0_rom.bin，检查 G:\envs\qemu 解压结构" }
+& $Qemu -machine esp32s3 -m 8M -bios $Rom `
     -global driver=ssi_psram,property=is_octal,value=true `
     -drive file=$Flash,if=mtd,format=raw `
     -serial stdio -display sdl -nic none
