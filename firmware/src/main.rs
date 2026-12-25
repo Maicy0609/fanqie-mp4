@@ -1,8 +1,12 @@
 //! fanqie-mp4 固件入口 — JC3248W535C_I_Y 番茄小说阅读器骨架。
 //!
-//! 启动流程（方案书 §5.3 分支 A 第 1 条的骨架版）：
-//!   初始化日志/PM → NVS 读书签 → 挂 TF → 初始化 LCD/触摸/背光
-//!   → 渲染占位页 → 开背光 → 事件循环（触摸翻页占位 + 空闲状态机）。
+//! 启动流程：
+//!   初始化日志/PM → NVS 读书签/设置（PIN 凭证 + 冷却状态）
+//!   → 顶层导航定首屏（冷启动：已设 PIN 进锁屏、默认无 PIN
+//!   进主屏；深睡唤醒按设置回阅读页/锁屏）→ 挂 TF →
+//!   初始化 LCD/触摸/背光 → 渲染首屏 → 开背光 → 事件循环。
+//!   锁屏→主屏→电子书（书架）路径由 reader-core Nav/PinGate
+//!   状态机驱动，本文件只做触摸分发、绘制调用与 NVS 落盘。
 //!
 //! 骨架阶段的降级原则：任何外设失败都打日志后继续跑事件循环，
 //! 不 panic 重启循环——没插卡、init 表未填（预期黑屏）时也要能
@@ -54,16 +58,28 @@ use backlight::Backlight;
 use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::keyboard::{TextInput, TextInputConfig, TextKey};
+use reader_core::nav::Screen as NavScreen;
 use reader_core::wifi::WifiState;
-use reader_core::{PinyinConfig, PinyinIme};
+use reader_core::{
+    AppId, Nav, NavConfig, NavEvent, PinCredential, PinGate, PinOutcome, PinSetup, PinSetupOutcome,
+    PinSetupStage, PinyinConfig, PinyinIme,
+};
 
-/// 骨架阶段的屏状态：阅读占位页 / 设置页 / Wi-Fi 屏 /
-/// 同步屏 / 服务器地址键盘（token 硬编码，无输入屏）。
-/// 完整导航状态机
-/// （锁屏→主屏→电子书）在 reader-core nav，接入时替换
-/// 这里，不要在此长出第二套导航。
+/// 固件屏状态。顶层流转（锁屏/主屏/占位/电子书入口与返回）
+/// 由 reader-core `Nav` 状态机决定，本枚举是它的固件侧展开：
+/// Nav 的 Ebook(Settings) 在这里细分为 Settings/Wifi/Sync/
+/// ServerKeyboard/PinManage/PinSetup 子屏，Ebook(Shelf) 细分为
+/// Shelf/Search/SearchResults/Update 子屏。子屏之间不惊动 Nav，
+/// 进出子屏组时才喂 NavEvent（OpenSettings/Back 等），保证
+/// 两边状态不漂移。不要在此长出第二套顶层导航。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// 锁屏（已设 PIN 才出现；默认无 PIN 开机跳过）。
+    Lock,
+    /// 主屏应用网格（电子书 + 三个占位格）。
+    Home,
+    /// 占位应用「敬请期待」页。
+    Placeholder(AppId),
     Reading,
     /// 本地书架（阅读中间热区进；搜索/同步更新/设置入口）。
     Shelf,
@@ -74,6 +90,10 @@ enum Screen {
     /// 一键更新进度/汇总屏。
     Update,
     Settings,
+    /// PIN 管理页（已设 PIN：更改/关闭/返回设置）。
+    PinManage,
+    /// PIN 设置/更改/关闭输入流程（PinSetup 在 UiState）。
+    PinSetup,
     Wifi,
     /// 手动同步屏（进屏不联网，点「开始同步」才联网）。
     Sync,
@@ -101,6 +121,20 @@ impl KbReturn {
     }
 }
 
+/// Nav 顶层屏 → 固件屏。Toc 固件尚无对应屏（目录未接），
+/// 映射到书架兜底，正常流转不会走到。
+fn firmware_screen(screen: NavScreen) -> Screen {
+    match screen {
+        NavScreen::Lock => Screen::Lock,
+        NavScreen::Home => Screen::Home,
+        NavScreen::Placeholder(app) => Screen::Placeholder(app),
+        NavScreen::Ebook(reader_core::nav::EbookScreen::Shelf) => Screen::Shelf,
+        NavScreen::Ebook(reader_core::nav::EbookScreen::Reading) => Screen::Reading,
+        NavScreen::Ebook(reader_core::nav::EbookScreen::Toc) => Screen::Shelf,
+        NavScreen::Ebook(reader_core::nav::EbookScreen::Settings) => Screen::Settings,
+    }
+}
+
 /// 睡眠开关：INT 实测（方案书 §7 第 3 项）决定分支后再打开，
 /// 并把 WAKE_BRANCH 改成实测结论。
 const SLEEP_ENABLED: bool = false;
@@ -125,6 +159,9 @@ fn main() {
     if !SLEEP_ENABLED {
         log::warn!("sleep disabled in skeleton build (INT wakeup not yet verified)");
     }
+    // 单调时钟原点：PIN 冷却计时用开机后毫秒数（累计通电
+    // 时间口径，剩余冷却存 NVS、开机重新锚定，见 settings）。
+    let start = Instant::now();
 
     if let Err(e) = power::configure_pm() {
         log::warn!("PM configure failed: {e:?} (continuing at fixed CPU freq)");
@@ -136,12 +173,52 @@ fn main() {
     }
     let mut current = bookmark::load();
 
-    // --- 设置：PIN hash / 唤醒目标 / 锁屏冷却状态（settings 模块）---
-    // 锁屏→主屏→电子书状态机纯逻辑在 reader-core，接入时启动页
-    // 由 wake_target + 是否深睡唤醒决定（默认回阅读页）。冷却状态
-    // 必须在显示锁屏前读完，重启不能绕过。packed 里现阶段用
-    // Wi-Fi 扫描时长（默认 30 秒）。
+    // --- 设置：PIN 凭证 / 唤醒目标 / 锁屏冷却状态 ---
+    // 冷却状态必须在显示锁屏前读完，重启不能绕过。
     let mut device_settings = settings::load();
+
+    // --- 顶层导航定首屏（reader-core Nav/PinGate）---
+    // PIN 真相源是 pin_hash 能否解包为凭证（默认无 PIN：
+    // 解包失败即未设置，开机跳过锁屏直达主屏）；打包里的
+    // pin_enabled/wake_target 是镜像，启动时按真相源同步。
+    let pin_credential = device_settings.pin_hash.and_then(PinCredential::unpack);
+    let pin_enabled = pin_credential.is_some();
+    device_settings.packed.pin_enabled = pin_enabled;
+    device_settings.packed.wake_target = device_settings.wake_target.to_core();
+    let mut nav = Nav::boot(
+        pin_enabled,
+        NavConfig {
+            home_back_locks: device_settings.packed.home_back_locks,
+        },
+    );
+    // 深睡唤醒（整机重启路径）按设置定落点：默认回阅读页
+    // （有书签才回阅读、无书回主屏），选了回锁屏则先输 PIN。
+    // 冷启动不走这里，按上面的 PIN 有无进锁屏/主屏。
+    if power::woke_from_deep_sleep() {
+        let book_open = current.book_id != 0 || current.offset != 0;
+        let dest = nav.wake_from_deep_sleep(device_settings.wake_target.to_core(), book_open);
+        log::info!(
+            "deep sleep wake: target={:?} book_open={book_open} -> {dest:?}",
+            device_settings.wake_target
+        );
+    }
+    let mut screen = firmware_screen(nav.screen());
+    let pin_gate = match pin_credential {
+        Some(credential) => PinGate::restore(
+            credential,
+            device_settings.pin_lock,
+            start.elapsed().as_millis() as u64,
+        ),
+        None => PinGate::disabled(),
+    };
+    let mut ui_state = UiState {
+        pin_gate,
+        ..UiState::default()
+    };
+    log::info!(
+        "nav boot: pin_enabled={pin_enabled} screen={screen:?} pin_fails={}",
+        ui_state.pin_gate.failures()
+    );
 
     // --- TF 卡：失败降级无书模式，不阻塞开机 ---
     // QEMU 无 SDMMC 可靠模型（docs/qemu.md）：跳过挂载走无卡降级。
@@ -209,19 +286,23 @@ fn main() {
 
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
     let mut display = match display::Display::new() {
-        Ok(mut d) => {
-            d.set_dark_mode(device_settings.packed.dark_mode);
-            d.render_reading_placeholder(current.offset);
-            if let Err(e) = d.flush_full_frame() {
-                log::error!("first frame flush failed: {e:?}");
-            }
-            Some(d)
-        }
+        Ok(d) => Some(d),
         Err(e) => {
             log::error!("display init failed: {e:?} (continuing headless)");
             None
         }
     };
+    // 首帧就是导航定下的屏（锁屏/主屏/阅读页），先刷帧再开背光。
+    render_screen(
+        &mut display,
+        screen,
+        wifi_service.as_ref(),
+        &device_settings,
+        current.offset,
+        &sync_service,
+        &ui_state,
+        start.elapsed().as_millis() as u64,
+    );
 
     #[cfg(feature = "qemu")]
     let mut backlight = match qemu::QemuBacklight::new() {
@@ -263,20 +344,18 @@ fn main() {
     };
 
     log::info!(
-        "ready: book_id={} offset={} backlight={}%",
+        "ready: screen={screen:?} book_id={} offset={} backlight={}%",
         current.book_id,
         current.offset,
         backlight.as_ref().map(|b| b.percent()).unwrap_or(0)
     );
 
-    // --- 事件循环占位 ---
-    let start = Instant::now();
+    // --- 事件循环 ---
     let mut idle = IdleTracker::new(0);
     let mut boot_was_low = false;
-    let mut screen = Screen::Reading;
-    let mut ui_state = UiState::default();
     let mut last_tick = Instant::now();
     let mut last_redraw = Instant::now();
+    let mut last_lockout_persist = Instant::now();
 
     loop {
         let now_secs = start.elapsed().as_secs();
@@ -290,8 +369,23 @@ fn main() {
         if let Some(service) = wifi_service.as_mut() {
             service.tick(delta_ms);
         }
-        // 非阅读屏周期重绘（扫描已用秒数/连接状态
-        // 变化靠它刷新；完整 UI 后改为状态变化才重绘）。
+        // 锁屏冷却期间每秒把剩余冷却落盘：突然断电最多丢
+        // 1 秒，重启后倒计时接着走、不能靠拔线绕过。
+        if screen == Screen::Lock
+            && ui_state
+                .pin_gate
+                .is_locked(start.elapsed().as_millis() as u64)
+            && last_lockout_persist.elapsed() >= Duration::from_secs(1)
+        {
+            persist_lockout(
+                &ui_state,
+                &mut device_settings,
+                start.elapsed().as_millis() as u64,
+            );
+            last_lockout_persist = Instant::now();
+        }
+        // 非阅读屏周期重绘（扫描已用秒数/连接状态/锁屏冷却
+        // 倒计时靠它刷新；完整 UI 后改为状态变化才重绘）。
         if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
             render_screen(
                 &mut display,
@@ -301,6 +395,7 @@ fn main() {
                 current.offset,
                 &sync_service,
                 &ui_state,
+                start.elapsed().as_millis() as u64,
             );
             last_redraw = Instant::now();
         }
@@ -321,13 +416,66 @@ fn main() {
                     );
                     idle.note_activity(now_secs);
                     match screen {
+                        Screen::Lock => {
+                            screen = handle_lock_tap(
+                                point.x,
+                                point.y,
+                                &mut display,
+                                &mut nav,
+                                &mut ui_state,
+                                &mut device_settings,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Home => {
+                            screen = handle_home_tap(point.x, point.y, &mut nav);
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Placeholder(_) => {
+                            if ui::placeholder_back_rect().contains(point.x, point.y) {
+                                screen = firmware_screen(nav.handle(NavEvent::Back).screen);
+                            }
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
                         Screen::Reading => {
                             page_turn = match ui::classify_reading_tap(point.x) {
                                 ui::TapZone::PrevPage => Some(-1),
                                 ui::TapZone::NextPage => Some(1),
                                 ui::TapZone::Menu => {
-                                    // 中间热区进本地书架（搜索/
-                                    // 同步更新/设置入口都在书架）。
+                                    // 中间热区回本地书架（搜索/更新/
+                                    // 阅读/设置/主屏入口都在书架）。
+                                    nav.handle(NavEvent::Back);
                                     screen = Screen::Shelf;
                                     render_screen(
                                         &mut display,
@@ -337,6 +485,7 @@ fn main() {
                                         current.offset,
                                         &sync_service,
                                         &ui_state,
+                                        start.elapsed().as_millis() as u64,
                                     );
                                     last_redraw = Instant::now();
                                     None
@@ -351,6 +500,7 @@ fn main() {
                                 wifi_service.as_mut(),
                                 &mut sync_service,
                                 &mut ui_state,
+                                &mut nav,
                             );
                             render_screen(
                                 &mut display,
@@ -360,6 +510,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -380,6 +531,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -398,6 +550,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -418,6 +571,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -428,6 +582,8 @@ fn main() {
                                 &mut device_settings,
                                 wifi_service.as_mut(),
                                 &mut sync_service,
+                                &mut nav,
+                                &mut ui_state,
                             );
                             render_screen(
                                 &mut display,
@@ -437,6 +593,47 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::PinManage => {
+                            screen = handle_pin_manage_tap(
+                                point.x,
+                                point.y,
+                                &device_settings,
+                                &mut ui_state,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::PinSetup => {
+                            screen = handle_pin_setup_tap(
+                                point.x,
+                                point.y,
+                                &mut device_settings,
+                                &mut nav,
+                                &mut ui_state,
+                                start.elapsed().as_millis() as u64,
+                            );
+                            render_screen(
+                                &mut display,
+                                screen,
+                                wifi_service.as_ref(),
+                                &device_settings,
+                                current.offset,
+                                &sync_service,
+                                &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -450,6 +647,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -468,6 +666,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -495,6 +694,7 @@ fn main() {
                                 current.offset,
                                 &sync_service,
                                 &ui_state,
+                                start.elapsed().as_millis() as u64,
                             );
                             last_redraw = Instant::now();
                         }
@@ -567,6 +767,12 @@ fn main() {
                     if let Err(e) = bookmark::save(current) {
                         log::error!("bookmark save before deep sleep failed: {e:?}");
                     }
+                    // 冷却剩余落盘：深睡时间不抵扣冷却。
+                    persist_lockout(
+                        &ui_state,
+                        &mut device_settings,
+                        start.elapsed().as_millis() as u64,
+                    );
                     if let Some(bl) = backlight.as_mut() {
                         let _ = bl.off();
                     }
@@ -586,7 +792,9 @@ fn main() {
 }
 
 /// 按当前屏渲染真文字界面并整帧刷新（字库见 font 模块：
-/// TF 三档为主、内置 16px 兜底）。
+/// TF 三档为主、内置 16px 兜底）。参数是各屏渲染所需的
+/// 状态借用集合，拆结构体只会多一层转发，故放行参数个数。
+#[allow(clippy::too_many_arguments)]
 fn render_screen(
     display: &mut Option<display::Display>,
     screen: Screen,
@@ -595,6 +803,7 @@ fn render_screen(
     offset: u32,
     sync_service: &sync::SyncService,
     ui_state: &UiState,
+    now_ms: u64,
 ) {
     let Some(display) = display.as_mut() else {
         return;
@@ -603,6 +812,17 @@ fn render_screen(
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);
     match screen {
+        Screen::Lock => {
+            let remaining_ms = ui_state.pin_gate.remaining_lockout_ms(now_ms);
+            display.render_lock(
+                ui_state.pin_gate.entered(),
+                ui_state.lock_error.as_deref(),
+                (remaining_ms > 0).then(|| remaining_ms.div_ceil(1000)),
+                0,
+            );
+        }
+        Screen::Home => display.render_home(),
+        Screen::Placeholder(app) => display.render_placeholder(app),
         Screen::Reading => display.render_reading_placeholder(offset),
         Screen::Shelf => display.render_shelf(
             sync_service.shelf_books(),
@@ -635,6 +855,8 @@ fn render_screen(
                 .map(|ssid| format!("已连接 {ssid}"))
                 .unwrap_or_else(|| "未连接".to_string());
             display.render_settings(
+                pin_setting_label(device_settings),
+                wake_setting_label(device_settings),
                 &wifi_label,
                 device_settings.packed.wifi_scan_timeout_secs,
                 wifi_service.and_then(|service| service.server_address()),
@@ -642,9 +864,19 @@ fn render_screen(
                 device_settings.packed.dark_mode,
             );
         }
+        Screen::PinManage => display.render_pin_manage(),
+        Screen::PinSetup => {
+            let (prompt, entered) = match ui_state.pin_setup.as_ref() {
+                Some(setup) => (pin_setup_prompt(setup.stage()), setup.entered()),
+                None => ("输入四位数 PIN", 0),
+            };
+            display.render_pin_setup(prompt, entered, ui_state.pin_setup_error.as_deref());
+        }
         Screen::Wifi => match wifi_service {
             Some(service) => display.render_wifi(service.flow()),
             None => display.render_settings(
+                pin_setting_label(device_settings),
+                wake_setting_label(device_settings),
                 "Wi-Fi 不可用",
                 device_settings.packed.wifi_scan_timeout_secs,
                 None,
@@ -669,7 +901,220 @@ fn render_screen(
     }
 }
 
-/// 设置屏点按：Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
+fn pin_setting_label(device_settings: &settings::Settings) -> &'static str {
+    if device_settings
+        .pin_hash
+        .and_then(PinCredential::unpack)
+        .is_some()
+    {
+        "已设置（点按更改或关闭）"
+    } else {
+        "未设置（点按设置，开机直达主屏）"
+    }
+}
+
+fn wake_setting_label(device_settings: &settings::Settings) -> &'static str {
+    match device_settings.wake_target {
+        settings::WakeTarget::ReadingPage => "回阅读页（默认，点按切换）",
+        settings::WakeTarget::LockScreen => "回锁屏（点按切换）",
+    }
+}
+
+fn pin_setup_prompt(stage: PinSetupStage) -> &'static str {
+    match stage {
+        PinSetupStage::VerifyOld => "输入当前 PIN",
+        PinSetupStage::EnterNew => "输入新 PIN",
+        PinSetupStage::ConfirmNew => "再次输入新 PIN 确认",
+    }
+}
+
+/// 把 PinGate 的冷却状态落盘（输错/输对立即、冷却期每秒、
+/// 进深睡前）。重启不能绕过冷却靠这一步。
+fn persist_lockout(ui_state: &UiState, device_settings: &mut settings::Settings, now_ms: u64) {
+    let state = ui_state.pin_gate.lockout_state(now_ms);
+    device_settings.pin_lock = state;
+    if let Err(e) = settings::save_pin_lock(state) {
+        log::error!("settings: save pin lockout failed: {e:?} (cooldown may not survive reboot)");
+    }
+}
+
+/// 锁屏点按：数字键盘喂 PinGate。输对进主屏并清错误计数；
+/// 输错圆点抖动 + 清空 + 红字，计数与冷却立即落盘；冷却期
+/// 键盘置灰、点按只刷新倒计时。确认键不提交未满四位输入
+/// （输满自动校验），点按给提示而不是无反馈。
+fn handle_lock_tap(
+    x: u16,
+    y: u16,
+    display: &mut Option<display::Display>,
+    nav: &mut Nav,
+    ui_state: &mut UiState,
+    device_settings: &mut settings::Settings,
+    now_ms: u64,
+) -> Screen {
+    let Some(key) = ui::pin_key_at("清空", x, y) else {
+        return Screen::Lock;
+    };
+    if key == reader_core::Key::Confirm && !ui_state.pin_gate.is_locked(now_ms) {
+        ui_state.lock_error = Some(String::from("输满四位数自动解锁"));
+        return Screen::Lock;
+    }
+    match ui_state.pin_gate.press(key, now_ms) {
+        PinOutcome::Unlock => {
+            ui_state.lock_error = None;
+            persist_lockout(ui_state, device_settings, now_ms);
+            log::info!("lock: PIN accepted, entering home");
+            firmware_screen(nav.handle(NavEvent::UnlockSucceeded).screen)
+        }
+        PinOutcome::ShakeAndClear {
+            failures,
+            cooldown_ms,
+        } => {
+            ui_state.lock_error = Some(String::from("密码错误，请重试"));
+            persist_lockout(ui_state, device_settings, now_ms);
+            log::warn!("lock: wrong PIN (failures={failures} cooldown_ms={cooldown_ms})");
+            // 圆点抖动两帧：右移、左移，调用方随后重绘归位。
+            if let Some(d) = display.as_mut() {
+                for offset in [ui::PIN_SHAKE_AMPLITUDE_PX, -ui::PIN_SHAKE_AMPLITUDE_PX] {
+                    d.render_lock(
+                        0,
+                        ui_state.lock_error.as_deref(),
+                        (cooldown_ms > 0).then(|| cooldown_ms.div_ceil(1000)),
+                        offset,
+                    );
+                    let _ = d.flush_full_frame();
+                    std::thread::sleep(Duration::from_millis(70));
+                }
+            }
+            Screen::Lock
+        }
+        PinOutcome::LockedOut { remaining_ms } => {
+            log::info!("lock: keypad disabled, cooldown remaining_ms={remaining_ms}");
+            Screen::Lock
+        }
+        PinOutcome::Editing => {
+            ui_state.lock_error = None;
+            Screen::Lock
+        }
+        PinOutcome::Ignored => Screen::Lock,
+    }
+}
+
+/// 主屏点按：电子书进书架、占位格进「敬请期待」页
+/// （流转判定在 Nav，注册表 placeholder 标志决定去向）。
+fn handle_home_tap(x: u16, y: u16, nav: &mut Nav) -> Screen {
+    match ui::home_app_at(x, y) {
+        Some(app) => {
+            let outcome = nav.handle(NavEvent::OpenApp(app));
+            log::info!("home: open {app:?} -> {:?}", outcome.screen);
+            firmware_screen(outcome.screen)
+        }
+        None => Screen::Home,
+    }
+}
+
+/// PIN 管理页点按：更改/关闭进 PinSetup 流程（先验旧 PIN），
+/// 返回回设置。凭证解包失败时按未设置处理、直接回设置。
+fn handle_pin_manage_tap(
+    x: u16,
+    y: u16,
+    device_settings: &settings::Settings,
+    ui_state: &mut UiState,
+) -> Screen {
+    let credential = device_settings.pin_hash.and_then(PinCredential::unpack);
+    match (ui::pin_manage_button_at(x, y), credential) {
+        (Some(0), Some(credential)) => {
+            ui_state.pin_setup = Some(PinSetup::change(credential));
+            ui_state.pin_setup_error = None;
+            Screen::PinSetup
+        }
+        (Some(1), Some(credential)) => {
+            ui_state.pin_setup = Some(PinSetup::clear(credential));
+            ui_state.pin_setup_error = None;
+            Screen::PinSetup
+        }
+        _ => Screen::Settings,
+    }
+}
+
+/// PIN 设置流程点按：数字键盘喂 PinSetup。完成/关闭时把
+/// 凭证（只存 hash）与 packed 镜像一起落盘并同步 Nav/Gate；
+/// 取消放弃回设置、什么都不改。
+fn handle_pin_setup_tap(
+    x: u16,
+    y: u16,
+    device_settings: &mut settings::Settings,
+    nav: &mut Nav,
+    ui_state: &mut UiState,
+    now_ms: u64,
+) -> Screen {
+    let Some(key) = ui::pin_key_at("取消", x, y) else {
+        return Screen::PinSetup;
+    };
+    if key == reader_core::Key::Confirm {
+        ui_state.pin_setup_error = Some(String::from("输满四位数自动确认"));
+        return Screen::PinSetup;
+    }
+    let Some(setup) = ui_state.pin_setup.as_mut() else {
+        return Screen::Settings;
+    };
+    match setup.press(key) {
+        PinSetupOutcome::Editing | PinSetupOutcome::StageChanged(_) => {
+            ui_state.pin_setup_error = None;
+            Screen::PinSetup
+        }
+        PinSetupOutcome::Ignored => Screen::PinSetup,
+        PinSetupOutcome::WrongOldPin { attempts } => {
+            ui_state.pin_setup_error = Some(format!("当前 PIN 错误（第 {attempts} 次）"));
+            Screen::PinSetup
+        }
+        PinSetupOutcome::Mismatch => {
+            ui_state.pin_setup_error = Some(String::from("两次输入不一致，请重新输入"));
+            Screen::PinSetup
+        }
+        PinSetupOutcome::Completed(credential) => {
+            ui_state.pin_setup = None;
+            ui_state.pin_setup_error = None;
+            device_settings.pin_hash = Some(credential.pack());
+            device_settings.packed.pin_enabled = true;
+            if let Err(e) = settings::save_pin_hash(credential.pack()) {
+                log::error!("settings: save PIN hash failed: {e:?} (PIN will not survive reboot)");
+            }
+            if let Err(e) = settings::save_packed(&device_settings.packed) {
+                log::error!("settings: save packed after PIN set failed: {e:?}");
+            }
+            nav.set_pin_enabled(true);
+            ui_state.pin_gate = PinGate::new(credential);
+            persist_lockout(ui_state, device_settings, now_ms);
+            log::info!("settings: lock PIN set/changed");
+            Screen::Settings
+        }
+        PinSetupOutcome::Cleared => {
+            ui_state.pin_setup = None;
+            ui_state.pin_setup_error = None;
+            device_settings.pin_hash = None;
+            device_settings.packed.pin_enabled = false;
+            if let Err(e) = settings::clear_pin_hash() {
+                log::error!("settings: clear PIN hash failed: {e:?} (PIN may return after reboot)");
+            }
+            if let Err(e) = settings::save_packed(&device_settings.packed) {
+                log::error!("settings: save packed after PIN clear failed: {e:?}");
+            }
+            nav.set_pin_enabled(false);
+            ui_state.pin_gate = PinGate::disabled();
+            persist_lockout(ui_state, device_settings, now_ms);
+            log::info!("settings: lock PIN cleared (boot goes straight home)");
+            Screen::Settings
+        }
+        PinSetupOutcome::Cancelled => {
+            ui_state.pin_setup = None;
+            ui_state.pin_setup_error = None;
+            Screen::Settings
+        }
+    }
+}
+
+/// 设置屏点按：PIN 行进设置/管理流程，深睡唤醒行切换目标，
+/// Wi-Fi 行进 Wi-Fi 屏（不自动扫描），
 /// 扫描时长行左半减小/右半增大档位并落盘，服务器行进
 /// 键盘，行外区域回阅读屏。返回下一屏。
 fn handle_settings_tap(
@@ -678,8 +1123,61 @@ fn handle_settings_tap(
     device_settings: &mut settings::Settings,
     wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
+    nav: &mut Nav,
+    ui_state: &mut UiState,
 ) -> Screen {
+    // 底部双键：深色模式切换 / 返回书架（Nav 的 Settings
+    // Back 回到打开设置处，即书架）。
+    if ui::settings_bottom_rect(0).contains(x, y) {
+        device_settings.packed.dark_mode = !device_settings.packed.dark_mode;
+        match settings::save_packed(&device_settings.packed) {
+            Ok(()) => log::info!(
+                "settings: dark mode {}",
+                if device_settings.packed.dark_mode {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            Err(e) => log::error!("settings: save dark mode failed: {e:?}"),
+        }
+        return Screen::Settings;
+    }
+    if ui::settings_bottom_rect(1).contains(x, y) {
+        return firmware_screen(nav.handle(NavEvent::Back).screen);
+    }
     match ui::settings_row_at(x, y) {
+        Some(ui::SettingsRow::Pin) => {
+            ui_state.pin_setup_error = None;
+            if device_settings
+                .pin_hash
+                .and_then(PinCredential::unpack)
+                .is_some()
+            {
+                Screen::PinManage
+            } else {
+                ui_state.pin_setup = Some(PinSetup::set_new());
+                Screen::PinSetup
+            }
+        }
+        Some(ui::SettingsRow::WakeTarget) => {
+            device_settings.wake_target = match device_settings.wake_target {
+                settings::WakeTarget::ReadingPage => settings::WakeTarget::LockScreen,
+                settings::WakeTarget::LockScreen => settings::WakeTarget::ReadingPage,
+            };
+            device_settings.packed.wake_target = device_settings.wake_target.to_core();
+            if let Err(e) = settings::save_wake_target(device_settings.wake_target) {
+                log::error!("settings: save wake target failed: {e:?}");
+            }
+            if let Err(e) = settings::save_packed(&device_settings.packed) {
+                log::error!("settings: save packed after wake target failed: {e:?}");
+            }
+            log::info!(
+                "settings: deep sleep wake target -> {:?}",
+                device_settings.wake_target
+            );
+            Screen::Settings
+        }
         Some(ui::SettingsRow::Wifi) => {
             if let Some(service) = wifi_service {
                 log::info!(
@@ -733,22 +1231,9 @@ fn handle_settings_tap(
             );
             Screen::Sync
         }
-        Some(ui::SettingsRow::DarkMode) => {
-            device_settings.packed.dark_mode = !device_settings.packed.dark_mode;
-            match settings::save_packed(&device_settings.packed) {
-                Ok(()) => log::info!(
-                    "settings: dark mode {}",
-                    if device_settings.packed.dark_mode {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                Err(e) => log::error!("settings: save dark mode failed: {e:?}"),
-            }
-            Screen::Settings
-        }
-        None => Screen::Shelf,
+        // 行外区域不返回：出口是底部「返回书架」大按钮，
+        // 防误触把人踢出设置页。
+        None => Screen::Settings,
     }
 }
 
@@ -838,6 +1323,15 @@ fn handle_sync_tap(
 
 /// 书架/搜索/更新屏的 UI 状态（分页、提示、拼音输入）。
 struct UiState {
+    /// 锁屏 PIN 门（开机按 NVS 凭证+冷却状态恢复；
+    /// 无 PIN 时 disabled，锁屏不会出现）。
+    pin_gate: PinGate,
+    /// 锁屏状态行（密码错误/确认键提示），冷却倒计时不存
+    /// 这里、渲染时按剩余时间现算。
+    lock_error: Option<String>,
+    /// PIN 设置/更改/关闭流程（设置子屏期间有值）。
+    pin_setup: Option<PinSetup>,
+    pin_setup_error: Option<String>,
     shelf_page: usize,
     shelf_notice: Option<String>,
     results_page: usize,
@@ -852,6 +1346,10 @@ struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            pin_gate: PinGate::disabled(),
+            lock_error: None,
+            pin_setup: None,
+            pin_setup_error: None,
             shelf_page: 0,
             shelf_notice: None,
             results_page: 0,
@@ -878,7 +1376,7 @@ fn visible_on_page(total: usize, page: usize) -> usize {
         .min(ui::LIBRARY_PAGE_ROWS)
 }
 
-/// 书架屏点按：搜索/同步更新/设置/返回 + 列表翻页。
+/// 书架屏点按：搜索/更新/阅读/设置/主屏 + 列表翻页。
 /// 同步更新是阻塞联网入口：自动连已存 Wi-Fi →
 /// UpdateFlow 逐本检测逐章下载（进度回调刷屏）→
 /// 断开 Wi-Fi 省电（仅本次自动连的）。
@@ -889,6 +1387,7 @@ fn handle_shelf_tap(
     wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
+    nav: &mut Nav,
 ) -> Screen {
     let total = sync_service.shelf_books().len();
     let visible = visible_on_page(total, ui_state.shelf_page);
@@ -900,8 +1399,15 @@ fn handle_shelf_tap(
         Some(ui::ShelfTap::SyncUpdate) => {
             run_update_blocking(display, wifi_service, sync_service, ui_state)
         }
-        Some(ui::ShelfTap::Settings) => Screen::Settings,
-        Some(ui::ShelfTap::Back) => Screen::Reading,
+        Some(ui::ShelfTap::Reading) => {
+            nav.handle(NavEvent::OpenBook);
+            Screen::Reading
+        }
+        Some(ui::ShelfTap::Settings) => {
+            nav.handle(NavEvent::OpenSettings);
+            Screen::Settings
+        }
+        Some(ui::ShelfTap::Home) => firmware_screen(nav.handle(NavEvent::Back).screen),
         Some(ui::ShelfTap::Row(row)) => {
             let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
             if let Some(book) = sync_service.shelf_books().get(index) {

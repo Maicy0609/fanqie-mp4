@@ -165,116 +165,156 @@ pub const NO_LINE_END_PUNCT: &str = "（【「『〈《“‘";
 /// ——阅读页正文不可点选，第一版不为它放大行高。
 pub const BODY_LINE_HEIGHT_MIN: u16 = 28;
 
-// ---- 页面状态机：锁屏 → 主屏 → 电子书（Maicy 定）----
+// ---- 顶层导航：锁屏 → 主屏 → 电子书（Maicy 定）----
 //
 // 返回路径必须清晰、每页有明确出口：
-//   锁屏 --输对 PIN--> 主屏 --点「电子书」--> 书架
-//   书架 --点书--> 阅读 --中间热区--> 菜单（目录/设置/回书架）
-//   目录/设置 --返回--> 阅读或书架（从哪来回哪去）
-//   电子书内任意页 --回主屏--> 主屏；主屏 --锁屏键/超时--> 锁屏
-// 深睡唤醒回锁屏还是回阅读页是设置项（settings::WakeTarget），
-// 默认回阅读页；light sleep 唤醒保持当前页不变。
-// 状态机纯逻辑在 reader-core，固件只供触摸事件与绘制。
+//   开机 --已设 PIN--> 锁屏 --输对--> 主屏 --点「电子书」--> 书架
+//   开机 --默认无 PIN--> 主屏（锁屏整屏跳过）
+//   主屏 --点占位格--> 「敬请期待」页 --返回主屏--> 主屏
+//   书架 --「阅读」--> 阅读 --中间热区--> 书架；书架 --「主屏」--> 主屏
+//   设置 --返回书架--> 书架（PIN 设置/更改/关闭是设置子屏）
+// 深睡唤醒回阅读页（默认）还是回锁屏是设置项
+// （reader_core::WakeTarget），冷启动不走唤醒目标、按 PIN 有无
+// 进锁屏/主屏。状态机纯逻辑在 reader-core nav（Nav/PinGate/
+// PinSetup 与 app 注册表 APPS），本模块只定固件侧几何与命中，
+// 不再自带第二套 Screen/注册表（骨架阶段的占位定义已删除）。
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen {
-    /// 四位数 PIN 锁屏。
-    Lock,
-    /// 应用方格网格主屏。
-    Home,
-    Ebook(EbookPage),
-    /// 占位 app 页：显示「敬请期待」，点任意处/返回键回主屏。
-    Placeholder,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EbookPage {
-    Shelf,
-    Reading,
-    /// 目录（含数字键盘跳章）。
-    Toc,
-    /// 设置（PIN 设置、唤醒目标、亮度等）。
-    Settings,
-    /// Wi-Fi 列表/输密码/连接状态（子屏由 reader-core
-    /// WifiFlow 状态决定，几何在 reader-core wifi/keyboard）。
-    Wifi,
-}
-
-// ---- 锁屏 PIN ----
-
-/// PIN 位数：四位。
-pub const PIN_LEN: usize = 4;
-/// 输错反馈：圆点抖动 + 清空已输入。抖动幅度/时长由绘制层定，
-/// 不许用小字报错代替——反馈必须一眼可见。
-/// 只校验 hash、不存明文、不做真加密（见 settings 模块口径）。
-pub const PIN_SHAKE_AMPLITUDE_PX: u16 = 8;
-
-// ---- 锁屏冷却（模仿 iPhone，判定在 reader-core 注入时钟）----
+// ---- 锁屏 / PIN 设置数字键盘 ----
 //
-// 输错 3 次起锁，阶梯 1min → 5min → 10min 封顶；
-// 冷却期键盘禁用 + 倒计时显示。错误计数与冷却状态存 NVS
-// （settings::PinLockState），重启不能绕过；无可靠 RTC 时
-// 用累计通电时间计时，边界见 settings 模块头。
+// 复用 sim 定稿几何（docs/ui.md）：5 列 × 3 行、每键 56×52px、
+// 间距 6px、起始 (12, 260)，行序 1..5 / 6..0 /
+// 退格·清空（或取消，占 2 格）·确认（占 2 格）。
+// 输满四位自动校验（reader-core PinGate/PinSetup 口径），确认键
+// 不提交未满四位的输入，点按只给提示。冷却阶梯 1→5→10 分钟
+// 封顶、错误计数与剩余冷却存 NVS 的判定全在 reader-core pin，
+// 这里不复制常量。
 
-/// 输错达到这个次数开始冷却。
-pub const PIN_COOLDOWN_START_FAILS: u16 = 3;
-/// 冷却阶梯（秒）：第 3 次错 60s、第 4 次 300s、第 5 次起 600s 封顶。
-pub const PIN_COOLDOWN_STEPS_SECS: [u64; 3] = [60, 300, 600];
+/// PIN 位数：四位（与 reader_core::pin::PIN_LEN 一致，绘制圆点用）。
+pub const PIN_LEN: usize = reader_core::pin::PIN_LEN;
+/// 输错反馈：圆点抖动幅度。只校验 hash、不存明文、不做真加密
+/// （见 settings 模块口径）。
+pub const PIN_SHAKE_AMPLITUDE_PX: i32 = 8;
 
-/// 按累计错误次数查冷却时长。reader-core 有同一口径的权威实现，
-/// 这里仅供固件侧日志/倒计时初值参考，两处改动必须同步。
-pub fn pin_cooldown_secs(fail_count: u16) -> u64 {
-    if fail_count < PIN_COOLDOWN_START_FAILS {
-        0
-    } else {
-        let idx = (fail_count - PIN_COOLDOWN_START_FAILS) as usize;
-        PIN_COOLDOWN_STEPS_SECS[idx.min(PIN_COOLDOWN_STEPS_SECS.len() - 1)]
-    }
-}
+pub const PIN_KEY_W: u16 = 56;
+pub const PIN_KEY_H: u16 = 52;
+pub const PIN_KEY_GAP: u16 = 6;
+pub const PIN_KEYPAD_X: u16 = 12;
+pub const PIN_KEYPAD_Y: u16 = 260;
+/// PIN 圆点中心 y（键盘上方状态行之下）。
+pub const PIN_DOTS_Y: i32 = 196;
+pub const PIN_DOT_R: i32 = 9;
+pub const PIN_DOT_GAP: i32 = 36;
 
-// ---- 主屏应用网格 ----
-
-/// 应用方格每格至少 120×120 量级（大方块，延续触摸尺寸硬要求）。
-pub const APP_TILE_MIN: u16 = 120;
-pub const APP_GRID_COLS: u16 = 2;
-pub const APP_GRID_ROWS: u16 = 2;
-/// 格宽：(320 - 2×16 边距 - 12 间距) / 2 = 138。
-pub const APP_TILE_W: u16 = (board::LCD_WIDTH - 2 * PAGE_MARGIN - BUTTON_GAP) / APP_GRID_COLS;
-pub const APP_TILE_H: u16 = APP_TILE_W;
-
-/// app 注册表条目。架构留注册表：加 app 只加一行 + 一个 Screen，
-/// 主屏网格按表绘制，不写死格子位置。
+/// PIN 键盘一个键：语义（reader-core Key）+ 键面 + 区域。
 #[derive(Debug, Clone, Copy)]
-pub struct AppEntry {
-    pub id: &'static str,
-    pub title: &'static str,
-    /// true = 占位格，点进显示「敬请期待」。
-    pub placeholder: bool,
+pub struct PinKey {
+    pub key: reader_core::Key,
+    pub label: &'static str,
+    pub rect: Rect,
 }
 
-/// 主屏四格：第一格「电子书」，其余三个占位（预留 2048 等）。
-pub const APPS: [AppEntry; 4] = [
-    AppEntry {
-        id: "ebook",
-        title: "电子书",
-        placeholder: false,
-    },
-    AppEntry {
-        id: "2048",
-        title: "2048",
-        placeholder: true,
-    },
-    AppEntry {
-        id: "reserved-2",
-        title: "预留",
-        placeholder: true,
-    },
-    AppEntry {
-        id: "reserved-3",
-        title: "预留",
-        placeholder: true,
-    },
-];
+/// PIN 键盘 13 键。`middle_label` 区分锁屏「清空」（清掉已输入）
+/// 与 PIN 设置「取消」（放弃整个流程）：两者语义同为 Key::Cancel，
+/// 区别在 PinGate（清缓冲）与 PinSetup（放弃）的处理。
+pub fn pin_keypad_keys(middle_label: &'static str) -> [PinKey; 13] {
+    let digit = |index: usize, d: u8, label: &'static str| PinKey {
+        key: reader_core::Key::Digit(d),
+        label,
+        rect: Rect::new(
+            PIN_KEYPAD_X + (index % 5) as u16 * (PIN_KEY_W + PIN_KEY_GAP),
+            PIN_KEYPAD_Y + (index / 5) as u16 * (PIN_KEY_H + PIN_KEY_GAP),
+            PIN_KEY_W,
+            PIN_KEY_H,
+        ),
+    };
+    let fn_y = PIN_KEYPAD_Y + 2 * (PIN_KEY_H + PIN_KEY_GAP);
+    [
+        digit(0, 1, "1"),
+        digit(1, 2, "2"),
+        digit(2, 3, "3"),
+        digit(3, 4, "4"),
+        digit(4, 5, "5"),
+        digit(5, 6, "6"),
+        digit(6, 7, "7"),
+        digit(7, 8, "8"),
+        digit(8, 9, "9"),
+        digit(9, 0, "0"),
+        PinKey {
+            key: reader_core::Key::Backspace,
+            label: "退格",
+            rect: Rect::new(PIN_KEYPAD_X, fn_y, PIN_KEY_W, PIN_KEY_H),
+        },
+        PinKey {
+            key: reader_core::Key::Cancel,
+            label: middle_label,
+            rect: Rect::new(
+                PIN_KEYPAD_X + (PIN_KEY_W + PIN_KEY_GAP),
+                fn_y,
+                PIN_KEY_W * 2 + PIN_KEY_GAP,
+                PIN_KEY_H,
+            ),
+        },
+        PinKey {
+            key: reader_core::Key::Confirm,
+            label: "确认",
+            rect: Rect::new(
+                PIN_KEYPAD_X + 3 * (PIN_KEY_W + PIN_KEY_GAP),
+                fn_y,
+                PIN_KEY_W * 2 + PIN_KEY_GAP,
+                PIN_KEY_H,
+            ),
+        },
+    ]
+}
+
+/// PIN 键盘命中：键间间距不命中（防误触）。
+pub fn pin_key_at(middle_label: &'static str, x: u16, y: u16) -> Option<reader_core::Key> {
+    pin_keypad_keys(middle_label)
+        .iter()
+        .find(|k| k.rect.contains(x, y))
+        .map(|k| k.key)
+}
+
+// ---- 主屏应用网格 / 占位页 / PIN 管理页 ----
+//
+// 网格几何与注册表在 reader-core nav（home_grid_area 16,96 起、
+// 136×136 格、间距 16），绘制与命中共用 layout_app_grid，
+// 这里只做一层转发，免得 main/display 各算一遍。
+
+/// 主屏点按命中哪个 app（格间间距返回 None）。
+pub fn home_app_at(x: u16, y: u16) -> Option<reader_core::AppId> {
+    let cells = reader_core::layout_app_grid(
+        reader_core::nav::home_grid_area(),
+        reader_core::nav::DEFAULT_GRID_GAP_PX,
+    );
+    reader_core::app_at(&cells, x, y)
+}
+
+/// 占位页「返回主屏」按钮（整宽大按钮，高 56px）。
+pub fn placeholder_back_rect() -> Rect {
+    Rect::new(
+        PAGE_MARGIN,
+        392,
+        board::LCD_WIDTH - 2 * PAGE_MARGIN,
+        BUTTON_H,
+    )
+}
+
+/// PIN 管理页按钮：0=更改 PIN，1=关闭 PIN，2=返回设置。
+/// 纵向大按钮，行高 56px、间距 12px。
+pub fn pin_manage_button_rect(index: usize) -> Rect {
+    Rect::new(
+        PAGE_MARGIN,
+        180 + index as u16 * (BUTTON_H + BUTTON_GAP),
+        board::LCD_WIDTH - 2 * PAGE_MARGIN,
+        BUTTON_H,
+    )
+}
+
+/// PIN 管理页命中：点中第几个按钮。
+pub fn pin_manage_button_at(x: u16, y: u16) -> Option<usize> {
+    (0..3).find(|&index| pin_manage_button_rect(index).contains(x, y))
+}
 
 /// 占位页文案。
 pub const PLACEHOLDER_TEXT: &str = "敬请期待";
@@ -282,21 +322,29 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 // 配色 token 在 reader_core::theme（浅米白/深色两套），
 // 固件各屏统一取色，禁止硬编码颜色。
 
-// ---- 设置页行（Wi-Fi / 扫描时长 / 同步服务器 / 手动同步）----
+// ---- 设置页行（PIN / 深睡唤醒 / Wi-Fi / 同步）----
 //
-// 设置页完整列表（PIN/深睡唤醒/亮度/字号…）随完整 UI 一起做，
-// 这里先定 Wi-Fi/同步相关四行：行高 LIST_ROW_H 整行可点，
-// 几何与命中供 main 使用，绘制走字库真文字（display 模块）。
+// 六行列表（行高 56px 整行可点）+ 底部双键（深色模式切换 /
+// 返回书架，各高 56px）：返回出口必须是真的大按钮，不能靠点
+// 顶栏小字。顺序照 docs/ui.md 设置清单：锁屏 PIN、深睡唤醒、
+// Wi-Fi 网络、扫描时长、同步服务器、手动同步。
 // 扫描时长档位表与步进纯逻辑在 reader-core settings
 // （WIFI_SCAN_TIMEOUT_OPTIONS_SECS，默认 30 秒），这里只定行。
 
-/// 设置行起始 y（状态栏下方留边距）。
-pub const SETTINGS_ROW_Y0: u16 = STATUS_BAR_H + 16;
-/// 设置行步距（行高 56 + 间距 8，间距满足 ≥6 硬指标）。
-pub const SETTINGS_ROW_STRIDE: u16 = LIST_ROW_H + 8;
+/// 设置行起始 y（顶栏 30px 下方留 6px）。
+pub const SETTINGS_ROW_Y0: u16 = 36;
+/// 设置行步距（行高 56 + 间距 6，满足按钮间距 ≥6 硬指标）。
+/// 六行止于 36 + 5×62 + 56 = 402，底部双键 y=412..468。
+pub const SETTINGS_ROW_STRIDE: u16 = LIST_ROW_H + 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
+    /// 锁屏 PIN：未设置点按进设置流程（输两次确认）；
+    /// 已设置点按进管理页（更改需验旧 PIN、关闭需验旧 PIN）。
+    /// 默认无 PIN，锁屏整屏跳过（docs/ui.md 口径）。
+    Pin,
+    /// 深睡唤醒目标：整行点按在回阅读页（默认）/回锁屏间切换。
+    WakeTarget,
     /// Wi-Fi 网络：显示未连接/已连接 SSID，点进 Wi-Fi 屏。
     /// 进屏不自动扫描（省电，手动点「扫描」才扫）。
     Wifi,
@@ -307,27 +355,27 @@ pub enum SettingsRow {
     SyncServer,
     /// 手动同步：点进同步屏（进屏不联网，手动点开始）。
     Sync,
-    /// 深色模式：整行点按切换开/关，持久化 settings.dark_mode。
-    DarkMode,
 }
 
-/// 设置页 Wi-Fi/同步相关行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 5] = [
+/// 设置页行（顺序即显示顺序）。
+pub const SETTINGS_ROWS: [SettingsRow; 6] = [
+    SettingsRow::Pin,
+    SettingsRow::WakeTarget,
     SettingsRow::Wifi,
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
     SettingsRow::Sync,
-    SettingsRow::DarkMode,
 ];
 
 impl SettingsRow {
     pub fn title(self) -> &'static str {
         match self {
+            SettingsRow::Pin => "锁屏 PIN",
+            SettingsRow::WakeTarget => "深睡唤醒",
             SettingsRow::Wifi => "Wi-Fi 网络",
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
             SettingsRow::Sync => "手动同步",
-            SettingsRow::DarkMode => "深色模式",
         }
     }
 }
@@ -348,6 +396,11 @@ pub fn settings_row_at(x: u16, y: u16) -> Option<SettingsRow> {
         let (rx, ry, rw, rh) = settings_row_rect(index);
         (x >= rx && x < rx + rw && y >= ry && y < ry + rh).then_some(*row)
     })
+}
+
+/// 设置页底部双键：0=深色模式切换，1=返回书架。
+pub fn settings_bottom_rect(index: usize) -> Rect {
+    Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----
@@ -479,7 +532,7 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
 //   顶栏（30px）→ 操作按钮行（56px）→ 提示行（24px，不可点）
 //   → 列表 4 行（行高 64px ≥ LIST_ROW_H，间距 8）
 //   → 翻页按钮行（56px）。
-// 书架操作行四键：搜索 / 同步更新 / 设置 / 返回（阅读）；
+// 书架操作行五键：搜索 / 更新 / 阅读 / 设置 / 主屏；
 // 搜索结果操作行一键整宽：返回书架。点结果行 = 一键加入
 // 本地书架；点书架行 = 打开（阅读页接入前只提示）。
 
@@ -492,9 +545,12 @@ pub const LIBRARY_ROW_H: u16 = 64;
 const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
 const LIBRARY_ROWS_Y0: u16 = 118;
 
-/// 操作按钮行第 `index` 个（书架 4 键等宽，间距 8）。
+/// 操作按钮行第 `index` 个（书架 5 键：搜索/更新/阅读/设置/
+/// 主屏，每键 56×56px、间距 8）。「阅读」回上次阅读页、
+/// 「主屏」回主屏网格——开机落点改主屏后，两个出口都要在书架
+/// 一眼可见，不能藏进手势。
 pub fn shelf_action_rect(index: usize) -> Rect {
-    Rect::new(4 + index as u16 * 80, 36, 72, BUTTON_H)
+    Rect::new(4 + index as u16 * 64, 36, 56, BUTTON_H)
 }
 
 /// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
@@ -528,8 +584,11 @@ pub fn library_row_at(x: u16, y: u16, visible_count: usize) -> Option<usize> {
 pub enum ShelfTap {
     Search,
     SyncUpdate,
+    /// 回上次阅读页（书签偏移）。
+    Reading,
     Settings,
-    Back,
+    /// 回主屏网格。
+    Home,
     /// 点中本页第几行（main 换算成书架下标）。
     Row(usize),
     PrevPage,
@@ -540,8 +599,9 @@ pub fn shelf_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ShelfTap> {
     for (index, tap) in [
         ShelfTap::Search,
         ShelfTap::SyncUpdate,
+        ShelfTap::Reading,
         ShelfTap::Settings,
-        ShelfTap::Back,
+        ShelfTap::Home,
     ]
     .into_iter()
     .enumerate()
