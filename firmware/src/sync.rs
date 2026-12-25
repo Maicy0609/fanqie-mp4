@@ -104,6 +104,10 @@ pub struct SyncService {
     /// 新建状态机按当前书架重检。
     last_update_force_all: bool,
     last_update_only_book_id: Option<String>,
+    /// Wi-Fi 前置失败、还没真正跑起来的更新参数：
+    /// 「重试更新」优先按这组参数走（last_* 仍是上一
+    /// 轮状态机的口径，续跑比对不能被它污染）。
+    pending_update_params: Option<(bool, Option<String>)>,
     /// 同步屏提示行（未连 Wi-Fi 等本地拦截原因）。
     notice: Option<String>,
     /// 上次节流请求（account/补书名目录）开始时刻，
@@ -134,6 +138,7 @@ impl SyncService {
             update_failed: false,
             last_update_force_all: false,
             last_update_only_book_id: None,
+            pending_update_params: None,
             notice: None,
             last_paced_at: None,
         }
@@ -458,10 +463,20 @@ impl SyncService {
     /// 上一轮更新参数（force_all, 只更新哪本）：失败后
     /// 「重试更新」原样传回 [`Self::run_update`] 续跑。
     pub fn update_retry_params(&self) -> (bool, Option<String>) {
+        if let Some((force_all, only_book_id)) = &self.pending_update_params {
+            return (*force_all, only_book_id.clone());
+        }
         (
             self.last_update_force_all,
             self.last_update_only_book_id.clone(),
         )
+    }
+
+    /// 记录一次还没跑起来的更新尝试（Wi-Fi 自动连接
+    /// 失败）：更新屏「重试更新」按这组参数重走，
+    /// 不拿上一轮的范围/强制口径顶替。
+    pub fn note_update_attempt(&mut self, force_all: bool, only_book_id: Option<&str>) {
+        self.pending_update_params = Some((force_all, only_book_id.map(String::from)));
     }
 
     /// 搜索小说（阻塞执行一个请求）。调用方负责先连
@@ -552,8 +567,10 @@ impl SyncService {
         force_all: bool,
         only_book_id: Option<&str>,
     ) {
-        // last_* 由 real/mock 在判定完续跑口径后写入
-        // （real 要先拿旧值比对是否同口径续跑）。
+        // 真正跑起来了：待重试参数作废。last_* 由
+        // real/mock 在判定完续跑口径后写入（real 要先
+        // 拿旧值比对是否同口径续跑）。
+        self.pending_update_params = None;
         log::info!(
             "sync: update start force_all={force_all} only_book={}",
             only_book_id.unwrap_or("-")

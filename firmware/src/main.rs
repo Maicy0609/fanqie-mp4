@@ -2041,6 +2041,9 @@ fn run_update_blocking(
     let auto_connected = match ensure_wifi(display, wifi_service.as_deref_mut(), sync_service) {
         Ok(auto) => auto,
         Err(message) => {
+            // 还没跑起来就失败：记下本轮参数，「重试
+            // 更新」按原范围/强制口径重走。
+            sync_service.note_update_attempt(force_all, only_book_id);
             sync_service.set_update_message("更新失败", &message, true);
             return Screen::Update;
         }
