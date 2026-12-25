@@ -1611,11 +1611,21 @@ impl Display {
             self.theme.on_accent565(),
         );
         if let Some(prompt) = session.download_prompt() {
-            let detail = prompt.message(session.book_title());
-            let lines = self.wrap_text(&detail, 15, i32::from(banner.w) - 28);
-            for (i, line) in lines.iter().take(2).enumerate() {
+            // 两行定版（书名 / 本地·远端章数），不靠折行
+            // 免得把章数数字拆到两行（如远端 12 折成 1/2）。
+            let lines = [
+                format!("《{}》", session.book_title()),
+                format!(
+                    "本地{}章 / 远端{}章，还差{}章",
+                    prompt.local_chapters,
+                    prompt.remote_chapters,
+                    prompt.remaining()
+                ),
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                let line = self.truncate(line, 15, i32::from(banner.w) - 28);
                 self.draw_centered(
-                    line,
+                    &line,
                     i32::from(banner.y) + 82 + i as i32 * 24,
                     15,
                     self.theme.on_accent565(),
