@@ -1,0 +1,9 @@
+[package]
+name = "epub2txt"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+epub = "2.1.6"
+reader-core = { path = "../../crates/reader-core" }
