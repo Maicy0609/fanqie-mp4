@@ -1393,12 +1393,10 @@ impl Display {
                 i32::from(row.h),
                 self.theme.border565(),
             );
-            let title = if book.title.is_empty() {
-                "（无书名）"
-            } else {
-                &book.title
-            };
-            let title = self.truncate(title, 17, i32::from(row.w) - 28);
+            // 缺书名回退标注过的 book_id（账号书架补齐前/
+            // 补齐失败时仍能认出是哪本，不画空白行）。
+            let title = book.display_title();
+            let title = self.truncate(&title, 17, i32::from(row.w) - 28);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &title,
@@ -1413,7 +1411,7 @@ impl Display {
                 .unwrap_or_else(|| "--".to_string());
             let detail = format!(
                 "{} · 本地 {} 章 / 远程 {} 章",
-                book.author.as_deref().unwrap_or("--"),
+                book.author.as_deref().unwrap_or("作者待补"),
                 book.local_latest_chapter,
                 remote
             );
@@ -1492,12 +1490,8 @@ impl Display {
                 i32::from(row.h),
                 self.theme.border565(),
             );
-            let title = if hit.title.is_empty() {
-                "（无书名）"
-            } else {
-                &hit.title
-            };
-            let title = self.truncate(title, 17, i32::from(row.w) - 28);
+            let title = hit.display_title();
+            let title = self.truncate(&title, 17, i32::from(row.w) - 28);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &title,

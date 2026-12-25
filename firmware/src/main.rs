@@ -1466,6 +1466,9 @@ fn handle_shelf_tap(
         Some(ui::ShelfTap::Home) => firmware_screen(nav.handle(NavEvent::Back).screen),
         Some(ui::ShelfTap::Row(row)) => {
             let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
+            // 点书真开本地章节（reading 分支）；shelf-titles
+            // 的 display_title 兜底在 open_book/恢复里保留，
+            // 书名还没补齐时提示与阅读页标题不空白。
             let dest = open_book(index, sync_service, ui_state, reading, font_px);
             if dest == Screen::Reading {
                 nav.handle(NavEvent::OpenBook);
@@ -1510,7 +1513,10 @@ fn open_book(
         return Screen::Reading;
     }
     if book.local_latest_chapter == 0 {
-        ui_state.shelf_notice = Some(format!("《{}》本地无章节，先同步更新", book.title));
+        ui_state.shelf_notice = Some(format!(
+            "《{}》本地无章节，先同步更新",
+            book.display_title()
+        ));
         log::info!(
             "reading: open refused, book={} has no local chapters",
             book.book_id
@@ -1522,13 +1528,13 @@ fn open_book(
             log::info!(
                 "reading: open book={} title={} local_chapters={}",
                 book.book_id,
-                book.title,
+                book.display_title(),
                 book.local_latest_chapter
             );
             *reading = Some(ReadingSession::open(
                 index,
-                book.book_id,
-                book.title,
+                book.book_id.clone(),
+                book.display_title(),
                 book.local_latest_chapter,
                 0,
                 &text,
@@ -1582,7 +1588,7 @@ fn restore_reading(
             Some(ReadingSession::open(
                 bookmark.shelf_index,
                 book.book_id.clone(),
-                book.title.clone(),
+                book.display_title(),
                 book.local_latest_chapter,
                 bookmark.chapter_index,
                 &text,

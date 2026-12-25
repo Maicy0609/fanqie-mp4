@@ -1,6 +1,6 @@
 # 同步协议（设备 ↔ fanqie-api-collection）
 
-> 状态：**客户端已实现，未上板、未真实连服务联调**。
+> 状态：**客户端已实现，已真实连服务只读联调（2026-12-26），未上板**。
 > 接口清单以 fanqie-api-collection master（`c0b154c`）的
 > `docs/API.md`、`docs/ACCOUNT-WRITE-API.md` 与 README
 > 「现在支持什么功能」段为准（2026-12-25 核对）；联调后
@@ -42,7 +42,7 @@ scheme 时客户端补 `http://`）。鉴权一律
 |---|---|---|---|---|
 | 读账号书架 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"shelf_list"}`，query 必须为空 | 包装 `{resource, device_id, upstream_status, payload}`；上游失败时 `payload:null` + `error`，HTTP 仍 200 | 账号只读采集默认开启；`--no-account-routes` 关闭后 403 |
 | 读阅读进度 | `POST /api/v1/account/fanqie/library` | JSON body `{"resource":"progress_list"}` | 同上包装；进度行字段 `book_id/item_id/index/read_timestamp/genre_type` 为字符串数字、`read_progress` 为整数（实测记录） | 同上 |
-| 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`） | 默认开启（Bearer 必填） |
+| 章节目录 | `GET /api/v1/books/{book_id}/directory` | 无 body；请求节流 ≥1s（补书名逐本查目录不能连打） | 上游形状透传：`code` + `data.item_data_list[]`（每项取 `item_id`/`title`）+ `data.book_info`（`book_name/author` 等，补账号书架缺失的书名/作者，目录长度顺带章数） | 默认开启（Bearer 必填） |
 | 批量正文 | `GET /api/v1/chapters/batch?item_ids=<逗号分隔>&book_id={book_id}` | 无 body；**book_id 必带**（2026-12-26 联调实测：不带服务端不解密、条目 `content="Invalid"`/`crypt_status=2`）；一键更新 20 章/批（`books/batch` 不用），批量失败/缺章才回退单章接口 | 联调实测形状 `data{item_id:{content,title}}`（解密正文）；解析层仍容错多容器，`content="Invalid"` 按缺章处理 | 同上 |
 | 单章正文 | `GET /api/v1/chapters/{item_id}?book_id={book_id}` | 无 body；带 `book_id` 时服务端空 body/非零 code 自动回退 chapters/full | 联调实测 `code` + `data.content`（纯文本/HTML 段落，无独立 title 字段，标题在正文首行） | 同上 |
 | 回传阅读进度 | `POST /api/v1/account/fanqie/progress/update` | JSON body `{book_id, item_id, index, read_progress?, genre_type?}`；时间戳服务端生成，客户端不传 | 包装 `{code:0, action, upstream_status, payload}`，payload 为上游 JSON；`payload.code != 0` 或 `payload:null`+`error` 都算失败 | **账号写默认关闭**，须服务端 `--account-write` 显式开启，关时 403 |
@@ -110,10 +110,22 @@ scheme 时客户端补 `http://`）。鉴权一律
   （重启丢失），落盘（TF 卡 JSON）随书库 UI 接入，
   未完成。
 - **一键同步更新** = 同步屏点「开始同步」一次走完
-  全流程（串行，见下节）：拉账号书架 → 拉进度列表
-  → 逐本冲突判定 → 逐本回传本地胜出的进度（1 秒
-  pacing）→ 汇总。用户不需要分步点选，也没有后台
-  自动更新。
+  全流程（串行，见下节）：拉账号书架 → 缺书名逐本查
+  目录 `book_info` 补齐书名/作者（节流 ≥1s，单本失败
+  跳过不阻塞同步）→ 拉进度列表 → 逐本冲突判定 →
+  逐本回传本地胜出的进度（1 秒 pacing）→ 汇总。
+  用户不需要分步点选，也没有后台自动更新。
+- **书名补齐与持久化**：账号书架条目只有
+  `book_id/serial_count/genre_type`、无书名作者。
+  同步先用本地索引已补齐的书名填空缺（不重复请求），
+  仍缺的逐本查目录补齐；同步成功后账号书架并入本地
+  书架（新书加入、已有书补书名/作者并刷新远程章数，
+  不动本地已下载进度、不删本地独有书），写回 TF 索引
+  `/sdcard/shelf/index.txt`（FQSHELF/1 的 title/author
+  字段）持久化。一键更新逐本检测目录时同样顺带补齐
+  本地缺失书名并落盘。补齐失败的书下次同步再补，
+  书架 UI 显示回退为标注过的 book_id（「（书名待补）
+  <book_id>」），作者行显示「作者待补」。
 - 更新落点：全部成功才整体替换本地书架、写入采用
   的服务端进度、清回传成功的 `dirty`；任一步失败
   **保留旧本地书架原样**（不清空、不半更新），
@@ -132,9 +144,11 @@ scheme 时客户端补 `http://`）。鉴权一律
   只有用户在同步屏手动点「开始同步」才联网；Wi-Fi
   未连接时只提示先连接，不自动扫描/连接（与 Wi-Fi
   不自动扫描同一省电口径）。
-- 同步流程串行：书架 → 进度列表 → 冲突判定 → 逐本
-  回传（pacing 1 秒）→ 完成汇总。任一步失败停在失败
-  态展示原因，**不自动重试**，等用户决定。
+- 同步流程串行：书架 → 补齐书名（逐本目录，pacing
+  1 秒，失败跳过）→ 进度列表 → 冲突判定 → 逐本回传
+  （pacing 1 秒）→ 完成汇总。书架/进度/回传任一步
+  失败停在失败态展示原因，**不自动重试**，等用户
+  决定；补书名失败不阻塞同步。
 - 目录/正文按需手动拉取并进离线缓存（LRU 字节预算，
   默认 2 MiB）；预取只给计划（`prefetch_plan`），
   发不发由用户/固件在联网时决定，不后台偷跑。
@@ -190,7 +204,14 @@ dirty。缓存可序列化为 JSON 落盘（固件落盘时机随
 - **library payload 内层形状（联调实测）**：书架
   `payload.data.book_shelf_info_all[]`，条目只有
   `book_id/serial_count/genre_type` 等、**无书名作者**
-  （书名需另查目录 book_info 或搜索补齐）；进度
+  （书名由同步流程逐本查目录 `book_info` 补齐并落
+  本地索引，见「本地书架与一键同步更新」节；host
+  验证工具 `tools/sync-probe --shelf-titles` 已于
+  2026-12-26 对真实书架只读验证：11 本全缺书名、
+  逐本目录补齐 11/11 成功，`book_info.book_name/
+  author/book_id` 为字符串、章数字段
+  `content_chapter_number`，索引往返 11 本均有书名）；
+  进度
   `payload.data[]` 为整行小说对象，含
   `book_id/item_id/read_timestamp/genre_type`，
   **无 index/read_progress 字段**（有 progress_rate

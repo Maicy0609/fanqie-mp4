@@ -47,8 +47,9 @@ use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirect
 use esp_idf_svc::io::Write as _;
 use reader_core::shelf::{LocalBook, Shelf, ShelfAdd};
 use sync_client::{
-    parse_chapter, parse_directory, HttpMethod, HttpRequest, OfflineCache, SearchHit, SyncAction,
-    SyncConfig, SyncFlow, SyncState, UpdateFlow, ACCOUNT_PACING_MS,
+    merge_shelf_into_local, parse_chapter, parse_directory_info, HttpMethod, HttpRequest,
+    OfflineCache, SearchHit, ShelfBook, SyncAction, SyncConfig, SyncFlow, SyncState, UpdateFlow,
+    REQUEST_PACING_MS,
 };
 #[cfg(not(feature = "qemu"))]
 use sync_client::{parse_search, ChapterContent, UpdateAction, UpdateEvent, UpdateState};
@@ -95,8 +96,9 @@ pub struct SyncService {
     update_failed: bool,
     /// 同步屏提示行（未连 Wi-Fi 等本地拦截原因）。
     notice: Option<String>,
-    /// 上次 account 请求开始时刻（pacing 1 秒口径）。
-    last_account_at: Option<Instant>,
+    /// 上次节流请求（account/补书名目录）开始时刻，
+    /// pacing 1 秒口径。
+    last_paced_at: Option<Instant>,
 }
 
 impl SyncService {
@@ -121,7 +123,7 @@ impl SyncService {
             update_detail: String::from("点「同步更新」检测并下载新章节"),
             update_failed: false,
             notice: None,
-            last_account_at: None,
+            last_paced_at: None,
         }
     }
 
@@ -177,7 +179,11 @@ impl SyncService {
         }
         self.notice = None;
         let local: Vec<_> = self.cache.progress.values().cloned().collect();
-        let mut actions = self.flow.start(local);
+        // 本地已知书名（本地索引已补齐的 + 离线缓存）先填
+        // 账号书架空缺：补齐过一次的书不再重复查目录。
+        let mut known: Vec<ShelfBook> = self.shelf.books().iter().map(ShelfBook::from).collect();
+        known.extend(self.cache.shelf.iter().cloned());
+        let mut actions = self.flow.start_with_known(local, known);
         while let Some(action) = actions.pop() {
             let SyncAction::Http(request) = action;
             actions = self.execute(request);
@@ -188,9 +194,9 @@ impl SyncService {
 
     /// 执行一个请求并把结果喂回状态机，返回下一步动作。
     fn execute(&mut self, request: HttpRequest) -> Vec<SyncAction> {
-        if request.account {
+        if request.paced {
             self.wait_pacing();
-            self.last_account_at = Some(Instant::now());
+            self.last_paced_at = Some(Instant::now());
         }
         // 日志只打方法与路径尾段，不打 headers（token）。
         log::info!(
@@ -208,25 +214,42 @@ impl SyncService {
         }
     }
 
-    /// account 请求 pacing：距上次开始至少 1 秒（服务端
-    /// 口径，超限 429）。阻塞等待——同步本就是阻塞任务。
+    /// 节流请求 pacing：距上次节流请求开始至少 1 秒
+    /// （account 服务端口径超限 429；补书名逐本查目录
+    /// 同口径防连打）。阻塞等待——同步本就是阻塞任务。
     fn wait_pacing(&self) {
-        if let Some(last) = self.last_account_at {
+        if let Some(last) = self.last_paced_at {
             let elapsed = last.elapsed();
-            let pacing = Duration::from_millis(u64::from(ACCOUNT_PACING_MS));
+            let pacing = Duration::from_millis(u64::from(REQUEST_PACING_MS));
             if elapsed < pacing {
                 std::thread::sleep(pacing - elapsed);
             }
         }
     }
 
-    /// Done 时把汇总落进离线缓存：书架整体替换、采用
-    /// 服务端进度、回传成功的清 dirty。失败不改缓存
-    /// （状态机保证失败时不交付汇总）。
+    /// Done 时把汇总落进离线缓存并并入本地书架：缓存
+    /// 书架整体替换、账号书架（含补齐的书名）合并进本地
+    /// 书架索引落盘、采用服务端进度、回传成功的清 dirty。
+    /// 失败不改缓存（状态机保证失败时不交付汇总）。
     fn apply_done_summary(&mut self) {
         let SyncState::Done(summary) = self.flow.state().clone() else {
             return;
         };
+        // 账号书架 → 本地书架：新书加入、已有书补书名/
+        // 作者并刷新远程章数，不动本地下载进度、不删本地
+        // 独有书；有变化就回写 TF 索引，补齐的书名由此
+        // 持久化（无卡时 persist_shelf 画面明示未落盘）。
+        let stats = merge_shelf_into_local(&mut self.shelf, &summary.shelf);
+        if stats.changed {
+            log::info!(
+                "sync: shelf merged added={} titles_filled={} enriched={} missing={}",
+                stats.added,
+                stats.titles_filled,
+                summary.titles_enriched,
+                summary.titles_missing
+            );
+            self.persist_shelf();
+        }
         self.cache.shelf = summary.shelf;
         for adopted in summary.adopted {
             self.cache.progress.insert(adopted.book_id.clone(), adopted);
@@ -250,12 +273,31 @@ impl SyncService {
     pub fn fetch_directory(&mut self, book_id: &str) -> std::result::Result<usize, String> {
         let config = self.config_or_err()?;
         let request = config.directory_request(book_id).map_err(|e| e.message())?;
+        if request.paced {
+            self.wait_pacing();
+            self.last_paced_at = Some(Instant::now());
+        }
         let (status, body) = execute_http(&request)?;
-        let chapters = parse_directory(status, &body).map_err(|e| e.message())?;
-        let count = chapters.len();
+        let directory = parse_directory_info(status, &body).map_err(|e| e.message())?;
+        // 同一次目录请求顺带补齐本地缺失的书名/作者并落盘。
+        if let Some(info) = &directory.book_info {
+            let id_ok = info.book_id.as_deref().is_none_or(|id| id == book_id);
+            if id_ok
+                && self.shelf.fill_missing_metadata(
+                    book_id,
+                    info.title.as_deref(),
+                    info.author.as_deref(),
+                    info.word_count,
+                    Some(directory.chapters.len() as u64),
+                )
+            {
+                self.persist_shelf();
+            }
+        }
+        let count = directory.chapters.len();
         self.cache
             .directories
-            .insert(String::from(book_id), chapters);
+            .insert(String::from(book_id), directory.chapters);
         Ok(count)
     }
 
@@ -499,6 +541,12 @@ impl SyncService {
             for action in step.actions {
                 match action {
                     UpdateAction::Http(request) => {
+                        // 目录检测请求节流（逐本查目录间隔
+                        // ≥1s）；正文批量/单章不节流。
+                        if request.paced {
+                            self.wait_pacing();
+                            self.last_paced_at = Some(Instant::now());
+                        }
                         log::info!(
                             "sync: update {:?} {}",
                             request.method,
@@ -593,6 +641,24 @@ impl SyncService {
     #[cfg(not(feature = "qemu"))]
     fn apply_update_event(&mut self, event: &UpdateEvent) {
         match event {
+            UpdateEvent::TitleEnriched {
+                book_id,
+                title,
+                author,
+                chapter_count,
+            } => {
+                // 目录补齐的书名/作者写回本地书架并落盘
+                // 索引，下次同步/更新不再重复查。
+                if self.shelf.fill_missing_metadata(
+                    book_id,
+                    Some(title.as_str()),
+                    author.as_deref(),
+                    None,
+                    *chapter_count,
+                ) {
+                    self.persist_shelf();
+                }
+            }
             UpdateEvent::Checked {
                 book_id,
                 remote_latest,
@@ -904,6 +970,9 @@ fn describe_update_event(event: &UpdateEvent) -> (String, String) {
             String::from("更新中…"),
             format!("检测（{}/{}）：《{}》", book_pos + 1, book_count, title),
         ),
+        UpdateEvent::TitleEnriched { title, .. } => {
+            (String::from("更新中…"), format!("已补齐书名：《{title}》"))
+        }
         UpdateEvent::Checked {
             title,
             remote_latest,

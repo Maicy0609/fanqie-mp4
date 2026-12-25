@@ -11,4 +11,6 @@ license = "GPL-3.0-only"
 
 [dependencies]
 sync-client = { path = "../../crates/sync-client" }
+# 本地书架索引格式（--shelf-titles 验证补齐结果落盘往返）。
+reader-core = { path = "../../crates/reader-core" }
 serde_json = "1.0"

@@ -3,10 +3,11 @@
 //! # 流程（串行，账号操作遵守 pacing）
 //!
 //! ```text
-//! Idle --start()--> FetchingShelf --ok--> FetchingProgress
-//!        --ok--> 冲突判定 --有待回传--> PushingProgress(逐本)
-//!        --全部完成--> Done(summary)
-//! 任一步失败 --> Failed(stage, message)（停住，不自动重试）
+//! Idle --start()--> FetchingShelf --ok--> TitleEnrich(逐本查目录补书名)
+//!        --> FetchingProgress --ok--> 冲突判定
+//!        --有待回传--> PushingProgress(逐本) --全部完成--> Done(summary)
+//! 书架/进度/回传任一步失败 --> Failed(stage, message)（停住，不自动重试）
+//! 补书名失败只跳过该本（不阻塞同步，书名下次同步再补）
 //! 任一步 cancel() --> Idle（已拉到的数据保留在结果里）
 //! ```
 //!
@@ -18,6 +19,19 @@
 //! 判定结果（采用服务端/待回传清单）随 Done 一起交给
 //! 调用方落缓存：状态机不直接改 [`OfflineCache`]，避免
 //! 同步中途失败把缓存改一半。书架同理，成功才整体替换。
+//!
+//! # 书架书名补齐（TitleEnrich）
+//!
+//! 真实账号书架条目只有 `book_id/serial_count/genre_type`、
+//! 无书名作者（2026-12-26 联调）。拉到书架后先用调用方
+//! 传入的本地已知书名（本地索引里已补齐的）填空缺，仍缺
+//! 书名的逐本查目录、用 `book_info` 补书名/作者、目录
+//! 长度顺带刷新章数。目录请求带节流标记（固件间隔 ≥1s），
+//! 单本失败（传输/业务/无 book_info）只跳过该本、不阻塞
+//! 后续进度同步；401/403/429 是全局问题，放弃剩余补齐
+//! 直接进进度步让它在那里如实失败。补齐结果随 summary
+//! 交付，调用方并入本地书架索引持久化，下次同步靠本地
+//! 已知书名不再重复请求。
 //!
 //! # 一键更新（[`UpdateFlow`]）
 //!
@@ -47,7 +61,7 @@ use reader_core::num_input::Rect;
 use reader_core::shelf::LocalBook;
 
 use crate::api::{
-    parse_chapter, parse_chapters_batch, parse_directory, parse_progress_list,
+    parse_chapter, parse_chapters_batch, parse_directory_info, parse_progress_list,
     parse_progress_update_ack, parse_shelf, valid_id, ChapterContent, ChapterMeta, HttpRequest,
     ProgressUpdate, ShelfBook, SyncConfig, SyncError, CHAPTER_BATCH_SIZE,
 };
@@ -78,6 +92,8 @@ pub fn sync_back_button_rect() -> Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncStage {
     Shelf,
+    /// 逐本查目录补齐缺失的书名/作者（失败跳过不阻塞）。
+    TitleEnrich,
     ProgressList,
     ProgressPush,
 }
@@ -86,6 +102,7 @@ impl SyncStage {
     pub fn label(&self) -> &'static str {
         match self {
             SyncStage::Shelf => "拉取书架",
+            SyncStage::TitleEnrich => "补齐书名",
             SyncStage::ProgressList => "拉取阅读进度",
             SyncStage::ProgressPush => "回传阅读进度",
         }
@@ -103,17 +120,29 @@ pub struct SyncSummary {
     pub pushed_book_ids: Vec<String>,
     /// 两边一致、无需动作的书数。
     pub in_sync: usize,
+    /// 本次查目录补齐书名的书数。
+    pub titles_enriched: usize,
+    /// 本次仍缺书名的书数（补齐失败/无 book_info，下次
+    /// 同步再补；书架显示回退标注过的 book_id）。
+    pub titles_missing: usize,
 }
 
 impl SyncSummary {
     /// 状态横幅文案（一眼看懂，不堆数字细节）。
     pub fn message(&self) -> String {
-        format!(
+        let mut message = format!(
             "同步完成：书架 {} 本，采用服务端进度 {} 本，回传 {} 本",
             self.shelf.len(),
             self.adopted.len(),
             self.pushed_book_ids.len()
-        )
+        );
+        if self.titles_enriched > 0 {
+            message.push_str(&format!("，补齐书名 {} 本", self.titles_enriched));
+        }
+        if self.titles_missing > 0 {
+            message.push_str(&format!("，{} 本书名待补", self.titles_missing));
+        }
+        message
     }
 }
 
@@ -152,8 +181,9 @@ impl SyncState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncAction {
     /// 阻塞执行这个 HTTP 请求，响应喂回 `on_response`；
-    /// 传输失败喂 `on_transport_error`。account 请求之间
-    /// 固件须至少间隔 `ACCOUNT_PACING_MS`（服务端 429 口径）。
+    /// 传输失败喂 `on_transport_error`。`paced` 请求
+    /// （account 与补书名的目录请求）之间固件须至少间隔
+    /// `REQUEST_PACING_MS`（服务端 429 口径）。
     Http(HttpRequest),
 }
 
@@ -166,6 +196,11 @@ pub struct SyncFlow {
     local: BTreeMap<String, LocalProgress>,
     /// 已拉到的书架（进度步失败时不丢，Done 才交付）。
     shelf: Vec<ShelfBook>,
+    /// 本地已知书名（book_id → 条目）：拉到书架后先填空缺，
+    /// 已知的不再查目录。start 时由调用方从本地索引传入。
+    known_titles: BTreeMap<String, ShelfBook>,
+    /// 待补书名队列（book_id，逐本查目录，串行节流）。
+    enrich_queue: Vec<String>,
     /// 待回传队列（判定后逐本发，串行）。
     push_queue: Vec<ProgressUpdate>,
     /// 进行中的汇总（adopted/pushed 累积）。
@@ -185,6 +220,8 @@ impl SyncFlow {
             state: SyncState::Idle,
             local: BTreeMap::new(),
             shelf: Vec::new(),
+            known_titles: BTreeMap::new(),
+            enrich_queue: Vec::new(),
             push_queue: Vec::new(),
             summary: SyncSummary::default(),
         }
@@ -211,6 +248,19 @@ impl SyncFlow {
     /// 用户手动开始同步。无配置时直接进 Failed（提示先
     /// 设置地址/token），不发任何请求。进行中重复调用忽略。
     pub fn start(&mut self, local: Vec<LocalProgress>) -> Vec<SyncAction> {
+        self.start_with_known(local, Vec::new())
+    }
+
+    /// 同 [`SyncFlow::start`]，另传本地已知书名清单
+    /// （本地书架索引 + 离线缓存里已补齐的条目）：账号
+    /// 书架条目本身无书名，先用已知书名填空缺，仍缺的
+    /// 才逐本查目录补齐——补齐过一次的书下次同步不再
+    /// 重复请求。
+    pub fn start_with_known(
+        &mut self,
+        local: Vec<LocalProgress>,
+        known_titles: Vec<ShelfBook>,
+    ) -> Vec<SyncAction> {
         if self.state.is_running() {
             return Vec::new();
         }
@@ -223,6 +273,12 @@ impl SyncFlow {
         };
         self.local = local.into_iter().map(|p| (p.book_id.clone(), p)).collect();
         self.shelf = Vec::new();
+        self.known_titles = known_titles
+            .into_iter()
+            .filter(|book| !book.needs_title())
+            .map(|book| (book.book_id.clone(), book))
+            .collect();
+        self.enrich_queue = Vec::new();
         self.push_queue = Vec::new();
         self.summary = SyncSummary::default();
         self.state = SyncState::Running {
@@ -236,6 +292,7 @@ impl SyncFlow {
     pub fn cancel(&mut self) {
         if self.state.is_running() {
             self.state = SyncState::Idle;
+            self.enrich_queue.clear();
             self.push_queue.clear();
         }
     }
@@ -250,16 +307,11 @@ impl SyncFlow {
             SyncStage::Shelf => match parse_shelf(status, body) {
                 Ok(shelf) => {
                     self.shelf = shelf;
-                    self.state = SyncState::Running {
-                        stage: SyncStage::ProgressList,
-                    };
-                    match &self.config {
-                        Some(config) => vec![SyncAction::Http(config.progress_list_request())],
-                        None => self.fail(stage, "配置已丢失"),
-                    }
+                    self.begin_title_enrich()
                 }
                 Err(e) => self.fail(stage, &e.message()),
             },
+            SyncStage::TitleEnrich => self.on_enrich_response(status, body),
             SyncStage::ProgressList => match parse_progress_list(status, body) {
                 Ok(remote_rows) => self.resolve_and_push(remote_rows),
                 Err(e) => self.fail(stage, &e.message()),
@@ -278,10 +330,19 @@ impl SyncFlow {
     }
 
     /// 传输层失败（连不上/超时等，固件已归类成用户文案）。
+    /// 补书名阶段的传输失败只跳过该本、不阻塞同步；
+    /// 其余阶段停住等用户重试。
     pub fn on_transport_error(&mut self, message: String) -> Vec<SyncAction> {
         let SyncState::Running { stage } = self.state else {
             return Vec::new();
         };
+        if stage == SyncStage::TitleEnrich {
+            self.summary.titles_missing += 1;
+            if !self.enrich_queue.is_empty() {
+                self.enrich_queue.remove(0);
+            }
+            return self.next_enrich_or_progress();
+        }
         self.fail(stage, &SyncError::Transport(message).message())
     }
 
@@ -290,8 +351,101 @@ impl SyncFlow {
             stage,
             message: String::from(message),
         };
+        self.enrich_queue.clear();
         self.push_queue.clear();
         Vec::new()
+    }
+
+    /// 书架到手：先用本地已知书名填空缺，仍缺书名的排队
+    /// 逐本查目录；都不缺则直接进进度步（零额外请求）。
+    fn begin_title_enrich(&mut self) -> Vec<SyncAction> {
+        for book in &mut self.shelf {
+            if book.needs_title() {
+                if let Some(known) = self.known_titles.get(&book.book_id) {
+                    book.title = known.title.clone();
+                    if book.author.trim().is_empty() {
+                        book.author = known.author.clone();
+                    }
+                }
+            }
+        }
+        self.enrich_queue = self
+            .shelf
+            .iter()
+            .filter(|book| book.needs_title())
+            .map(|book| book.book_id.clone())
+            .collect();
+        self.next_enrich_or_progress()
+    }
+
+    /// 发下一本的目录补齐请求；队列空则进进度步。
+    /// 目录请求带 `paced` 标记，固件执行时与上一节流
+    /// 请求至少间隔 1 秒（逐本补齐不能连打上游）。
+    fn next_enrich_or_progress(&mut self) -> Vec<SyncAction> {
+        while let Some(book_id) = self.enrich_queue.first().cloned() {
+            let Some(config) = &self.config else {
+                return self.fail(SyncStage::TitleEnrich, "配置已丢失");
+            };
+            match config.directory_request(&book_id) {
+                Ok(request) => {
+                    self.state = SyncState::Running {
+                        stage: SyncStage::TitleEnrich,
+                    };
+                    return vec![SyncAction::Http(request)];
+                }
+                Err(_) => {
+                    // id 不合法（解析层已过滤，理论上到不了）：
+                    // 跳过该本，不阻塞同步。
+                    self.summary.titles_missing += 1;
+                    self.enrich_queue.remove(0);
+                }
+            }
+        }
+        self.state = SyncState::Running {
+            stage: SyncStage::ProgressList,
+        };
+        match &self.config {
+            Some(config) => vec![SyncAction::Http(config.progress_list_request())],
+            None => self.fail(SyncStage::ProgressList, "配置已丢失"),
+        }
+    }
+
+    /// 一本目录补齐的响应：成功用 book_info 填书名/作者
+    /// （章数顺带刷新）；失败只跳过该本。401/403/429 是
+    /// 全局问题（token/开关/限速），逐本重试只会连打，
+    /// 放弃剩余补齐直接进进度步，由进度步如实失败。
+    fn on_enrich_response(&mut self, status: u16, body: &[u8]) -> Vec<SyncAction> {
+        let Some(book_id) = self.enrich_queue.first().cloned() else {
+            return self.next_enrich_or_progress();
+        };
+        match parse_directory_info(status, body) {
+            Ok(directory) => {
+                let filled = self
+                    .shelf
+                    .iter_mut()
+                    .find(|book| book.book_id == book_id)
+                    .is_some_and(|book| book.apply_directory(&directory));
+                if filled {
+                    self.summary.titles_enriched += 1;
+                } else {
+                    // 目录拿到了但无 book_info/书名：仍缺，
+                    // 下次同步再补，显示回退 book_id。
+                    self.summary.titles_missing += 1;
+                }
+                self.enrich_queue.remove(0);
+                self.next_enrich_or_progress()
+            }
+            Err(SyncError::Unauthorized | SyncError::AccountDisabled | SyncError::RateLimited) => {
+                self.summary.titles_missing += self.enrich_queue.len();
+                self.enrich_queue.clear();
+                self.next_enrich_or_progress()
+            }
+            Err(_) => {
+                self.summary.titles_missing += 1;
+                self.enrich_queue.remove(0);
+                self.next_enrich_or_progress()
+            }
+        }
     }
 
     /// 进度列表到手：逐本判定，生成采用清单与回传队列。
@@ -516,6 +670,15 @@ pub enum UpdateEvent {
         title: String,
         book_pos: usize,
         book_count: usize,
+    },
+    /// 目录 `book_info` 补齐了本地缺失的书名/作者：
+    /// 调用方把补齐结果写回本地书架并落盘索引，下次
+    /// 不再重复查。只在真的补到东西时发出。
+    TitleEnriched {
+        book_id: String,
+        title: String,
+        author: Option<String>,
+        chapter_count: Option<u64>,
     },
     /// 检测完成：远程共 `remote_latest` 章，待下载 `pending` 章。
     Checked {
@@ -802,9 +965,37 @@ impl UpdateFlow {
         }
         let mut step = UpdateStep::default();
         match self.phase {
-            UpdatePhase::Checking => match parse_directory(status, body) {
-                Ok(directory) => {
+            UpdatePhase::Checking => match parse_directory_info(status, body) {
+                Ok(directory_info) => {
+                    let directory = directory_info.chapters;
                     let remote_latest = directory.len() as u32;
+                    // 同一次目录请求顺带补齐本地缺失的书名/
+                    // 作者（账号书架并入的书常缺书名）：补到
+                    // 就发 TitleEnriched 让调用方落盘索引；
+                    // book_info 缺失/串书只跳过补齐，检测与
+                    // 下载照常（补书名不阻塞更新）。
+                    if let Some(info) = &directory_info.book_info {
+                        let work = &mut self.books[self.current];
+                        let id_ok = info
+                            .book_id
+                            .as_deref()
+                            .is_none_or(|id| id == work.book.book_id);
+                        if id_ok
+                            && work.book.fill_missing_metadata(
+                                info.title.as_deref(),
+                                info.author.as_deref(),
+                                info.word_count,
+                                Some(u64::from(remote_latest)),
+                            )
+                        {
+                            step.events.push(UpdateEvent::TitleEnriched {
+                                book_id: work.book.book_id.clone(),
+                                title: work.book.title.clone(),
+                                author: work.book.author.clone(),
+                                chapter_count: work.book.chapter_count,
+                            });
+                        }
+                    }
                     let (book_id, title, pending_count) = {
                         let work = &mut self.books[self.current];
                         work.remote_latest = Some(remote_latest);
@@ -824,7 +1015,7 @@ impl UpdateFlow {
                         work.in_flight = InFlight::None;
                         (
                             work.book.book_id.clone(),
-                            work.book.title.clone(),
+                            work.book.display_title(),
                             work.pending.len() as u32,
                         )
                     };
@@ -963,7 +1154,7 @@ impl UpdateFlow {
         };
         let work = &self.books[self.current];
         let book_id = work.book.book_id.clone();
-        let title = work.book.title.clone();
+        let title = work.book.display_title();
         let chapter_total = work.remote_latest;
         step.events.push(UpdateEvent::Checking {
             book_id: book_id.clone(),
@@ -1012,7 +1203,7 @@ impl UpdateFlow {
                 work.in_flight = InFlight::None;
                 (
                     work.book.book_id.clone(),
-                    work.book.title.clone(),
+                    work.book.display_title(),
                     work.downloaded_chapters.len(),
                     work.remote_latest.unwrap_or(0),
                 )
@@ -1036,7 +1227,7 @@ impl UpdateFlow {
         };
         let work = &self.books[self.current];
         let book_id = work.book.book_id.clone();
-        let title = work.book.title.clone();
+        let title = work.book.display_title();
         let pos = work.next_pending;
         let chapter_index = work.directory[work.pending[pos]].index;
         let chapter_total = work.remote_latest;
@@ -1107,7 +1298,7 @@ impl UpdateFlow {
             work.next_pending += 1;
             (
                 work.book.book_id.clone(),
-                work.book.title.clone(),
+                work.book.display_title(),
                 chapter_index,
                 work.next_pending as u32,
                 work.pending.len() as u32,
@@ -1260,6 +1451,172 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    // 真实账号书架形状（2026-12-26 联调）：条目只有
+    // book_id/serial_count/genre_type，无书名作者。
+    const SHELF_NO_TITLES: &[u8] = br#"{"resource":"shelf_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":{"book_shelf_info_all":[{"book_id":"111","serial_count":"2","genre_type":"1"},{"book_id":"222","serial_count":"3","genre_type":"1"}]}}}"#;
+    const PROGRESS_EMPTY: &[u8] = br#"{"resource":"progress_list","device_id":"d","upstream_status":200,"payload":{"code":0,"data":[]}}"#;
+
+    fn directory_with_book_info(book_id: &str, title: &str, author: &str) -> Vec<u8> {
+        alloc::format!(
+            "{{\"code\":0,\"data\":{{\"book_info\":{{\"book_id\":\"{book_id}\",\"book_name\":\"{title}\",\"author\":\"{author}\",\"serial_count\":\"2\"}},\"item_data_list\":[{{\"item_id\":\"9001\",\"title\":\"第一章\"}},{{\"item_id\":\"9002\",\"title\":\"第二章\"}}]}}}}"
+        )
+        .into_bytes()
+    }
+
+    fn sync_http(actions: &[SyncAction]) -> &HttpRequest {
+        match actions {
+            [SyncAction::Http(req)] => req,
+            other => panic!("expected one Http action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_enriches_missing_titles_via_directory() {
+        let mut flow = flow();
+        flow.start(Vec::new());
+        // 书架两本都缺书名 → 逐本查目录（节流标记必须带）。
+        let actions = flow.on_response(200, SHELF_NO_TITLES);
+        let req = sync_http(&actions);
+        assert!(req.url.ends_with("/api/v1/books/111/directory"));
+        assert!(req.paced, "补书名目录请求必须节流 ≥1s");
+        assert!(matches!(
+            flow.state(),
+            SyncState::Running {
+                stage: SyncStage::TitleEnrich
+            }
+        ));
+        let actions = flow.on_response(200, &directory_with_book_info("111", "剑来", "烽火戏诸侯"));
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/books/222/directory"));
+        let actions = flow.on_response(
+            200,
+            &directory_with_book_info("222", "雾桥夜话集", "林晚舟"),
+        );
+        // 补齐完进进度步。
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/account/fanqie/library"));
+        let actions = flow.on_response(200, PROGRESS_EMPTY);
+        assert!(actions.is_empty());
+        match flow.state() {
+            SyncState::Done(summary) => {
+                assert_eq!(summary.titles_enriched, 2);
+                assert_eq!(summary.titles_missing, 0);
+                assert_eq!(summary.shelf[0].title, "剑来");
+                assert_eq!(summary.shelf[0].author, "烽火戏诸侯");
+                // 章数顺带以目录长度刷新。
+                assert_eq!(summary.shelf[0].chapter_count, Some(2));
+                assert_eq!(summary.shelf[1].title, "雾桥夜话集");
+                assert!(summary.message().contains("补齐书名 2 本"));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_title_enrich_failure_does_not_block_sync() {
+        let mut flow = flow();
+        flow.start(Vec::new());
+        flow.on_response(200, SHELF_NO_TITLES);
+        // 第一本目录业务错误 → 跳过，继续补第二本。
+        let actions = flow.on_response(200, br#"{"code":110,"message":"empty"}"#);
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/books/222/directory"));
+        // 第二本传输失败 → 同样跳过，进进度步，同步照常完成。
+        let actions = flow.on_transport_error(String::from("连不上服务器"));
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/account/fanqie/library"));
+        flow.on_response(200, PROGRESS_EMPTY);
+        match flow.state() {
+            SyncState::Done(summary) => {
+                assert_eq!(summary.titles_enriched, 0);
+                assert_eq!(summary.titles_missing, 2);
+                assert!(summary.shelf[0].needs_title());
+                assert_eq!(summary.shelf[0].display_title(), "（书名待补）111");
+                assert!(summary.message().contains("2 本书名待补"));
+            }
+            other => panic!("expected Done despite enrich failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_known_titles_skip_directory_requests() {
+        let mut flow = flow();
+        // 本地索引已补齐过 111：只查 222 的目录。
+        flow.start_with_known(
+            Vec::new(),
+            vec![ShelfBook {
+                book_id: "111".into(),
+                title: "剑来".into(),
+                author: "烽火戏诸侯".into(),
+                chapter_count: Some(2),
+                genre_type: None,
+            }],
+        );
+        let actions = flow.on_response(200, SHELF_NO_TITLES);
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/books/222/directory"));
+        flow.on_response(
+            200,
+            &directory_with_book_info("222", "雾桥夜话集", "林晚舟"),
+        );
+        flow.on_response(200, PROGRESS_EMPTY);
+        match flow.state() {
+            SyncState::Done(summary) => {
+                assert_eq!(summary.shelf[0].title, "剑来");
+                assert_eq!(summary.titles_enriched, 1);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_enrich_rate_limited_abandons_rest_and_continues() {
+        let mut flow = flow();
+        flow.start(Vec::new());
+        flow.on_response(200, SHELF_NO_TITLES);
+        // 429 全局问题：放弃剩余补齐（不再逐本连打），
+        // 直接进进度步。
+        let actions = flow.on_response(429, b"{}");
+        assert!(sync_http(&actions)
+            .url
+            .ends_with("/api/v1/account/fanqie/library"));
+        flow.on_response(200, PROGRESS_EMPTY);
+        match flow.state() {
+            SyncState::Done(summary) => assert_eq!(summary.titles_missing, 2),
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_directory_check_enriches_missing_title() {
+        let mut flow = update_flow();
+        // 本地书缺书名（账号书架并入）：检测目录时顺带补齐。
+        let step = flow.start(vec![local_book("111", "", 2)]);
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::Checking { ref title, .. } if title == "（书名待补）111"
+        ));
+        let step = flow.on_response(200, &directory_with_book_info("111", "剑来", "烽火戏诸侯"));
+        // TitleEnriched 先于 Checked，Checked 已用真书名；
+        // 本地 2 章=远程 2 章，无待下载直接 BookDone。
+        assert!(matches!(
+            step.events[0],
+            UpdateEvent::TitleEnriched { ref title, ref author, .. }
+                if title == "剑来" && author.as_deref() == Some("烽火戏诸侯")
+        ));
+        assert!(matches!(
+            step.events[1],
+            UpdateEvent::Checked { ref title, remote_latest: 2, pending: 0, .. }
+                if title == "剑来"
+        ));
+        assert!(matches!(flow.state(), UpdateState::Done(_)));
     }
 
     fn update_flow() -> UpdateFlow {

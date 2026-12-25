@@ -103,6 +103,7 @@ dependencies = [
 name = "sync-probe"
 version = "0.1.0"
 dependencies = [
+ "reader-core",
  "serde_json",
  "sync-client",
 ]

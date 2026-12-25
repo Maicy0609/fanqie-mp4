@@ -280,6 +280,8 @@ mod tests {
             book_id: "111".into(),
             title: "书一".into(),
             author: String::new(),
+            chapter_count: Some(12),
+            genre_type: Some(1),
         });
         cache.record_reading("111", "9001", 3, 10, 5);
         let restored = OfflineCache::from_json(&cache.to_json()).unwrap();
