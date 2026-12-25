@@ -128,3 +128,22 @@ IP5306 供电链。验收清单仍须真机逐项过。
 - app version 显示 `c4865c5-dirty` 一类 git 描述，正常。
 - 截图在字体子集落地前只有占位色块、无文字，与固件当前
   渲染状态一致，不是 QEMU 丢字。
+
+## 指针辅助（本机 Windows）
+
+`tools/qemu-pointer.py`：透明置顶覆盖窗画十字指针+坐标读数，
+方向键移动（Shift 加速 32px、Ctrl 微调 1px、普通 8px），
+空格按当前坐标发送点击，`n`/`p`/`m` 透传，`[ ]` 缩放覆盖窗
+（锁 320:480），Esc 退出；鼠标点覆盖窗指针跳到该处，拖标题条
+把覆盖窗对齐 QEMU SDL 窗口画面区。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File E:\m\tools\qemu-local.ps1 -Pointer
+```
+
+`-Pointer` 时 QEMU 串口改 `-serial tcp:127.0.0.1:5555,server,nowait`，
+脚本 socket 连上发 `t x y\n`（坐标按覆盖窗内相对位置换算
+320×480 并 clamp），串口日志打印到脚本控制台；不带 `-Pointer`
+默认 stdio 不变。坐标换算/按键逻辑 `python tools/qemu-pointer.py
+--selftest` 无 GUI 自检（17 项）。覆盖窗透明靠 Windows
+`-transparentcolor`，沙箱无显示器未验 GUI，待本机实测对齐手感。

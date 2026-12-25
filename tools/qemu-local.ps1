@@ -3,9 +3,10 @@
 #   下载：https://github.com/espressif/qemu/releases/tag/esp-develop-9.2.2-20261109
 #   文件：qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-x86_64-w64-mingw32.tar.xz
 #   解压后保证 G:\envs\qemu\qemu-system-xtensa.exe 存在（路径不同改下面 $Qemu）
-# 用法：powershell -ExecutionPolicy Bypass -File E:\m\tools\qemu-local.ps1 [-SkipBuild]
+# 用法：powershell -ExecutionPolicy Bypass -File E:\m\tools\qemu-local.ps1 [-SkipBuild] [-Pointer]
+# -Pointer：串口改 TCP 5555 并拉起 tools\qemu-pointer.py 覆盖窗（方向键+空格点击）
 # 串口注入：n 下一页 / p 上一页 / m 设置 / t x y 点按 / help
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$Pointer)
 
 $ErrorActionPreference = "Stop"
 $Qemu = "G:\envs\qemu\qemu-system-xtensa.exe"
@@ -43,7 +44,19 @@ if ($bytes.Length -lt 16MB) {
     [IO.File]::WriteAllBytes($Flash, $padded)
 }
 
-& $Qemu -machine esp32s3 -m 8M -L G:\envs\qemu\share\qemu `
-    -global driver=ssi_psram,property=is_octal,value=true `
-    -drive file=$Flash,if=mtd,format=raw `
-    -serial stdio -display sdl -nic none
+if ($Pointer) {
+    $qemu = Start-Process $Qemu -PassThru -ArgumentList @(
+        "-machine", "esp32s3", "-m", "8M", "-L", "G:\envs\qemu\share\qemu",
+        "-global", "driver=ssi_psram,property=is_octal,value=true",
+        "-drive", "file=$Flash,if=mtd,format=raw",
+        "-serial", "tcp:127.0.0.1:5555,server,nowait",
+        "-display", "sdl", "-nic", "none")
+    Start-Sleep -Seconds 2
+    python E:\m\tools\qemu-pointer.py --port 5555
+    if (-not $qemu.HasExited) { Stop-Process -Id $qemu.Id }
+} else {
+    & $Qemu -machine esp32s3 -m 8M -L G:\envs\qemu\share\qemu `
+        -global driver=ssi_psram,property=is_octal,value=true `
+        -drive file=$Flash,if=mtd,format=raw `
+        -serial stdio -display sdl -nic none
+}
