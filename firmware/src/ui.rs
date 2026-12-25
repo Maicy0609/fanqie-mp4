@@ -386,6 +386,23 @@ pub fn settings_row_at(x: u16, y: u16) -> Option<SettingsRow> {
     })
 }
 
+/// 设置行文字左 padding（标题与副标题同左缘）。
+pub const SETTINGS_ROW_TEXT_PAD_LEFT: u16 = 14;
+/// 设置行文字右 padding：副标题（如手动同步的长状态文案）
+/// 截断时右缘离行框至少这么远，不许贴右框/溢出。比左
+/// padding 大一档，因为截断省略号贴框最显挤。
+pub const SETTINGS_ROW_TEXT_PAD_RIGHT: u16 = 24;
+
+/// 设置页提示横幅（Wi-Fi/服务器不可用等点按反馈）：覆盖
+/// 最后一行（手动同步行）整行，底部双键不遮。设置页六行
+/// 已占满纵向空间，没有空位放常驻提示行，横幅只能做
+/// 覆盖式 toast；下一次设置点按先清掉它再执行动作，
+/// 不会把手动同步入口长期挡住。
+pub fn settings_notice_rect() -> Rect {
+    let (x, y, w, h) = settings_row_rect(SETTINGS_ROWS.len() - 1);
+    Rect::new(x, y, w, h)
+}
+
 /// 设置页底部双键：0=深色模式切换，1=返回书架。
 pub fn settings_bottom_rect(index: usize) -> Rect {
     Rect::new(8 + index as u16 * 156, 412, 148, BUTTON_H)

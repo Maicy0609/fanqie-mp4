@@ -152,6 +152,19 @@ impl SyncService {
         self.notice.as_deref()
     }
 
+    /// 外部本地拦截原因上屏（同步屏点「服务器地址」但
+    /// Wi-Fi 服务不可用等）：与 start_sync 的拦截共用
+    /// 同一 notice，同步屏横幅统一显示，不只进日志。
+    pub fn set_notice(&mut self, message: &str) {
+        self.notice = Some(String::from(message));
+    }
+
+    /// 进同步屏时清掉上一轮拦截提示，避免旧原因冒充
+    /// 本轮结果；本轮点按产生的提示照常显示。
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// 离线缓存只读视图（书架 UI 接入时用）。
     /// TODO: 书架 UI 接入后去掉 allow。
     #[allow(dead_code)]

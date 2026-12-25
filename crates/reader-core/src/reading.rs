@@ -36,6 +36,17 @@ use alloc::{format, string::String, vec::Vec};
 use crate::bookmark::ShelfBookmark;
 use crate::layout::{find_page, paginate, LayoutConfig, Page};
 
+/// Footer （底栏） baseline on the 480px panel. The body must
+/// end well above it: last body baseline is capped at
+/// [`READING_LAST_BASELINE_MAX_PX`], leaving a clear gap so
+/// the last line is never pressed against the footer text.
+pub const READING_FOOTER_BASELINE_PX: u16 = 470;
+/// Cap for the last body baseline (footer baseline − 24px).
+/// Glyphs extend ~0.18·font below the baseline and footer
+/// glyphs start ~10px above theirs, so this keeps ≥10px of
+/// clear space between the last line and the footer.
+pub const READING_LAST_BASELINE_MAX_PX: u16 = READING_FOOTER_BASELINE_PX - 24;
+
 /// Reading-page geometry for a 320×480 panel: 12px side margins
 /// (room for one hanging kinsoku punctuation glyph inside the
 /// screen), body starting under the 30px top bar, footer progress
@@ -49,12 +60,16 @@ use crate::layout::{find_page, paginate, LayoutConfig, Page};
 pub fn reading_layout(font_px: u16) -> LayoutConfig {
     let font_px = font_px.clamp(14, 20);
     let margin_x_px = 12;
-    let margin_y_px = 34;
+    // 32 (not 34): body shifts up 2px and the baseline cap
+    // drops 6px, so the last line clears the footer without
+    // losing a line at any font level (14/16/18/20 keep
+    // 21/19/17/16 lines; first glyph top stays ≥5px under
+    // the 30px top bar divider).
+    let margin_y_px = 32;
     let line_height_px = font_px + 6;
-    // Body baselines run from margin_y+font to at most 452
-    // (footer baseline sits at 470).
     let first_baseline = margin_y_px + font_px;
-    let lines_per_page = (452u16.saturating_sub(first_baseline) / line_height_px) + 1;
+    let lines_per_page =
+        (READING_LAST_BASELINE_MAX_PX.saturating_sub(first_baseline) / line_height_px) + 1;
     LayoutConfig {
         chars_per_line: (320 - 2 * margin_x_px) / font_px,
         lines_per_page,
@@ -490,7 +505,18 @@ mod tests {
             let cfg = reading_layout(px);
             let last_baseline =
                 cfg.margin_y_px + cfg.font_px + (cfg.lines_per_page - 1) * cfg.line_height_px;
-            assert!(last_baseline <= 452, "{px}px last baseline {last_baseline}");
+            assert!(
+                last_baseline <= READING_LAST_BASELINE_MAX_PX,
+                "{px}px last baseline {last_baseline}"
+            );
+            // Clear gap to the footer baseline, not just
+            // "above it": the last line must not look pressed
+            // against the bottom bar.
+            assert!(
+                READING_FOOTER_BASELINE_PX - last_baseline >= 24,
+                "{px}px footer gap {}",
+                READING_FOOTER_BASELINE_PX - last_baseline
+            );
             let text_right = cfg.margin_x_px + cfg.chars_per_line * cfg.font_px;
             assert!(text_right <= 320, "{px}px text right {text_right}");
         }

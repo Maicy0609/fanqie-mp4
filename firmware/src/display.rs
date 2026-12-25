@@ -484,7 +484,18 @@ impl Display {
                 baseline += i32::from(layout.line_height_px);
             }
         }
-        // 底栏：左章/页进度，右本地章数；notice 时横幅优先。
+        // 底栏分隔线：正文末行基线上限与底栏基线同源于
+        // reader-core（READING_LAST_BASELINE_MAX_PX /
+        // READING_FOOTER_BASELINE_PX），中间留空带+分隔线，
+        // 末行不被底栏压。notice 时横幅优先于正文下部。
+        let footer_baseline = i32::from(reader_core::READING_FOOTER_BASELINE_PX);
+        self.framebuffer.fill_rect(
+            0,
+            (footer_baseline - 14) as u16,
+            board::LCD_WIDTH,
+            1,
+            self.theme.border565(),
+        );
         let progress = format!(
             "第 {} / {} 章 · 本章第 {} / {} 页",
             session.chapter_index() + 1,
@@ -496,7 +507,7 @@ impl Display {
             &mut self.framebuffer,
             &progress,
             12,
-            470,
+            footer_baseline,
             12,
             self.theme.muted565(),
         );
@@ -506,7 +517,7 @@ impl Display {
             &mut self.framebuffer,
             hint,
             i32::from(board::LCD_WIDTH) - 12 - hint_w,
-            470,
+            footer_baseline,
             12,
             self.theme.muted565(),
         );
@@ -816,6 +827,7 @@ impl Display {
         server: Option<&str>,
         sync_label: &str,
         dark_mode: bool,
+        notice: Option<&str>,
     ) {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("设置");
@@ -838,19 +850,26 @@ impl Display {
                 i32::from(h),
                 self.theme.border565(),
             );
+            // 标题/副标题共用左右 padding：右 padding 24px
+            // （ui::SETTINGS_ROW_TEXT_PAD_RIGHT），长副标题
+            // 截断后右缘离行框有明确空带，不贴边不溢出。
+            let text_max_w = i32::from(w)
+                - i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT)
+                - i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_RIGHT);
+            let title = self.truncate(row.title(), 16, text_max_w);
             self.fonts.draw_text(
                 &mut self.framebuffer,
-                row.title(),
-                i32::from(x) + 14,
+                &title,
+                i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
                 i32::from(y) + 24,
                 16,
                 self.theme.ink565(),
             );
-            let value = self.truncate(&values[index], 13, i32::from(w) - 28);
+            let value = self.truncate(&values[index], 13, text_max_w);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &value,
-                i32::from(x) + 14,
+                i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
                 i32::from(y) + 46,
                 13,
                 self.theme.muted565(),
@@ -866,6 +885,35 @@ impl Display {
             dark_mode,
         );
         self.draw_button(crate::ui::settings_bottom_rect(1), "返回书架", false);
+        // 点按反馈横幅（Wi-Fi/服务器不可用等）：覆盖最后
+        // 一行整行，ink 底+on_accent 字与失败横幅同口径，
+        // 一眼可见；下一次设置点按由 main 先清掉。
+        if let Some(notice) = notice {
+            let banner = crate::ui::settings_notice_rect();
+            self.framebuffer
+                .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.ink565());
+            self.framebuffer.stroke_rect(
+                i32::from(banner.x),
+                i32::from(banner.y),
+                i32::from(banner.w),
+                i32::from(banner.h),
+                self.theme.accent565(),
+            );
+            let lines = self.wrap_text(notice, 14, i32::from(banner.w) - 28);
+            let first_baseline = if lines.len() > 1 {
+                i32::from(banner.y) + 24
+            } else {
+                i32::from(banner.y) + 35
+            };
+            for (i, line) in lines.iter().take(2).enumerate() {
+                self.draw_centered(
+                    line,
+                    first_baseline + i as i32 * 20,
+                    14,
+                    self.theme.on_accent565(),
+                );
+            }
+        }
     }
 
     /// Wi-Fi 屏真文字版：按 WifiFlow 状态画列表/键盘/状态子屏，
@@ -1297,17 +1345,24 @@ impl Display {
     /// 地址/返回，token 硬编码无按钮），矩形复用
     /// sync-client 公式、与 ui::sync_tap_at 命中共用。
     /// 进屏不联网，点「开始同步」才联网（main 分发）。
-    pub fn render_sync(&mut self, state: &sync_client::SyncState) {
+    /// `notice` 是本地拦截原因（未连 Wi-Fi/未设服务器/
+    /// Wi-Fi 服务不可用）：有值时横幅直接显示原因，
+    /// 不许只进串口日志让点按看起来没反应。
+    pub fn render_sync(&mut self, state: &sync_client::SyncState, notice: Option<&str>) {
         use sync_client::SyncState;
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("手动同步");
         let banner = sync_client::sync_status_banner_rect();
-        let (bg, fg) = match state {
-            SyncState::Idle => (self.theme.surface565(), self.theme.ink565()),
-            SyncState::Running { .. } | SyncState::Done(_) => {
-                (self.theme.accent565(), self.theme.on_accent565())
+        let (bg, fg) = if notice.is_some() {
+            (self.theme.ink565(), self.theme.on_accent565())
+        } else {
+            match state {
+                SyncState::Idle => (self.theme.surface565(), self.theme.ink565()),
+                SyncState::Running { .. } | SyncState::Done(_) => {
+                    (self.theme.accent565(), self.theme.on_accent565())
+                }
+                SyncState::Failed { .. } => (self.theme.ink565(), self.theme.on_accent565()),
             }
-            SyncState::Failed { .. } => (self.theme.ink565(), self.theme.on_accent565()),
         };
         self.framebuffer
             .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
@@ -1318,25 +1373,42 @@ impl Display {
             i32::from(banner.h),
             self.theme.border565(),
         );
-        let (headline, detail) = match state {
-            SyncState::Idle => ("未同步", "点「开始同步」联网同步书架与进度".to_string()),
-            SyncState::Running { stage } => ("同步中…", format!("正在{}", stage.label())),
-            SyncState::Done(summary) => (
-                "同步完成",
-                format!(
-                    "书架 {} 本 · 采用服务端进度 {} 本 · 回传 {} 本",
-                    summary.shelf.len(),
-                    summary.adopted.len(),
-                    summary.pushed_book_ids.len()
+        let (headline, detail) = match notice {
+            Some(reason) => ("同步未开始", reason.to_string()),
+            None => match state {
+                SyncState::Idle => ("未同步", "点「开始同步」联网同步书架与进度".to_string()),
+                SyncState::Running { stage } => ("同步中…", format!("正在{}", stage.label())),
+                SyncState::Done(summary) => (
+                    "同步完成",
+                    format!(
+                        "书架 {} 本 · 采用服务端进度 {} 本 · 回传 {} 本",
+                        summary.shelf.len(),
+                        summary.adopted.len(),
+                        summary.pushed_book_ids.len()
+                    ),
                 ),
-            ),
-            SyncState::Failed { stage, message } => {
-                ("同步失败", format!("{}：{}", stage.label(), message))
-            }
+                SyncState::Failed { stage, message } => {
+                    ("同步失败", format!("{}：{}", stage.label(), message))
+                }
+            },
         };
-        self.draw_centered(headline, i32::from(banner.y) + 42, 24, fg);
-        let detail = self.truncate(&detail, 13, i32::from(banner.w) - 24);
-        self.draw_centered(&detail, i32::from(banner.y) + 72, 13, fg);
+        self.draw_centered(headline, i32::from(banner.y) + 38, 24, fg);
+        // 详情折两行画全（失败原因不截断丢尾巴）；超过
+        // 两行时第二行带省略号明示未显示全，不静默吞。
+        let lines = self.wrap_text(&detail, 13, i32::from(banner.w) - 28);
+        let first_baseline = if lines.len() > 1 {
+            i32::from(banner.y) + 62
+        } else {
+            i32::from(banner.y) + 72
+        };
+        for (i, line) in lines.iter().take(2).enumerate() {
+            let line = if i == 1 && lines.len() > 2 {
+                self.truncate(&lines[1..].join(""), 13, i32::from(banner.w) - 28)
+            } else {
+                line.clone()
+            };
+            self.draw_centered(&line, first_baseline + i as i32 * 20, 13, fg);
+        }
         let labels = ["开始同步", "服务器地址", "返回"];
         for (index, label) in labels.iter().enumerate() {
             self.draw_button(sync_client::sync_button_rect(index), label, index == 0);
@@ -1552,10 +1624,24 @@ impl Display {
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
         self.draw_centered(&headline, i32::from(banner.y) + 48, 24, fg);
-        // 细节可能较长：按像素宽折两行画，不截断丢信息。
+        // 细节（尤其失败原因）可能较长：15px 折两行放得下
+        // 就大字画；放不下改 13px 折三行，仍放不下第三行
+        // 带省略号明示，不许把失败原因尾巴静默丢掉。
         let lines = self.wrap_text(detail, 15, i32::from(banner.w) - 28);
-        for (i, line) in lines.iter().take(2).enumerate() {
-            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
+        if lines.len() <= 2 {
+            for (i, line) in lines.iter().enumerate() {
+                self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
+            }
+        } else {
+            let lines = self.wrap_text(detail, 13, i32::from(banner.w) - 28);
+            for (i, line) in lines.iter().take(3).enumerate() {
+                let line = if i == 2 && lines.len() > 3 {
+                    self.truncate(&lines[2..].join(""), 13, i32::from(banner.w) - 28)
+                } else {
+                    line.clone()
+                };
+                self.draw_centered(&line, i32::from(banner.y) + 74 + i as i32 * 18, 13, fg);
+            }
         }
         self.draw_centered(
             "同步更新每本最多100章 · 强制下载全部不受上限",
