@@ -210,6 +210,7 @@ fn main() {
     // --- 显示 + 首帧 + 背光（顺序：先刷帧再开背光，防闪白）---
     let mut display = match display::Display::new() {
         Ok(mut d) => {
+            d.set_dark_mode(device_settings.packed.dark_mode);
             d.render_reading_placeholder(current.offset);
             if let Err(e) = d.flush_full_frame() {
                 log::error!("first frame flush failed: {e:?}");
@@ -598,6 +599,9 @@ fn render_screen(
     let Some(display) = display.as_mut() else {
         return;
     };
+    // 主题真相源在 settings：每次渲染前同步，设置页切换
+    // 后紧接着的 render_screen 即以新主题重绘。
+    display.set_dark_mode(device_settings.packed.dark_mode);
     match screen {
         Screen::Reading => display.render_reading_placeholder(offset),
         Screen::Shelf => display.render_shelf(
@@ -635,6 +639,7 @@ fn render_screen(
                 device_settings.packed.wifi_scan_timeout_secs,
                 wifi_service.and_then(|service| service.server_address()),
                 &sync_service.state().message(),
+                device_settings.packed.dark_mode,
             );
         }
         Screen::Wifi => match wifi_service {
@@ -644,6 +649,7 @@ fn render_screen(
                 device_settings.packed.wifi_scan_timeout_secs,
                 None,
                 &sync_service.state().message(),
+                device_settings.packed.dark_mode,
             ),
         },
         Screen::Sync => display.render_sync(sync_service.state()),
@@ -726,6 +732,21 @@ fn handle_settings_tap(
                 sync_service.state().message()
             );
             Screen::Sync
+        }
+        Some(ui::SettingsRow::DarkMode) => {
+            device_settings.packed.dark_mode = !device_settings.packed.dark_mode;
+            match settings::save_packed(&device_settings.packed) {
+                Ok(()) => log::info!(
+                    "settings: dark mode {}",
+                    if device_settings.packed.dark_mode {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                Err(e) => log::error!("settings: save dark mode failed: {e:?}"),
+            }
+            Screen::Settings
         }
         None => Screen::Shelf,
     }

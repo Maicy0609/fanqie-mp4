@@ -279,17 +279,8 @@ pub const APPS: [AppEntry; 4] = [
 /// 占位页文案。
 pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 
-// ---- 电子书内部风格：精简米白风大控件 ----
-
-/// 米白背景（#FAF6EE 近似 RGB565）。TODO(上板验证): 面板色偏
-/// 实测后微调，颜色常量集中在这里，不要散落各页面。
-pub const COLOR_BG_MI_WHITE: u16 = 0xFFBD;
-/// 正文墨色（近黑）。
-pub const COLOR_INK: u16 = 0x2104;
-/// 控件边框/分隔线（浅灰棕）。
-pub const COLOR_BORDER: u16 = 0xD6BA;
-/// 强调色（选中/按钮底，低饱和陶土色，米白风不抢眼）。
-pub const COLOR_ACCENT: u16 = 0xC2A6;
+// 配色 token 在 reader_core::theme（浅米白/深色两套），
+// 固件各屏统一取色，禁止硬编码颜色。
 
 // ---- 设置页行（Wi-Fi / 扫描时长 / 同步服务器 / 手动同步）----
 //
@@ -316,14 +307,17 @@ pub enum SettingsRow {
     SyncServer,
     /// 手动同步：点进同步屏（进屏不联网，手动点开始）。
     Sync,
+    /// 深色模式：整行点按切换开/关，持久化 settings.dark_mode。
+    DarkMode,
 }
 
 /// 设置页 Wi-Fi/同步相关行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 4] = [
+pub const SETTINGS_ROWS: [SettingsRow; 5] = [
     SettingsRow::Wifi,
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
     SettingsRow::Sync,
+    SettingsRow::DarkMode,
 ];
 
 impl SettingsRow {
@@ -333,6 +327,7 @@ impl SettingsRow {
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
             SettingsRow::Sync => "手动同步",
+            SettingsRow::DarkMode => "深色模式",
         }
     }
 }

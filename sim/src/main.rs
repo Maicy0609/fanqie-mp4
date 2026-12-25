@@ -87,6 +87,7 @@ struct Args {
     keyboard_shift: reader_core::keyboard::ShiftState,
     keyboard_reveal: bool,
     keyboard_target: KeyboardTarget,
+    dark: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -106,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
         keyboard_shift: reader_core::keyboard::ShiftState::Off,
         keyboard_reveal: false,
         keyboard_target: KeyboardTarget::Password,
+        dark: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -165,6 +167,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-bitmap-font" => args.use_bitmap_font = false,
             "--window" => args.window = true,
+            "--dark" => args.dark = true,
             // Placeholder cooldown state for --screen lock: greyed
             // keypad + remaining-time countdown (docs/ui.md 锁屏冷却).
             "--locked-cooldown" => args.locked_cooldown = true,
@@ -347,6 +350,7 @@ fn main() -> ExitCode {
         })
     });
     let mut fb = Framebuffer::new(fb::PAPER);
+    fb.set_dark_mode(args.dark);
     let what = match args.screen {
         Screen::Reading => {
             let page_idx = (args.page - 1).min(pages.len().saturating_sub(1));

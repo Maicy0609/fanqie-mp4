@@ -12,31 +12,36 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
-/// Palette fixed by the UI spec (docs/ui.md, docs/ui-preview.html):
-/// warm paper background #f7f3ea, near-black ink, terracotta accent.
-pub const PAPER: Color = rgb(0xF7, 0xF3, 0xEA);
-pub const INK: Color = rgb(0x1C, 0x1A, 0x17);
-pub const MUTED: Color = rgb(0x8A, 0x83, 0x74);
-pub const ACCENT: Color = rgb(0xB5, 0x4A, 0x32);
-pub const RULE: Color = rgb(0xDD, 0xD5, 0xC2);
-/// Card / key surface, slightly lighter than the paper background.
-pub const SURFACE: Color = rgb(0xFF, 0xFD, 0xF7);
-/// Bottom-nav / function-key background.
-pub const NAV_BG: Color = rgb(0xEF, 0xE8, 0xD8);
-/// Border for keys and input boxes.
-pub const BORDER: Color = rgb(0xD8, 0xCF, 0xBA);
-/// Current-chapter row highlight (accent tint, pre-blended over PAPER).
-pub const HIGHLIGHT: Color = rgb(0xF1, 0xE3, 0xD5);
+/// Palette tokens live in reader-core theme (light/dark single
+/// source of truth, shared with firmware). These aliases are the
+/// light values for tests/defaults; drawing code must use
+/// `fb.theme.*` so dark mode applies everywhere.
+pub const PAPER: Color = reader_core::theme::LIGHT.bg;
+pub const INK: Color = reader_core::theme::LIGHT.ink;
+pub const MUTED: Color = reader_core::theme::LIGHT.muted;
+pub const ACCENT: Color = reader_core::theme::LIGHT.accent;
+pub const RULE: Color = reader_core::theme::LIGHT.border;
+pub const SURFACE: Color = reader_core::theme::LIGHT.surface;
+pub const NAV_BG: Color = reader_core::theme::LIGHT.nav_bg;
+pub const BORDER: Color = reader_core::theme::LIGHT.border;
+pub const HIGHLIGHT: Color = reader_core::theme::LIGHT.highlight;
 
 pub struct Framebuffer {
     pub pixels: Vec<Color>,
+    /// Current theme (light default; `--dark` in sim main).
+    pub theme: reader_core::Theme,
 }
 
 impl Framebuffer {
     pub fn new(fill: Color) -> Self {
         Self {
             pixels: vec![fill; WIDTH * HEIGHT],
+            theme: reader_core::theme::LIGHT,
         }
+    }
+
+    pub fn set_dark_mode(&mut self, dark_mode: bool) {
+        self.theme = reader_core::Theme::from_dark_mode(dark_mode);
     }
 
     pub fn clear(&mut self, fill: Color) {

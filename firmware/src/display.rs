@@ -52,15 +52,8 @@ pub const STRIP_ROWS: u16 = 40;
 #[cfg(not(feature = "qemu"))]
 const PCLK_HZ: u32 = 40_000_000;
 
-// 米白风调色板（RGB565，与 sim docs/ui.md 同色值近似）。
-const PAPER: u16 = crate::ui::COLOR_BG_MI_WHITE;
-const SURFACE: u16 = 0xFFFF;
-const INK: u16 = crate::ui::COLOR_INK;
-const MUTED: u16 = 0x8C0E; // #8a8374
-const BORDER: u16 = crate::ui::COLOR_BORDER;
-const ACCENT: u16 = crate::ui::COLOR_ACCENT;
-const HIGHLIGHT: u16 = 0xF71A; // #f1e3d5
-const NAV_BG: u16 = 0xEF5B; // #efe8d8
+// 配色统一走 reader_core::Theme token（浅米白/深色），
+// Display.theme 持有当前主题，各屏禁止硬编码颜色。
 
 /// Guition 板级初始化命令表 —— **TODO 占位，当前为空**。
 ///
@@ -105,7 +98,7 @@ impl FrameBuffer {
             return Err(sys::EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
         }
         let mut fb = Self { ptr, len };
-        fb.fill(0xFFFF);
+        fb.fill(reader_core::theme::LIGHT.bg565());
         Ok(fb)
     }
 
@@ -236,6 +229,9 @@ pub struct Display {
     pub framebuffer: FrameBuffer,
     /// 字库（TF 三档 + 内置兜底，见 font 模块）。
     pub fonts: crate::font::Fonts,
+    /// 当前主题（浅米白/深色，token 在 reader-core theme）。
+    /// main 启动时按 settings.dark_mode 设置，设置页切换时更新。
+    pub theme: reader_core::Theme,
 }
 
 impl Display {
@@ -261,6 +257,7 @@ impl Display {
                 // QEMU 无 TF：Fonts::load 读不到文件自然降级
                 // 内置兜底字库，真文字渲染与真机同路径。
                 fonts: crate::font::Fonts::load(),
+                theme: reader_core::theme::LIGHT,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -369,6 +366,7 @@ impl Display {
                 // TF 在 main 里先于 Display 挂载，这里读字库文件；
                 // 无卡/无文件时降级内置兜底（font 模块内处理）。
                 fonts: crate::font::Fonts::load(),
+                theme: reader_core::theme::LIGHT,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -400,6 +398,11 @@ impl Display {
         }
         #[cfg(not(feature = "qemu"))]
         Ok(())
+    }
+
+    /// 切换深色/浅色主题（下一次 render 生效，调用方负责重绘）。
+    pub fn set_dark_mode(&mut self, dark_mode: bool) {
+        self.theme = reader_core::Theme::from_dark_mode(dark_mode);
     }
 
     /// 整帧刷新：整宽条带自上而下连续发送（QSPI 唯一正确路径，
@@ -449,7 +452,7 @@ impl Display {
     /// 证明字库链路通（TF 三档或内置兜底）。左右热区仍是翻页，
     /// 中间热区进书架（main 分发）。
     pub fn render_reading_placeholder(&mut self, offset: u32) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("电子书");
         let lines = [
             "字库已接入，书库排版待接。",
@@ -460,7 +463,7 @@ impl Display {
         let mut baseline = 96;
         for line in lines {
             self.fonts
-                .draw_text(&mut self.framebuffer, line, 16, baseline, 16, INK);
+                .draw_text(&mut self.framebuffer, line, 16, baseline, 16, self.theme.ink565());
             baseline += 28;
         }
         let offset_text = format!("书签偏移 {offset}");
@@ -470,7 +473,7 @@ impl Display {
             16,
             baseline + 12,
             14,
-            MUTED,
+            self.theme.muted565(),
         );
         let font_text = if self.fonts.tf_tier_count() > 0 {
             format!("TF 字库 {} 档", self.fonts.tf_tier_count())
@@ -483,37 +486,44 @@ impl Display {
             16,
             baseline + 40,
             14,
-            MUTED,
+            self.theme.muted565(),
         );
     }
 
-    /// 设置页真文字版：四行（Wi-Fi/扫描时长/同步服务器/
-    /// 手动同步，行高 56px，几何在 ui 模块，与命中共用）。
-    /// 值由 main 传入。token 硬编码、无设置行（sync 模块）。
+    /// 设置页真文字版：五行（Wi-Fi/扫描时长/同步服务器/
+    /// 手动同步/深色模式，行高 56px，几何在 ui 模块，与
+    /// 命中共用）。值由 main 传入。token 硬编码、无设置行
+    /// （sync 模块）。
     pub fn render_settings(
         &mut self,
         wifi_label: &str,
         scan_timeout_secs: u16,
         server: Option<&str>,
         sync_label: &str,
+        dark_mode: bool,
     ) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("设置");
         let values = [
             wifi_label.to_string(),
             format!("{scan_timeout_secs} 秒（左减右增）"),
             server.unwrap_or("未设置").to_string(),
             sync_label.to_string(),
+            if dark_mode {
+                "开（点按切换）".to_string()
+            } else {
+                "关（点按切换）".to_string()
+            },
         ];
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
-            self.framebuffer.fill_rect(x, y, w, h, SURFACE);
+            self.framebuffer.fill_rect(x, y, w, h, self.theme.surface565());
             self.framebuffer.stroke_rect(
                 i32::from(x),
                 i32::from(y),
                 i32::from(w),
                 i32::from(h),
-                BORDER,
+                self.theme.border565(),
             );
             self.fonts.draw_text(
                 &mut self.framebuffer,
@@ -521,7 +531,7 @@ impl Display {
                 i32::from(x) + 14,
                 i32::from(y) + 24,
                 16,
-                INK,
+                self.theme.ink565(),
             );
             let value = self.truncate(&values[index], 13, i32::from(w) - 28);
             self.fonts.draw_text(
@@ -530,10 +540,10 @@ impl Display {
                 i32::from(x) + 14,
                 i32::from(y) + 46,
                 13,
-                MUTED,
+                self.theme.muted565(),
             );
         }
-        self.draw_centered("点行外区域返回书架", 468, 12, MUTED);
+        self.draw_centered("点行外区域返回书架", 468, 12, self.theme.muted565());
     }
 
     /// Wi-Fi 屏真文字版：按 WifiFlow 状态画列表/键盘/状态子屏，
@@ -559,7 +569,7 @@ impl Display {
             wifi_back_button_rect, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,
             WifiState, WIFI_VISIBLE_ROWS,
         };
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("Wi-Fi");
         let scan = wifi_scan_button_rect();
         let scanning = flow.state() == WifiState::Scanning;
@@ -579,9 +589,9 @@ impl Display {
             scan.y,
             scan.w,
             scan.h,
-            if scanning { HIGHLIGHT } else { ACCENT },
+            if scanning { self.theme.highlight565() } else { self.theme.accent565() },
         );
-        let label_color = if scanning { ACCENT } else { SURFACE };
+        let label_color = if scanning { self.theme.accent565() } else { self.theme.on_accent565() };
         let notice = flow.notice().filter(|_| !scanning);
         let label_baseline = if notice.is_some() {
             i32::from(scan.y) + 25
@@ -591,7 +601,7 @@ impl Display {
         self.draw_centered(&label, label_baseline, 17, label_color);
         if let Some(notice) = notice {
             let text = self.truncate(notice, 12, i32::from(scan.w) - 24);
-            self.draw_centered(&text, i32::from(scan.y) + 46, 12, SURFACE);
+            self.draw_centered(&text, i32::from(scan.y) + 46, 12, self.theme.on_accent565());
         }
 
         if flow.networks().is_empty() {
@@ -600,9 +610,9 @@ impl Display {
             } else {
                 "尚未扫描"
             };
-            self.draw_centered(main, 210, 18, INK);
-            self.draw_centered("点上方按钮手动扫描一次", 242, 14, MUTED);
-            self.draw_centered("不自动扫描，扫完关射频省电", 268, 14, MUTED);
+            self.draw_centered(main, 210, 18, self.theme.ink565());
+            self.draw_centered("点上方按钮手动扫描一次", 242, 14, self.theme.muted565());
+            self.draw_centered("不自动扫描，扫完关射频省电", 268, 14, self.theme.muted565());
         } else {
             for visible in 0..WIFI_VISIBLE_ROWS {
                 let index = flow.scroll_offset() + visible;
@@ -613,7 +623,7 @@ impl Display {
                 let connected = flow.is_connected(&network.ssid);
                 if connected {
                     self.framebuffer
-                        .fill_rect(0, row.y, board::LCD_WIDTH, row.h, HIGHLIGHT);
+                        .fill_rect(0, row.y, board::LCD_WIDTH, row.h, self.theme.highlight565());
                 }
                 let baseline = i32::from(row.y) + 35;
                 let ssid = self.truncate(&network.ssid, 16, 168);
@@ -623,7 +633,7 @@ impl Display {
                     14,
                     baseline,
                     16,
-                    if scanning { MUTED } else { INK },
+                    if scanning { self.theme.muted565() } else { self.theme.ink565() },
                 );
                 // 右侧：信号格 + 加密方式 + 已连接/已保存标签。
                 let mut right = i32::from(board::LCD_WIDTH) - 14;
@@ -637,7 +647,7 @@ impl Display {
                     right - sw,
                     baseline,
                     12,
-                    MUTED,
+                    self.theme.muted565(),
                 );
                 right -= sw + 8;
                 let tag = if connected {
@@ -655,11 +665,11 @@ impl Display {
                         right - tw,
                         baseline,
                         12,
-                        ACCENT,
+                        self.theme.accent565(),
                     );
                 }
                 self.framebuffer
-                    .fill_rect(0, row.bottom() - 1, board::LCD_WIDTH, 1, BORDER);
+                    .fill_rect(0, row.bottom() - 1, board::LCD_WIDTH, 1, self.theme.border565());
             }
         }
 
@@ -674,12 +684,12 @@ impl Display {
         } else {
             format!("射频{radio} · 单次扫描上限 {} 秒", flow.scan_timeout_secs())
         };
-        self.draw_centered(&hint, 468, 12, MUTED);
+        self.draw_centered(&hint, 468, 12, self.theme.muted565());
     }
 
     fn render_wifi_status(&mut self, flow: &reader_core::WifiFlow) {
         use reader_core::wifi::{wifi_status_button_rect, WifiState};
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("Wi-Fi");
         let (headline, detail, buttons): (&str, String, &[(&str, bool)]) = match flow.state() {
             WifiState::Connecting => (
@@ -706,19 +716,19 @@ impl Display {
             _ => return,
         };
         let headline_color = if flow.state() == WifiState::Failed {
-            ACCENT
+            self.theme.accent565()
         } else {
-            INK
+            self.theme.ink565()
         };
         self.draw_centered(headline, 128, 30, headline_color);
         if let Some(ssid) = flow.connected_ssid().or_else(|| flow.selected_ssid()) {
             let ssid = self.truncate(ssid, 18, 288);
-            self.draw_centered(&ssid, 168, 18, INK);
+            self.draw_centered(&ssid, 168, 18, self.theme.ink565());
         }
         let detail = self.truncate(&detail, 14, 288);
-        self.draw_centered(&detail, 200, 14, MUTED);
+        self.draw_centered(&detail, 200, 14, self.theme.muted565());
         let radio = if flow.radio_on() { "开" } else { "关" };
-        self.draw_centered(&format!("射频{radio}"), 228, 12, MUTED);
+        self.draw_centered(&format!("射频{radio}"), 228, 12, self.theme.muted565());
         for (index, (label, primary)) in buttons.iter().enumerate() {
             self.draw_button(wifi_status_button_rect(index), label, *primary);
         }
@@ -738,7 +748,7 @@ impl Display {
             input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,
             reveal_button_rect, KeyKind, KeyboardPage, ShiftState,
         };
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar(title);
         let label_rect = input_label_rect();
         let label = self.truncate(label, 15, i32::from(label_rect.w));
@@ -748,18 +758,18 @@ impl Display {
             i32::from(label_rect.x),
             i32::from(label_rect.y) + 17,
             15,
-            INK,
+            self.theme.ink565(),
         );
 
         let box_rect = input_box_rect();
         self.framebuffer
-            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, SURFACE);
+            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, self.theme.surface565());
         self.framebuffer.stroke_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
             i32::from(box_rect.w),
             i32::from(box_rect.h),
-            BORDER,
+            self.theme.border565(),
         );
         let text_max_w = if input.masked() {
             i32::from(reveal_button_rect().x - box_rect.x) - 28
@@ -774,7 +784,7 @@ impl Display {
                 i32::from(box_rect.x) + 14,
                 baseline,
                 16,
-                MUTED,
+                self.theme.muted565(),
             );
         } else {
             let shown = self.tail_text(&input.display_text(), 19, text_max_w);
@@ -784,23 +794,23 @@ impl Display {
                 i32::from(box_rect.x) + 14,
                 baseline,
                 19,
-                INK,
+                self.theme.ink565(),
             );
             if end_x < i32::from(box_rect.x) + text_max_w + 14 {
                 self.framebuffer
-                    .fill_rect((end_x + 2) as u16, box_rect.y + 14, 2, 28, ACCENT);
+                    .fill_rect((end_x + 2) as u16, box_rect.y + 14, 2, 28, self.theme.accent565());
             }
         }
         if input.masked() {
             let reveal = reveal_button_rect();
             self.framebuffer
-                .fill_rect(reveal.x, reveal.y, reveal.w, reveal.h, NAV_BG);
+                .fill_rect(reveal.x, reveal.y, reveal.w, reveal.h, self.theme.nav_bg565());
             self.framebuffer.stroke_rect(
                 i32::from(reveal.x),
                 i32::from(reveal.y),
                 i32::from(reveal.w),
                 i32::from(reveal.h),
-                BORDER,
+                self.theme.border565(),
             );
             let text = if input.reveal() { "隐藏" } else { "显示" };
             let tw = self.fonts.text_width(text, 15);
@@ -810,7 +820,7 @@ impl Display {
                 i32::from(reveal.x) + (i32::from(reveal.w) - tw) / 2,
                 i32::from(reveal.y) + 31,
                 15,
-                INK,
+                self.theme.ink565(),
             );
         }
 
@@ -828,7 +838,7 @@ impl Display {
             i32::from(hint_rect.x),
             i32::from(hint_rect.y) + 16,
             13,
-            MUTED,
+            self.theme.muted565(),
         );
         let count = format!("{} / {}", input.len_chars(), input.config().max_chars);
         let cw = self.fonts.text_width(&count, 12);
@@ -838,7 +848,7 @@ impl Display {
             i32::from(hint_rect.right()) - cw,
             i32::from(hint_rect.y) + 16,
             12,
-            MUTED,
+            self.theme.muted565(),
         );
         if let Some(error) = error {
             let error_rect = input_error_rect();
@@ -849,16 +859,16 @@ impl Display {
                 i32::from(error_rect.x),
                 i32::from(error_rect.y) + 16,
                 14,
-                ACCENT,
+                self.theme.accent565(),
             );
         }
 
         for key in input.layout(keyboard_area()) {
             let (bg, fg, border) = match key.kind {
-                KeyKind::Normal => (SURFACE, INK, BORDER),
-                KeyKind::Function => (NAV_BG, INK, BORDER),
-                KeyKind::ActiveFunction => (HIGHLIGHT, ACCENT, ACCENT),
-                KeyKind::Confirm => (ACCENT, SURFACE, ACCENT),
+                KeyKind::Normal => (self.theme.surface565(), self.theme.ink565(), self.theme.border565()),
+                KeyKind::Function => (self.theme.nav_bg565(), self.theme.ink565(), self.theme.border565()),
+                KeyKind::ActiveFunction => (self.theme.highlight565(), self.theme.accent565(), self.theme.accent565()),
+                KeyKind::Confirm => (self.theme.accent565(), self.theme.on_accent565(), self.theme.accent565()),
             };
             self.framebuffer
                 .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
@@ -892,14 +902,14 @@ impl Display {
                         key.rect.y + 4,
                         6,
                         6,
-                        ACCENT,
+                        self.theme.accent565(),
                     ),
                     ShiftState::Locked => self.framebuffer.fill_rect(
                         key.rect.x + 6,
                         key.rect.bottom() - 6,
                         key.rect.w - 12,
                         3,
-                        ACCENT,
+                        self.theme.accent565(),
                     ),
                     ShiftState::Off => {}
                 }
@@ -914,13 +924,13 @@ impl Display {
     /// 进屏不联网，点「开始同步」才联网（main 分发）。
     pub fn render_sync(&mut self, state: &sync_client::SyncState) {
         use sync_client::SyncState;
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("手动同步");
         let banner = sync_client::sync_status_banner_rect();
         let (bg, fg) = match state {
-            SyncState::Idle => (SURFACE, INK),
-            SyncState::Running { .. } | SyncState::Done(_) => (ACCENT, SURFACE),
-            SyncState::Failed { .. } => (INK, SURFACE),
+            SyncState::Idle => (self.theme.surface565(), self.theme.ink565()),
+            SyncState::Running { .. } | SyncState::Done(_) => (self.theme.accent565(), self.theme.on_accent565()),
+            SyncState::Failed { .. } => (self.theme.ink565(), self.theme.on_accent565()),
         };
         self.framebuffer
             .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
@@ -929,7 +939,7 @@ impl Display {
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
-            BORDER,
+            self.theme.border565(),
         );
         let (headline, detail) = match state {
             SyncState::Idle => ("未同步", "点「开始同步」联网同步书架与进度".to_string()),
@@ -954,7 +964,7 @@ impl Display {
         for (index, label) in labels.iter().enumerate() {
             self.draw_button(sync_client::sync_button_rect(index), label, index == 0);
         }
-        self.draw_centered("不自动联网 · 失败不自动重试", 468, 12, MUTED);
+        self.draw_centered("不自动联网 · 失败不自动重试", 468, 12, self.theme.muted565());
     }
 
     /// 本地书架屏：操作行（搜索/同步更新/设置/返回）+
@@ -966,7 +976,7 @@ impl Display {
         page: usize,
         notice: Option<&str>,
     ) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地书架");
         for (index, label) in ["搜索", "同步更新", "设置", "返回"].iter().enumerate() {
             self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
@@ -978,10 +988,10 @@ impl Display {
             None => format!("共 {} 本 · 第 {}/{} 页", books.len(), page + 1, pages),
         };
         let hint = self.truncate(&hint, 13, 288);
-        self.draw_centered(&hint, 110, 13, MUTED);
+        self.draw_centered(&hint, 110, 13, self.theme.muted565());
         if books.is_empty() {
-            self.draw_centered("书架是空的", 220, 20, INK);
-            self.draw_centered("点「搜索」找书加入书架", 254, 14, MUTED);
+            self.draw_centered("书架是空的", 220, 20, self.theme.ink565());
+            self.draw_centered("点「搜索」找书加入书架", 254, 14, self.theme.muted565());
         }
         for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
             let Some(book) = books.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
@@ -989,13 +999,13 @@ impl Display {
             };
             let row = crate::ui::library_row_rect(visible);
             self.framebuffer
-                .fill_rect(row.x, row.y, row.w, row.h, SURFACE);
+                .fill_rect(row.x, row.y, row.w, row.h, self.theme.surface565());
             self.framebuffer.stroke_rect(
                 i32::from(row.x),
                 i32::from(row.y),
                 i32::from(row.w),
                 i32::from(row.h),
-                BORDER,
+                self.theme.border565(),
             );
             let title = if book.title.is_empty() {
                 "（无书名）"
@@ -1009,7 +1019,7 @@ impl Display {
                 i32::from(row.x) + 14,
                 i32::from(row.y) + 27,
                 17,
-                INK,
+                self.theme.ink565(),
             );
             let remote = book
                 .remote_latest_chapter
@@ -1028,7 +1038,7 @@ impl Display {
                 i32::from(row.x) + 14,
                 i32::from(row.y) + 52,
                 13,
-                MUTED,
+                self.theme.muted565(),
             );
         }
         self.draw_button(crate::ui::library_page_button_rect(0), "上一页", false);
@@ -1046,7 +1056,7 @@ impl Display {
         notice: Option<&str>,
         shelf: &[reader_core::shelf::LocalBook],
     ) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("搜索结果");
         self.draw_button(crate::ui::results_back_rect(), "返回书架", false);
         let pages = hits.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
@@ -1062,10 +1072,10 @@ impl Display {
             ),
         };
         let hint = self.truncate(&hint, 13, 288);
-        self.draw_centered(&hint, 110, 13, MUTED);
+        self.draw_centered(&hint, 110, 13, self.theme.muted565());
         if hits.is_empty() {
-            self.draw_centered("没有找到小说", 220, 20, INK);
-            self.draw_centered("换个关键词再搜（拼音/英文/片段）", 254, 14, MUTED);
+            self.draw_centered("没有找到小说", 220, 20, self.theme.ink565());
+            self.draw_centered("换个关键词再搜（拼音/英文/片段）", 254, 14, self.theme.muted565());
         }
         for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
             let Some(hit) = hits.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
@@ -1078,14 +1088,14 @@ impl Display {
                 row.y,
                 row.w,
                 row.h,
-                if in_shelf { HIGHLIGHT } else { SURFACE },
+                if in_shelf { self.theme.highlight565() } else { self.theme.surface565() },
             );
             self.framebuffer.stroke_rect(
                 i32::from(row.x),
                 i32::from(row.y),
                 i32::from(row.w),
                 i32::from(row.h),
-                BORDER,
+                self.theme.border565(),
             );
             let title = if hit.title.is_empty() {
                 "（无书名）"
@@ -1099,7 +1109,7 @@ impl Display {
                 i32::from(row.x) + 14,
                 i32::from(row.y) + 27,
                 17,
-                INK,
+                self.theme.ink565(),
             );
             let words = hit
                 .word_count
@@ -1123,7 +1133,7 @@ impl Display {
                 i32::from(row.x) + 14,
                 i32::from(row.y) + 52,
                 13,
-                MUTED,
+                self.theme.muted565(),
             );
         }
         self.draw_button(crate::ui::library_page_button_rect(0), "上一页", false);
@@ -1134,13 +1144,13 @@ impl Display {
     /// 重试/返回书架两键。阻塞执行期间靠回调反复调用
     /// 本方法刷屏；完成/失败后停在本屏等点按。
     pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("一键更新");
         let banner = crate::ui::update_banner_rect();
         let (bg, fg) = if failed {
-            (INK, SURFACE)
+            (self.theme.ink565(), self.theme.on_accent565())
         } else {
-            (ACCENT, SURFACE)
+            (self.theme.accent565(), self.theme.on_accent565())
         };
         self.framebuffer
             .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
@@ -1149,7 +1159,7 @@ impl Display {
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
-            BORDER,
+            self.theme.border565(),
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
         self.draw_centered(&headline, i32::from(banner.y) + 48, 24, fg);
@@ -1158,8 +1168,8 @@ impl Display {
         for (i, line) in lines.iter().take(2).enumerate() {
             self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, fg);
         }
-        self.draw_centered("更新后自动断开 Wi-Fi 省电", 210, 13, MUTED);
-        self.draw_centered("失败保留已下载章节，可重试续跑", 236, 13, MUTED);
+        self.draw_centered("更新后自动断开 Wi-Fi 省电", 210, 13, self.theme.muted565());
+        self.draw_centered("失败保留已下载章节，可重试续跑", 236, 13, self.theme.muted565());
         self.draw_button(crate::ui::update_button_rect(0), "重试更新", failed);
         self.draw_button(crate::ui::update_button_rect(1), "返回书架", false);
     }
@@ -1167,23 +1177,23 @@ impl Display {
     /// 通用阻塞进度屏（连 Wi-Fi/搜索中）：大横幅标题+
     /// 细节，阻塞期间回调刷屏，无按钮（不可取消）。
     pub fn render_progress(&mut self, headline: &str, detail: &str) {
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("请稍候");
         let banner = crate::ui::update_banner_rect();
         self.framebuffer
-            .fill_rect(banner.x, banner.y, banner.w, banner.h, ACCENT);
+            .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.accent565());
         self.framebuffer.stroke_rect(
             i32::from(banner.x),
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
-            BORDER,
+            self.theme.border565(),
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
-        self.draw_centered(&headline, i32::from(banner.y) + 48, 24, SURFACE);
+        self.draw_centered(&headline, i32::from(banner.y) + 48, 24, self.theme.on_accent565());
         let lines = self.wrap_text(detail, 15, i32::from(banner.w) - 28);
         for (i, line) in lines.iter().take(2).enumerate() {
-            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, SURFACE);
+            self.draw_centered(line, i32::from(banner.y) + 82 + i as i32 * 24, 15, self.theme.on_accent565());
         }
     }
 
@@ -1217,18 +1227,18 @@ impl Display {
         error: Option<&str>,
     ) {
         use reader_core::keyboard::{KeyKind, ShiftState};
-        self.framebuffer.fill(PAPER);
+        self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("搜索小说");
         // 关键词框：已上屏文本 + 拼音缓冲（强调色尾随显示）。
         let box_rect = crate::ui::search_box_rect();
         self.framebuffer
-            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, SURFACE);
+            .fill_rect(box_rect.x, box_rect.y, box_rect.w, box_rect.h, self.theme.surface565());
         self.framebuffer.stroke_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
             i32::from(box_rect.w),
             i32::from(box_rect.h),
-            BORDER,
+            self.theme.border565(),
         );
         let baseline = i32::from(box_rect.y) + 37;
         if input.is_empty() && ime.is_empty() {
@@ -1238,7 +1248,7 @@ impl Display {
                 i32::from(box_rect.x) + 12,
                 baseline,
                 16,
-                MUTED,
+                self.theme.muted565(),
             );
         } else {
             let shown = self.tail_text(input.text(), 19, i32::from(box_rect.w) - 24);
@@ -1248,7 +1258,7 @@ impl Display {
                 i32::from(box_rect.x) + 12,
                 baseline,
                 19,
-                INK,
+                self.theme.ink565(),
             );
             if !ime.is_empty() {
                 self.fonts.draw_text(
@@ -1257,7 +1267,7 @@ impl Display {
                     end_x + 4,
                     baseline,
                     19,
-                    ACCENT,
+                    self.theme.accent565(),
                 );
             }
         }
@@ -1266,18 +1276,18 @@ impl Display {
         // 候选栏：上页 / 候选大键 / 下页；无缓冲时显示用法。
         let bar = crate::ui::search_candidate_bar_rect();
         self.framebuffer
-            .fill_rect(bar.x, bar.y, bar.w, bar.h, NAV_BG);
+            .fill_rect(bar.x, bar.y, bar.w, bar.h, self.theme.nav_bg565());
         self.framebuffer.stroke_rect(
             i32::from(bar.x),
             i32::from(bar.y),
             i32::from(bar.w),
             i32::from(bar.h),
-            BORDER,
+            self.theme.border565(),
         );
         if ime.is_empty() {
             let hint = error.unwrap_or("打拼音点字上屏 · 英文点右上「英文上屏」");
             let hint = self.truncate(hint, 14, i32::from(bar.w) - 24);
-            self.draw_centered(&hint, i32::from(bar.y) + 25, 14, MUTED);
+            self.draw_centered(&hint, i32::from(bar.y) + 25, 14, self.theme.muted565());
         } else {
             for (index, label) in ["上页", "下页"].iter().enumerate() {
                 let rect = crate::ui::search_candidate_page_rect(index);
@@ -1287,15 +1297,15 @@ impl Display {
                     ime.has_next_page()
                 };
                 self.framebuffer
-                    .fill_rect(rect.x, rect.y, rect.w, rect.h, SURFACE);
+                    .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
                 self.framebuffer.stroke_rect(
                     i32::from(rect.x),
                     i32::from(rect.y),
                     i32::from(rect.w),
                     i32::from(rect.h),
-                    BORDER,
+                    self.theme.border565(),
                 );
-                let color = if enabled { INK } else { MUTED };
+                let color = if enabled { self.theme.ink565() } else { self.theme.muted565() };
                 // 候选栏压矮到 38px 后两字横排（15px×2 放得下 40px 宽）。
                 let tw = self.fonts.text_width(label, 15);
                 self.fonts.draw_text(
@@ -1308,18 +1318,18 @@ impl Display {
                 );
             }
             if ime.candidates().is_empty() {
-                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 25, 14, ACCENT);
+                self.draw_centered("无候选，退格修改拼音", i32::from(bar.y) + 25, 14, self.theme.accent565());
             }
             for (index, candidate) in ime.candidates().iter().enumerate() {
                 let rect = crate::ui::search_candidate_rect(index);
                 self.framebuffer
-                    .fill_rect(rect.x, rect.y, rect.w, rect.h, SURFACE);
+                    .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
                 self.framebuffer.stroke_rect(
                     i32::from(rect.x),
                     i32::from(rect.y),
                     i32::from(rect.w),
                     i32::from(rect.h),
-                    BORDER,
+                    self.theme.border565(),
                 );
                 let s = candidate.ch.to_string();
                 let tw = self.fonts.text_width(&s, 24);
@@ -1329,7 +1339,7 @@ impl Display {
                     i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
                     i32::from(rect.y) + 29,
                     24,
-                    INK,
+                    self.theme.ink565(),
                 );
             }
         }
@@ -1337,10 +1347,10 @@ impl Display {
         // 英文键盘（半屏约束，键高 36px）。
         for key in input.layout(crate::ui::search_keyboard_area()) {
             let (bg, fg, border) = match key.kind {
-                KeyKind::Normal => (SURFACE, INK, BORDER),
-                KeyKind::Function => (NAV_BG, INK, BORDER),
-                KeyKind::ActiveFunction => (HIGHLIGHT, ACCENT, ACCENT),
-                KeyKind::Confirm => (ACCENT, SURFACE, ACCENT),
+                KeyKind::Normal => (self.theme.surface565(), self.theme.ink565(), self.theme.border565()),
+                KeyKind::Function => (self.theme.nav_bg565(), self.theme.ink565(), self.theme.border565()),
+                KeyKind::ActiveFunction => (self.theme.highlight565(), self.theme.accent565(), self.theme.accent565()),
+                KeyKind::Confirm => (self.theme.accent565(), self.theme.on_accent565(), self.theme.accent565()),
             };
             // 确认键在搜索屏就是「搜索」。
             let label = if key.key == reader_core::keyboard::TextKey::Confirm {
@@ -1380,14 +1390,14 @@ impl Display {
                         key.rect.y + 4,
                         6,
                         6,
-                        ACCENT,
+                        self.theme.accent565(),
                     ),
                     ShiftState::Locked => self.framebuffer.fill_rect(
                         key.rect.x + 6,
                         key.rect.bottom() - 6,
                         key.rect.w - 12,
                         3,
-                        ACCENT,
+                        self.theme.accent565(),
                     ),
                     ShiftState::Off => {}
                 }
@@ -1399,7 +1409,7 @@ impl Display {
 
     fn draw_top_bar(&mut self, title: &str) {
         self.fonts
-            .draw_text(&mut self.framebuffer, title, 8, 20, 13, INK);
+            .draw_text(&mut self.framebuffer, title, 8, 20, 13, self.theme.ink565());
         let status = "电量 --%";
         let w = self.fonts.text_width(status, 12);
         self.fonts.draw_text(
@@ -1408,10 +1418,10 @@ impl Display {
             i32::from(board::LCD_WIDTH) - 8 - w,
             20,
             12,
-            MUTED,
+            self.theme.muted565(),
         );
         self.framebuffer
-            .fill_rect(0, 29, board::LCD_WIDTH, 1, BORDER);
+            .fill_rect(0, 29, board::LCD_WIDTH, 1, self.theme.border565());
     }
 
     fn draw_centered(&mut self, text: &str, baseline: i32, px: u8, color: u16) {
@@ -1428,9 +1438,9 @@ impl Display {
 
     fn draw_button(&mut self, rect: reader_core::Rect, label: &str, primary: bool) {
         let (bg, fg) = if primary {
-            (ACCENT, SURFACE)
+            (self.theme.accent565(), self.theme.on_accent565())
         } else {
-            (SURFACE, INK)
+            (self.theme.surface565(), self.theme.ink565())
         };
         self.framebuffer
             .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
@@ -1439,7 +1449,7 @@ impl Display {
             i32::from(rect.y),
             i32::from(rect.w),
             i32::from(rect.h),
-            if primary { ACCENT } else { BORDER },
+            if primary { self.theme.accent565() } else { self.theme.border565() },
         );
         let tw = self.fonts.text_width(label, 16);
         self.fonts.draw_text(
@@ -1457,7 +1467,7 @@ impl Display {
         let total_w = 4 * 5 + 3 * 2;
         let mut x = right_x - total_w;
         for (i, h) in heights.iter().enumerate() {
-            let color = if (i as u8) < bars { INK } else { BORDER };
+            let color = if (i as u8) < bars { self.theme.ink565() } else { self.theme.border565() };
             self.framebuffer
                 .fill_rect(x as u16, (center_y + 9 - h) as u16, 5, *h as u16, color);
             x += 7;
