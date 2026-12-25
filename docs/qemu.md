@@ -102,7 +102,7 @@ SDL_VIDEODRIVER=dummy qemu-system-xtensa -machine esp32s3 -m 8M \
 | 部件 | QEMU 做法 | 原因 |
 |---|---|---|
 | 显示 | `espressif/esp_lcd_qemu_rgb` 1.0.2 虚拟 RGB 面板 320×480 RGB565；flush 拷进组件专用帧缓冲再 refresh | GP-SPI 无模型；PSRAM 帧缓冲指针设备模型读不到（实测全黑），必须用专用帧缓冲 |
-| 触摸 | 串口注入合成点按（`n`/`p`/`m`/`t x y`/`help`），喂 main 现有分发 | I2C/INT 无模型；ESP-IDF 默认 stdin 不接 UART 驱动，stub 里装 UART0 驱动并切 VFS stdin |
+| 触摸 | 串口注入合成点按（`n`/`p`/`m`/`t x y`/`help`），喂 main 现有分发；注入是离散点按队列、无「按住」状态，main 的等抬起轮询在 qemu feature 下跳过，排队点按逐个处理不丢 | I2C/INT 无模型；ESP-IDF 默认 stdin 不接 UART 驱动，stub 里装 UART0 驱动并切 VFS stdin |
 | 背光 | 空操作记百分比 | LEDC 在 esp32s3 machine 无模型 |
 | SD 卡 | 跳过挂载，书架与章节走 mock 注入（注明 mock、未落盘） | SDMMC 新版刚加、成熟度未验证；冒烟不依赖它 |
 | Wi-Fi | 不构造 WifiService，Wi-Fi 屏渲染走 None 分支 | 无射频模型 |
