@@ -98,6 +98,14 @@ SDL_VIDEODRIVER=dummy qemu-system-xtensa -machine esp32s3 -m 8M \
   -serial stdio -display sdl -nic none
 ```
 
+验收模式也可叠加模拟：`--features acceptance,qemu` 构建 +
+同一合并镜像流程，驱动脚本 `firmware/tools/qemu_acceptance.py`
+（串口菜单/help/status、n/p/m/t 注入模拟 INT 边沿计数、
+背光循环、light/deep stub、逐步截图；环境变量同冒烟脚本，
+`QEMU_FLASH` 默认 `/tmp/fanqie-qemu-acceptance-flash.bin`）。
+ADC/睡眠/INT 数值全是 stub，只验菜单与计数逻辑，硬件验收
+口径见 [acceptance.md](acceptance.md)。
+
 ## stub 清单（`--features qemu`）
 
 | 部件 | QEMU 做法 | 原因 |

@@ -35,6 +35,8 @@ source ~/export-esp.sh
 
 # 3. 构建（在 firmware/ 目录下）
 cargo build --release
+# 硬件验收版：cargo build --release --features acceptance（docs/acceptance.md）
+# QEMU 模拟版：cargo build --release --features qemu（docs/qemu.md，勿烧真机）
 
 # 4. 烧录 + 串口监视（.cargo/config.toml 已配 runner 与分区表）
 cargo run --release
@@ -68,6 +70,8 @@ firmware/
 ├── bindings.h            # AXS15231B 组件 bindings 入口
 └── src/
     ├── main.rs           # 启动流程 + 事件循环占位
+    ├── acceptance.rs     # 硬件验收模式（--features acceptance，docs/acceptance.md）
+    ├── qemu.rs           # QEMU 冒烟 stub（--features qemu，docs/qemu.md）
     ├── board.rs          # 板级引脚常量与 strapping 注意事项
     ├── display.rs        # AXS15231B QSPI 整帧刷新、PSRAM 帧缓冲
     ├── touch.rs          # I2C 0x3B 轮询 + GPIO3 INT 下降沿
