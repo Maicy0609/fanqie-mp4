@@ -46,6 +46,8 @@
 //! - [`wifi`] — Wi-Fi connection flow （手动扫描、扫完关射频、
 //!   选 SSID、输密码、连接中/成功/失败重试） as pure logic that
 //!   emits actions for the firmware radio layer.
+//! - [`redraw`] — 非阅读屏重绘签名门控（内容签名不变跳过
+//!   整屏重绘，静态屏零 fill/diff/flush 省电）。
 //! - [`reading`] — local-chapter reading session: title/body
 //!   split, pagination, page turns crossing chapter boundaries
 //!   (the caller loads chapter text; this crate does no I/O),
@@ -89,6 +91,7 @@ pub mod num_input;
 pub mod pin;
 pub mod pinyin;
 pub mod reading;
+pub mod redraw;
 pub mod settings;
 pub mod shelf;
 pub mod state;
@@ -126,6 +129,7 @@ pub use reading::{
     reading_layout, reading_layout_for_tier, split_chapter_text, DownloadChoice, DownloadPrompt,
     PageTurn, ReadingSession, Resume, READING_FOOTER_BASELINE_PX, READING_LAST_BASELINE_MAX_PX,
 };
+pub use redraw::{FrameSignature, RedrawGate, SignatureBuilder};
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
     FontSize, Settings, WakeTarget, FONT_SIZE_TIERS_PX,

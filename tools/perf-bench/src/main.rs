@@ -148,11 +148,13 @@ fn main() {
 
     // 字库 parse（7552 索引校验）：旧 pick() 每次画字/测宽重跑，
     // 现 load 时解析一次缓存，此项即每帧省下的量级（×调用次数）。
-    let blob = std::fs::read("firmware/assets/font16-1bpp.bin")
-        .expect("run from repo root");
-    bench("BitmapFont::parse 兜底字库", 2_000, || {
-        reader_core::BitmapFont::parse(&blob).expect("font parse")
-    }, |f| f.glyph_count() as u64);
+    let blob = std::fs::read("firmware/assets/font16-1bpp.bin").expect("run from repo root");
+    bench(
+        "BitmapFont::parse 兜底字库",
+        2_000,
+        || reader_core::BitmapFont::parse(&blob).expect("font parse"),
+        |f| f.glyph_count() as u64,
+    );
 
     let (body, ids) = batch_json();
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -166,4 +168,169 @@ fn main() {
         },
         |r| r.iter().map(|c| c.paragraphs.len() as u64).sum(),
     );
+    redraw_gate_bench();
+}
+
+/// 非阅读屏 500ms 周期重绘：签名门控前后对比（60 秒静态屏）。
+///
+/// 模型口径（与固件一致）：每 500ms 一拍，60 秒 = 120 拍。
+/// - 优化前：每拍无条件整帧 fill（307,200B 写）+ 新板脏区
+///   diff（读 prev+curr 共 614,400B）+ flush（旧板整帧
+///   QSPI 推 307,200B；新板 diff 为空不推）。
+/// - 优化后：每拍只算内容签名问门控；静态屏首帧画、其余
+///   119 拍跳过（零 fill/diff/flush）。
+///
+/// 文字绘制成本两边都没建模（优化后同样省掉），故 CPU
+/// 节省是低估。host 帧缓冲在 RAM、真机在 PSRAM，fill/diff
+/// 真机相对更贵；QSPI 传输时间 host 无对应物，只报字节量。
+fn redraw_gate_bench() {
+    use reader_core::{RedrawGate, SignatureBuilder};
+    const W: usize = 320;
+    const H: usize = 480;
+    const FRAME_BYTES: u64 = (W * H * 2) as u64;
+    const TICKS: u64 = 120; // 60 秒 × 2 拍/秒
+
+    // 代表性静态帧：背景 + 若干色块（模拟主屏/书架版式）。
+    let mut frame = vec![0xF7BEu16; W * H];
+    for (x0, y0, w, h, color) in [
+        (16, 96, 136, 120, 0xFFFFu16),
+        (168, 96, 136, 120, 0xFFFF),
+        (16, 232, 136, 120, 0xFFFF),
+        (168, 232, 136, 120, 0xFFFF),
+        (0, 29, 320, 1, 0xC618),
+    ] {
+        for y in y0..y0 + h {
+            frame[y * W + x0..y * W + x0 + w].fill(color);
+        }
+    }
+    let prev = frame.clone();
+
+    // 代表性签名：书架屏（公共项 + 可见 6 本书字段），
+    // 与固件 screen_signature 的 Shelf 分支同构成。
+    let book_ids: Vec<String> = (0..6).map(|i| format!("71430386919449590{i:02}")).collect();
+    let shelf_signature = || {
+        let mut sig = SignatureBuilder::new();
+        sig.write_bool(false);
+        sig.write_opt_u64(Some(87));
+        sig.write_usize(2);
+        for has in [true, true, false] {
+            sig.write_bool(has);
+        }
+        sig.tag("shelf");
+        sig.write_usize(23);
+        sig.write_usize(0);
+        sig.write_opt_str(None);
+        for book_id in &book_ids {
+            sig.write_str(book_id);
+            sig.write_str("一本名字不算短的小说标题示例");
+            sig.write_opt_str(Some("作者名字"));
+            sig.write_u64(128);
+            sig.write_opt_u64(Some(1024));
+        }
+        sig.finish()
+    };
+
+    // Wi-Fi 列表签名（20 个网络全喂，签名成本上界代表）。
+    let mut flow = reader_core::WifiFlow::new(30, None);
+    flow.start_scan();
+    flow.on_scan_results(
+        (0..20)
+            .map(|i| reader_core::WifiNetwork {
+                ssid: format!("HomeWiFi-{i}"),
+                rssi_dbm: -40 - i as i16,
+                security: reader_core::WifiSecurity::Wpa2,
+                channel: 6,
+            })
+            .collect(),
+    );
+    let wifi_signature = || {
+        let mut sig = SignatureBuilder::new();
+        sig.write_bool(false);
+        sig.write_opt_u64(Some(87));
+        sig.tag("wifi");
+        sig.write_wifi_flow_visible(&flow);
+        sig.finish()
+    };
+
+    bench("签名 书架屏(6本可见行)", 20_000, shelf_signature, |_| 1);
+    bench("签名 Wi-Fi屏(20网络)", 20_000, wifi_signature, |_| 1);
+
+    // 单次整帧重绘的 fill+diff 成本（不含文字绘制/QSPI）。
+    let mut fb = frame.clone();
+    bench(
+        "整帧 fill+diff(静态帧)",
+        2_000,
+        || {
+            fb.copy_from_slice(&frame);
+            reader_core::dirty::diff_rects(&prev, &fb, W as u16, H as u16)
+        },
+        |r| u64::from(r.total_area()),
+    );
+
+    // 60 秒静态屏模拟：优化前每拍重绘 vs 优化后门控。
+    // 每轮跑完整 120 拍，7 轮取中位 CPU 时间；计数确定性。
+    let simulate = |gated: bool| -> (f64, u64, u64, u64) {
+        let mut samples = Vec::new();
+        let mut counts = (0u64, 0u64, 0u64);
+        for _ in 0..7 {
+            let mut fb = frame.clone();
+            let mut gate = RedrawGate::new();
+            let (mut redraws, mut fill_bytes, mut diff_bytes) = (0u64, 0u64, 0u64);
+            let start = Instant::now();
+            for _tick in 0..TICKS {
+                let signature = gated.then(shelf_signature);
+                if let Some(signature) = signature {
+                    if !gate.should_draw(signature) {
+                        continue;
+                    }
+                }
+                fb.copy_from_slice(&frame);
+                fill_bytes += FRAME_BYTES;
+                let tracker = reader_core::dirty::diff_rects(&prev, &fb, W as u16, H as u16);
+                diff_bytes += FRAME_BYTES * 2;
+                black_box(tracker.total_area());
+                redraws += 1;
+                if let Some(signature) = signature {
+                    gate.mark_drawn(signature);
+                }
+            }
+            samples.push(start.elapsed().as_nanos() as f64 / 1000.0);
+            counts = (redraws, fill_bytes, diff_bytes);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], counts.0, counts.1, counts.2)
+    };
+    let (before_us, before_redraws, before_fill, before_diff) = simulate(false);
+    let (after_us, after_redraws, after_fill, after_diff) = simulate(true);
+    println!("静态屏 60 秒（120 拍）host 模拟:");
+    println!(
+        "  优化前: 重绘 {before_redraws} 次, fill 写 {before_fill} B, diff 读 {before_diff} B,          旧板 QSPI 推 {} B, CPU {before_us:.0} µs",
+        before_redraws * FRAME_BYTES
+    );
+    println!(
+        "  优化后: 重绘 {after_redraws} 次, fill 写 {after_fill} B, diff 读 {after_diff} B,          旧板 QSPI 推 {} B, CPU {after_us:.0} µs",
+        after_redraws * FRAME_BYTES
+    );
+
+    // 动态屏对照：锁屏冷却 60 秒倒计时，签名按整秒变，
+    // 120 拍里应重绘 60 次（每秒一次），不多不少。
+    let mut gate = RedrawGate::new();
+    let mut redraws = 0u64;
+    for tick in 0..TICKS {
+        let remaining_secs = 60 - tick / 2;
+        let mut sig = SignatureBuilder::new();
+        sig.tag("lock");
+        sig.write_usize(0);
+        sig.write_opt_str(Some("密码错误，请重试"));
+        sig.write_opt_u64(Some(remaining_secs));
+        let signature = sig.finish();
+        if gate.should_draw(signature) {
+            redraws += 1;
+            gate.mark_drawn(signature);
+        }
+    }
+    println!("锁屏冷却 60 秒（120 拍）: 重绘 {redraws} 次（预期 60，每秒一次）");
+    assert_eq!(redraws, 60);
+    assert_eq!(after_redraws, 1);
+    assert_eq!(before_redraws, TICKS);
 }
