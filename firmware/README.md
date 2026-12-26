@@ -60,6 +60,7 @@ source ~/export-esp.sh
 cargo build --release --locked
 # 硬件验收版：cargo build --release --locked --features acceptance（docs/acceptance.md）
 # QEMU 模拟版：cargo build --release --locked --features qemu（docs/qemu.md，勿烧真机）
+# 新板 ST77922 版：cargo build --release --locked --features board-jc4832（docs/st77922-port.md；init 表未填前预期点不亮）
 
 # 4. 烧录 + 串口监视（.cargo/config.toml 已配 runner 与分区表）
 cargo run --release

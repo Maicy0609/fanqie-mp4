@@ -1,4 +1,12 @@
-//! 触摸：AXS15231B 内置 TP，I2C 0x3B 轮询 + GPIO3 INT（方案书 §4/§5.3）。
+//! 触摸：驱动 IC 内置 TP，I2C 轮询 + INT 下降沿计数。
+//! 默认旧板 AXS15231B（0x3B/GPIO3，方案书 §4/§5.3）；
+//! feature `board-jc4832` 新板 ST77922 内置触摸
+//! （0x55/GPIO47，docs/st77922-port.md §4）：乐鑫无
+//! ST77922 触摸组件，本模块自写 I2C master 驱动——
+//! RST GPIO48 脉冲（低 20ms→高→等 250ms）、16 位大端
+//! 寄存器地址 repeated-start 读、0x0014 报告块整块读、
+//! 坐标 320×480 与显示 1:1 只 clamp 不交换/镜像。
+//! INT 分工两板同：只作边沿信号，「有触摸」以 I2C 为准。
 //!
 //! - 坐标走官方组件的 esp_lcd_touch 接口轮询读取
 //!   （esp_lcd_touch_read_data + get_data），寄存器协议不自己猜；
@@ -48,8 +56,15 @@ pub struct TouchPoint {
 
 pub struct Touch<'d> {
     bus: sys::i2c_master_bus_handle_t,
+    #[cfg(not(feature = "board-jc4832"))]
     io: sys::esp_lcd_panel_io_handle_t,
+    #[cfg(not(feature = "board-jc4832"))]
     tp: sys::esp_lcd_touch_handle_t,
+    /// ST77922 触摸 I2C 设备句柄（0x55）与报告点数上限。
+    #[cfg(feature = "board-jc4832")]
+    dev: sys::i2c_master_dev_handle_t,
+    #[cfg(feature = "board-jc4832")]
+    max_touches: u8,
     /// INT 引脚驱动，持有它中断才有效。引脚类型由调用方传入
     /// （peripherals.pins.gpio3），用 AnyInputPin 擦除具体类型。
     /// esp-idf-hal 0.48 的 PinDriver 只有生命周期 + MODE 两个
@@ -112,35 +127,80 @@ impl<'d> Touch<'d> {
             let mut bus: sys::i2c_master_bus_handle_t = ptr::null_mut();
             check(sys::i2c_new_master_bus(&bus_config, &mut bus))?;
 
-            // --- Panel IO（等价 ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX
-            //     展开，已对表组件头，见模块头）---
-            // lcd_param_bits 宏未设、保持 zeroed 的 0，不要顺手填 8。
-            let mut io_config: sys::esp_lcd_panel_io_i2c_config_t = core::mem::zeroed();
-            io_config.dev_addr = board::TOUCH_I2C_ADDR as u32;
-            io_config.control_phase_bytes = 1;
-            io_config.dc_bit_offset = 0;
-            io_config.lcd_cmd_bits = 8;
-            io_config.scl_speed_hz = I2C_FREQ_HZ;
-            io_config.flags.set_disable_control_phase(1);
+            #[cfg(not(feature = "board-jc4832"))]
+            let (io, tp) = {
+                // --- Panel IO（等价 ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG_EX
+                //     展开，已对表组件头，见模块头）---
+                // lcd_param_bits 宏未设、保持 zeroed 的 0，不要顺手填 8。
+                let mut io_config: sys::esp_lcd_panel_io_i2c_config_t = core::mem::zeroed();
+                io_config.dev_addr = board::TOUCH_I2C_ADDR as u32;
+                io_config.control_phase_bytes = 1;
+                io_config.dc_bit_offset = 0;
+                io_config.lcd_cmd_bits = 8;
+                io_config.scl_speed_hz = I2C_FREQ_HZ;
+                io_config.flags.set_disable_control_phase(1);
 
-            let mut io: sys::esp_lcd_panel_io_handle_t = ptr::null_mut();
-            // esp_lcd_new_panel_io_i2c 在 C 里是 _Generic 宏（按 bus
-            // 类型分发 v1/v2），bindgen 生成不了；新版 I2C master
-            // bus handle 对应 _v2，legacy port 号才用 _v1。
-            check(sys::esp_lcd_new_panel_io_i2c_v2(bus, &io_config, &mut io))?;
+                let mut io: sys::esp_lcd_panel_io_handle_t = ptr::null_mut();
+                // esp_lcd_new_panel_io_i2c 在 C 里是 _Generic 宏（按 bus
+                // 类型分发 v1/v2），bindgen 生成不了；新版 I2C master
+                // bus handle 对应 _v2，legacy port 号才用 _v1。
+                check(sys::esp_lcd_new_panel_io_i2c_v2(bus, &io_config, &mut io))?;
 
-            // --- Touch 驱动：INT/RST 都不交给驱动（见模块头）---
-            let mut tp_config: sys::esp_lcd_touch_config_t = core::mem::zeroed();
-            tp_config.x_max = board::LCD_WIDTH;
-            tp_config.y_max = board::LCD_HEIGHT;
-            tp_config.rst_gpio_num = -1; // RST 与 EN 同网
-            tp_config.int_gpio_num = -1; // INT 由本模块/power 独占
-                                         // levels/flags 全 0：reset 低有效、interrupt 低有效、
-                                         // 不 swap/mirror。180° 软件旋转时同步改 mirror 并变换坐标。
-            let mut tp: sys::esp_lcd_touch_handle_t = ptr::null_mut();
-            check(sys::esp_lcd_touch_new_i2c_axs15231b(
-                io, &tp_config, &mut tp,
-            ))?;
+                // --- Touch 驱动：INT/RST 都不交给驱动（见模块头）---
+                let mut tp_config: sys::esp_lcd_touch_config_t = core::mem::zeroed();
+                tp_config.x_max = board::LCD_WIDTH;
+                tp_config.y_max = board::LCD_HEIGHT;
+                tp_config.rst_gpio_num = -1; // RST 与 EN 同网
+                tp_config.int_gpio_num = -1; // INT 由本模块/power 独占
+                                             // levels/flags 全 0：reset 低有效、interrupt 低有效、
+                                             // 不 swap/mirror。180° 软件旋转时同步改 mirror 并变换坐标。
+                let mut tp: sys::esp_lcd_touch_handle_t = ptr::null_mut();
+                check(sys::esp_lcd_touch_new_i2c_axs15231b(
+                    io, &tp_config, &mut tp,
+                ))?;
+                (io, tp)
+            };
+
+            #[cfg(feature = "board-jc4832")]
+            let (dev, max_touches) = {
+                // --- ST77922 内置触摸：先脉冲 RST 再探活 ---
+                // RST 悬空时触摸时好时坏，必须主动驱动
+                // （低约 20ms→高→等 200~300ms，实机口径）。
+                if board::TOUCH_RST >= 0 {
+                    check(sys::gpio_set_direction(
+                        board::TOUCH_RST,
+                        sys::gpio_mode_t_GPIO_MODE_OUTPUT,
+                    ))?;
+                    check(sys::gpio_set_level(board::TOUCH_RST, 0))?;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    check(sys::gpio_set_level(board::TOUCH_RST, 1))?;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let mut dev_config: sys::i2c_device_config_t = core::mem::zeroed();
+                dev_config.dev_addr_length = sys::i2c_addr_bit_len_t_I2C_ADDR_BIT_LEN_7;
+                dev_config.device_address = board::TOUCH_I2C_ADDR as u16;
+                dev_config.scl_speed_hz = I2C_FREQ_HZ;
+                let mut dev: sys::i2c_master_dev_handle_t = ptr::null_mut();
+                check(sys::i2c_master_bus_add_device(bus, &dev_config, &mut dev))?;
+                // 探活：固件版本 + 能力（maxX/maxY/maxTouches）。
+                // 读不到多半是板子身份不对（扫到 0x3B 是旧板系）
+                // 或 RST 时序问题，报错降级不要假装触摸可用。
+                let mut fw = [0u8; 1];
+                read_reg(dev, 0x0000, &mut fw)?;
+                let mut caps = [0u8; 5];
+                read_reg(dev, 0x0005, &mut caps)?;
+                let max_x = u16::from_be_bytes([caps[0], caps[1]]);
+                let max_y = u16::from_be_bytes([caps[2], caps[3]]);
+                let max_touches = caps[4].clamp(1, 5);
+                log::info!(
+                    "touch: ST77922 fw={} max={}x{} points={}",
+                    fw[0],
+                    max_x,
+                    max_y,
+                    max_touches
+                );
+                (dev, max_touches)
+            };
 
             log::info!(
                 "touch: I2C addr {:#04x} SDA={} SCL={} {}kHz, INT GPIO{} neg-edge",
@@ -152,8 +212,14 @@ impl<'d> Touch<'d> {
             );
             Ok(Self {
                 bus,
+                #[cfg(not(feature = "board-jc4832"))]
                 io,
+                #[cfg(not(feature = "board-jc4832"))]
                 tp,
+                #[cfg(feature = "board-jc4832")]
+                dev,
+                #[cfg(feature = "board-jc4832")]
+                max_touches,
                 _int_pin: pin,
                 last_seen_edges: INT_EDGE_COUNT.load(Ordering::Relaxed),
             })
@@ -176,6 +242,7 @@ impl<'d> Touch<'d> {
     /// 轮询读一个触摸点。无触摸返回 Ok(None)。
     /// 分支 B（INT 不可用）时事件循环按 200ms 间隔调这个。
     pub fn poll(&mut self) -> Result<Option<TouchPoint>> {
+        #[cfg(not(feature = "board-jc4832"))]
         unsafe {
             check(sys::esp_lcd_touch_read_data(self.tp))?;
             let mut points: [sys::esp_lcd_touch_point_data_t; 1] = core::mem::zeroed();
@@ -196,6 +263,33 @@ impl<'d> Touch<'d> {
                 }))
             }
         }
+        #[cfg(feature = "board-jc4832")]
+        unsafe {
+            // 状态寄存器 bit3=有坐标；无坐标不读报告块。
+            let mut info = [0u8; 1];
+            read_reg(self.dev, 0x0010, &mut info)?;
+            if info[0] & 0x08 == 0 {
+                return Ok(None);
+            }
+            // 报告块必须整块一次读完（部分读留旧点）：
+            // 每点 8B [valid:1|rsvd:1|xh:6] xl yh yl area
+            // intensity rsvd rsvd，坐标与显示 1:1 只 clamp。
+            let mut report = [0u8; 40];
+            let len = self.max_touches as usize * 8;
+            read_reg(self.dev, 0x0014, &mut report[..len])?;
+            for chunk in report[..len].chunks_exact(8) {
+                if chunk[0] & 0x80 != 0 {
+                    let x = ((chunk[0] as u16 & 0x3F) << 8) | chunk[1] as u16;
+                    let y = ((chunk[2] as u16) << 8) | chunk[3] as u16;
+                    return Ok(Some(TouchPoint {
+                        x: x.min(board::LCD_WIDTH - 1),
+                        y: y.min(board::LCD_HEIGHT - 1),
+                        strength: chunk[5] as u16,
+                    }));
+                }
+            }
+            Ok(None)
+        }
     }
 
     /// INT 当前电平是否为高（入睡前检查：低电平会立即唤醒，
@@ -210,9 +304,32 @@ impl<'d> Touch<'d> {
 impl Drop for Touch<'_> {
     fn drop(&mut self) {
         unsafe {
-            let _ = sys::esp_lcd_touch_del(self.tp);
-            let _ = sys::esp_lcd_panel_io_del(self.io);
+            #[cfg(not(feature = "board-jc4832"))]
+            {
+                let _ = sys::esp_lcd_touch_del(self.tp);
+                let _ = sys::esp_lcd_panel_io_del(self.io);
+            }
+            #[cfg(feature = "board-jc4832")]
+            {
+                let _ = sys::i2c_master_bus_rm_device(self.dev);
+            }
             let _ = sys::i2c_del_master_bus(self.bus);
         }
     }
+}
+
+/// ST77922 触摸读寄存器：16 位大端地址 + repeated-start 读
+/// （i2c_master_transmit_receive 即此语义）。8 位地址读会
+/// 误返 info 块，不要用。
+#[cfg(feature = "board-jc4832")]
+unsafe fn read_reg(dev: sys::i2c_master_dev_handle_t, reg: u16, buf: &mut [u8]) -> Result<()> {
+    let addr = reg.to_be_bytes();
+    check(sys::i2c_master_transmit_receive(
+        dev,
+        addr.as_ptr(),
+        addr.len(),
+        buf.as_mut_ptr(),
+        buf.len(),
+        100,
+    ))
 }

@@ -35,6 +35,11 @@ qemu = []
 # stub、绝不能烧真机）；acceptance 单独 = 真机验收。默认
 # 关闭，验收完刷回不带本 feature 的正常固件。
 acceptance = []
+# 板级切换：JC4832W535 类 3.5 寸板（强推断 ES3C35P 同款，
+# ST77922 QSPI 显示 + 内置触摸 I2C，docs/st77922-port.md）。
+# 默认关 = 旧板 JC3248W535C/AXS15231B。引脚见 board.rs 与
+# docs/board-jc4832w535-pins.md，到货丝印+I2C 扫描复核。
+board-jc4832 = []
 
 [profile.release]
 opt-level = "s"
@@ -96,6 +101,14 @@ bindings_header = "bindings.h"
 # QEMU 虚拟 RGB 面板驱动（docs/qemu.md）。extra_components 不能按
 # cargo feature 条件声明，所以组件常驻 IDF 构建；真机固件不调用它，
 # 链接器会 GC 掉未引用代码。bindings 同走 bindings.h 守卫宏。
+# 官方 ST77922 LCD 组件（board-jc4832 显示路径，docs/st77922-port.md）。
+# extra_components 不能按 cargo feature 条件声明，组件常驻 IDF 构建；
+# 旧板/QEMU 固件不调用它，链接器 GC 未引用代码。bindings 同走
+# bindings.h 守卫宏，不设 bindings_module（理由同上）。
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_lcd_st77922", version = "2.1.1" }
+bindings_header = "bindings.h"
+
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_lcd_qemu_rgb", version = "1.0.2" }
 bindings_header = "bindings.h"

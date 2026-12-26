@@ -4,6 +4,8 @@
 //! Everything in this crate is local, deterministic logic with no hardware
 //! and no network access:
 //!
+//! - [`dirty`] — ST77922 窗口局部刷新的脏矩形纯逻辑
+//!   （x 4 对齐/合并塌缩/前后帧 diff，docs/st77922-port.md）。
 //! - [`battery`] — 电量估计（无电量计）：充满校准后按状态
 //!   时长 × 电流参数累计放电量估算百分比，UI 标注「估」。
 //! - [`layout`] — Chinese text pagination (full/half width, kinsoku
@@ -76,6 +78,7 @@ extern crate std;
 pub mod battery;
 pub mod book;
 pub mod bookmark;
+pub mod dirty;
 pub mod encoding;
 pub mod font;
 pub mod glyph;

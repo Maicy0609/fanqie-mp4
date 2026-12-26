@@ -182,6 +182,15 @@ pub fn enter_light_sleep(branch: WakeBranch) -> Result<WakeCause> {
 /// 本函数负责：唤醒源配置（EXT1 ANY_LOW）、上拉保持、
 /// BOOT 唤醒拒绝检查。不发 Sleep In、不进 Deep Standby（见模块头）。
 pub fn enter_deep_sleep(branch: WakeBranch) -> Result<core::convert::Infallible> {
+    // EXT1 只能用 RTC GPIO(0~21)：新板 INT=47 不在范围内，
+    // deep sleep 不能靠触摸唤醒（light sleep GPIO 唤醒可以）。
+    if matches!(branch, WakeBranch::AIntWake) && board::TOUCH_INT > board::RTC_GPIO_MAX {
+        log::error!(
+            "deep sleep refused: touch INT GPIO{} is not an RTC GPIO (EXT1 unavailable)",
+            board::TOUCH_INT
+        );
+        return Err(sys::EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>());
+    }
     let mask: u64 = match branch {
         WakeBranch::AIntWake => 1u64 << board::TOUCH_INT,
         WakeBranch::BTimerPoll {

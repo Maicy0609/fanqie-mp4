@@ -166,8 +166,12 @@ pub fn run() -> ! {
     let peripherals = Peripherals::take().expect("peripherals already taken");
 
     // INT 计数先装（验收核心项），I2C 触摸失败不挡它。
+    #[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
+    let int_pin = AnyInputPin::from(peripherals.pins.gpio3);
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    let int_pin = AnyInputPin::from(peripherals.pins.gpio47);
     #[cfg(not(feature = "qemu"))]
-    let _int_pin = match install_int_counter(AnyInputPin::from(peripherals.pins.gpio3)) {
+    let _int_pin = match install_int_counter(int_pin) {
         Ok(pin) => {
             log::info!(
                 "accept: INT GPIO{} input+pullup neg-edge counter installed",

@@ -1,11 +1,29 @@
-//! 显示：AXS15231B QSPI 320×480，自绘整帧刷新（方案书 §5.1/§5.2）。
+//! 显示：320×480 QSPI 自绘刷新。默认旧板 AXS15231B 整帧条带
+//! （方案书 §5.1/§5.2）；feature `board-jc4832` 新板 ST77922
+//! 真窗口局部刷新（脏区 diff + x 4 对齐，docs/st77922-port.md）。
+//!
+//! ## ST77922（board-jc4832）要点
+//!
+//! - 乐鑫官方组件 espressif/esp_lcd_st77922 v2.1.1，QSPI
+//!   spi_mode=0（旧板 mode 3 别混）、40MHz、cmd_bits=32；
+//! - disp_on_off **正常语义**（true=开），与 AXS15231B 反转
+//!   相反，set_display_on() 按 feature 分别封装；
+//! - draw_bitmap 发 CASET/RASET 真窗口，约束 x_start/x_end
+//!   4 像素对齐；flush_full_frame() 在新板走脏区窗口推送
+//!   （reader_core::dirty），脏区 ≥60% 全屏自动整帧；
+//! - 组件默认 init 表是 532×300 面板不能用，厂家 63 条表
+//!   待提取填 BOARD_INIT_CMDS，空占位预期点不亮；
+//! - TE=GPIO42：init 后发 TEON(0x35) 并探测边沿，探测到
+//!   才等 TE 边沿再刷（防撕裂），极性/脉宽待实测；
+//! - 组件未实现 disp_sleep，SLPIN/SLPOUT 走 raw 命令
+//!   （set_sleep）；禁止发 DTSB(0x4F)（RESX=EN 同网）。
 //!
 //! ## 已知坑（写代码前必读，全部来自方案书 §5.1/§5.2）
 //!
 //! 1. **组件默认初始化表同板黑屏**：`espressif/esp_lcd_axs15231b`
 //!    的默认 init 表针对另一块屏、以 0x22 ALLPOFF 结尾，本板实测
 //!    黑屏。必须经 `vendor_config.init_cmds` 换 Guition 板级寄存器表。
-//!    板级表目前是 TODO 占位（见 GUITION_INIT_CMDS），来源待厂家
+//!    板级表目前是 TODO 占位（见 BOARD_INIT_CMDS），来源待厂家
 //!    demo 提取，**不要编造寄存器值**。占位为空时驱动走默认表，
 //!    预期黑屏——这是已知状态，不是 bug 排查方向。
 //! 2. **`disp_on_off` 语义反转**：截至 v2.1.1~1，传 `false` 才是
@@ -52,15 +70,24 @@ pub const STRIP_ROWS: u16 = 40;
 #[cfg(not(feature = "qemu"))]
 const PCLK_HZ: u32 = 40_000_000;
 
+/// ST77922 TE 边沿计数（ISR 只做原子加一）。
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+static TE_EDGE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+extern "C" fn te_isr(_arg: *mut core::ffi::c_void) {
+    TE_EDGE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 // 配色统一走 reader_core::Theme token（浅米白/深色），
 // Display.theme 持有当前主题，各屏禁止硬编码颜色。
 
-/// Guition 板级初始化命令表 —— **TODO 占位，当前为空**。
+/// 板级初始化命令表 —— **TODO 占位，当前为空**（两板同）。
 ///
-/// 来源待厂家 demo 提取（Guition JC3248W535 Arduino/LVGL demo 的
-/// init 序列），提取时逐条注明出处文件与版本。禁止凭同类屏
-/// （如 Waveshare 同驱动板）寄存器值填充——默认表黑屏已经证明
-/// 同驱动不同屏的表不能套用。
+/// 来源待厂家 demo 提取：旧板 Guition JC3248W535 demo init
+/// 序列；新板厂家 63 条表（docs/st77922-port.md §2，乐鑫
+/// 默认表是 532×300 面板不能用）。提取时逐条注明出处文件
+/// 与版本、只取事实数值自写表。禁止凭同类屏寄存器值填充
+/// ——默认表黑屏已经证明同驱动不同屏的表不能套用。
 ///
 /// 填表时的结构体形状（axs15231b_lcd_init_cmd_t，已对表组件头）：
 /// `{ cmd: c_int, data: *const c_void, data_bytes: usize, delay_ms: c_uint }`，
@@ -71,14 +98,18 @@ const PCLK_HZ: u32 = 40_000_000;
 /// static；init 表是只读常量、data 只指向 'static 字节数组，
 /// 跨线程共享只读引用安全，故手动 impl Sync（不是绕类型检查，
 /// 是把这条只读不变式写明）。
+#[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
+type InitCmd = sys::axs15231b_lcd_init_cmd_t;
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+type InitCmd = sys::st77922_lcd_init_cmd_t;
 #[cfg(not(feature = "qemu"))]
-struct InitCmds(&'static [sys::axs15231b_lcd_init_cmd_t]);
+struct InitCmds(&'static [InitCmd]);
 // SAFETY: 表与 data 指向的字节数组都是 'static 只读数据，
 // 驱动只在 panel_init 期间读取，不会通过该指针写入。
 #[cfg(not(feature = "qemu"))]
 unsafe impl Sync for InitCmds {}
 #[cfg(not(feature = "qemu"))]
-static GUITION_INIT_CMDS: InitCmds = InitCmds(&[]);
+static BOARD_INIT_CMDS: InitCmds = InitCmds(&[]);
 
 /// PSRAM 帧缓冲：320×480 RGB565。
 pub struct FrameBuffer {
@@ -235,6 +266,17 @@ pub struct Display {
     /// 电量估计百分比（None=未校准，顶栏显示占位）。
     /// main 每次渲染前同步，模型在 reader-core battery。
     pub battery_percent: Option<u8>,
+    /// ST77922 脏区刷新：上一帧已推送内容（PSRAM 双缓冲，
+    /// 多占 307200B，8MB PSRAM 可承受）。None=尚未整帧
+    /// 推送过，下一次 flush 强制整帧。
+    #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+    prev_frame: Option<FrameBuffer>,
+    /// 窗口推送行打包 scratch（窄窗口行不连续，逐行拷入）。
+    #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+    scratch: Vec<u16>,
+    /// TE 边沿探测结果：探测到才等 TE 再刷（见模块头）。
+    #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+    te_active: bool,
 }
 
 impl Display {
@@ -262,6 +304,12 @@ impl Display {
                 fonts,
                 theme: reader_core::theme::LIGHT,
                 battery_percent: None,
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                prev_frame: None,
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                scratch: Vec::new(),
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                te_active: false,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -275,10 +323,10 @@ impl Display {
 
     #[cfg(not(feature = "qemu"))]
     pub fn new(fonts: crate::font::Fonts) -> Result<Self> {
-        if GUITION_INIT_CMDS.0.is_empty() {
+        if BOARD_INIT_CMDS.0.is_empty() {
             log::warn!(
-                "GUITION_INIT_CMDS is empty (TODO): using component default \
-                 init table, which is known to black-screen on this board"
+                "BOARD_INIT_CMDS is empty (TODO): using component default \
+                 init table, which does not match this panel (expected dark)"
             );
         }
         unsafe {
@@ -314,7 +362,16 @@ impl Display {
             let mut io_config: sys::esp_lcd_panel_io_spi_config_t = core::mem::zeroed();
             io_config.cs_gpio_num = board::LCD_CS;
             io_config.dc_gpio_num = -1;
-            io_config.spi_mode = 3;
+            // AXS15231B QSPI mode 3；ST77922 QSPI mode 0
+            // （各自组件 PANEL_IO_QSPI_CONFIG 宏展开，别混）。
+            #[cfg(not(feature = "board-jc4832"))]
+            {
+                io_config.spi_mode = 3;
+            }
+            #[cfg(feature = "board-jc4832")]
+            {
+                io_config.spi_mode = 0;
+            }
             io_config.pclk_hz = PCLK_HZ;
             io_config.trans_queue_depth = 4;
             io_config.on_color_trans_done = None;
@@ -331,31 +388,45 @@ impl Display {
             ))?;
 
             // --- Vendor config：板级 init 表 + QSPI 标志 ---
+            // 两组件 vendor 结构同形（init_cmds/size/flags.
+            // use_qspi_interface），类型不同故 cfg 分支。
+            // supports_madctl_mv（ST77922）保持 0：MV 行为跨
+            // 模组不保证，旋转走软件（docs/st77922-port.md）。
+            #[cfg(not(feature = "board-jc4832"))]
             let mut vendor: sys::axs15231b_vendor_config_t = core::mem::zeroed();
-            if GUITION_INIT_CMDS.0.is_empty() {
+            #[cfg(feature = "board-jc4832")]
+            let mut vendor: sys::st77922_vendor_config_t = core::mem::zeroed();
+            if BOARD_INIT_CMDS.0.is_empty() {
                 vendor.init_cmds = ptr::null();
                 vendor.init_cmds_size = 0;
             } else {
-                vendor.init_cmds = GUITION_INIT_CMDS.0.as_ptr();
+                vendor.init_cmds = BOARD_INIT_CMDS.0.as_ptr();
                 // init_cmds_size 是 u16；板级 init 表条数远小于 65535。
-                vendor.init_cmds_size = GUITION_INIT_CMDS.0.len() as u16;
+                vendor.init_cmds_size = BOARD_INIT_CMDS.0.len() as u16;
             }
             vendor.flags.set_use_qspi_interface(1);
 
             let mut panel_config: sys::esp_lcd_panel_dev_config_t = core::mem::zeroed();
-            // RST 与 EN 同网，无法独立复位。
-            panel_config.reset_gpio_num = -1;
+            // RST 与 EN 同网，无法独立复位（两板同）。
+            panel_config.reset_gpio_num = board::LCD_RST;
             // rgb_ele_order 与 color_space/rgb_endian 是 C union 别名
             // （bindgen 生成 __bindgen_anon_1），只填 rgb_ele_order。
             panel_config.__bindgen_anon_1.rgb_ele_order =
                 sys::lcd_rgb_element_order_t_LCD_RGB_ELEMENT_ORDER_RGB;
             panel_config.bits_per_pixel = 16;
             // vendor_config 字段是 *mut c_void；vendor 活到
-            // esp_lcd_new_panel_axs15231b 返回为止，驱动在此期间读取。
+            // esp_lcd_new_panel_* 返回为止，驱动在此期间读取。
             panel_config.vendor_config = &mut vendor as *mut _ as *mut core::ffi::c_void;
 
             let mut panel: sys::esp_lcd_panel_handle_t = ptr::null_mut();
+            #[cfg(not(feature = "board-jc4832"))]
             check(sys::esp_lcd_new_panel_axs15231b(
+                io,
+                &panel_config,
+                &mut panel,
+            ))?;
+            #[cfg(feature = "board-jc4832")]
+            check(sys::esp_lcd_new_panel_st77922(
                 io,
                 &panel_config,
                 &mut panel,
@@ -373,10 +444,19 @@ impl Display {
                 fonts,
                 theme: reader_core::theme::LIGHT,
                 battery_percent: None,
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                prev_frame: None,
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                scratch: Vec::new(),
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                te_active: false,
             };
+            #[cfg(feature = "board-jc4832")]
+            display.probe_te();
             display.set_display_on(true)?;
             log::info!(
-                "display: AXS15231B QSPI {}x{} @{}MHz, strip {} rows",
+                "display: {} QSPI {}x{} @{}MHz, strip {} rows",
+                board::BOARD_NAME,
                 board::LCD_WIDTH,
                 board::LCD_HEIGHT,
                 PCLK_HZ / 1_000_000,
@@ -386,8 +466,9 @@ impl Display {
         }
     }
 
-    /// 开/关屏。**注意组件 disp_on_off 语义反转**（false=开屏），
-    /// 这里取反封装，调用方按正常语义传参。见模块头坑 2。
+    /// 开/关屏，调用方按正常语义传参。**两组件语义相反**：
+    /// AXS15231B disp_on_off 反转（false=开，模块头坑 2），
+    /// ST77922 正常（true=开，组件源码 DISPON/DISPOFF）。
     // qemu 分支 return 后真机代码被 cfg 掉，clippy 看成多余 return。
     #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
     pub fn set_display_on(&mut self, on: bool) -> Result<()> {
@@ -398,9 +479,13 @@ impl Display {
             let _ = on;
             return Ok(());
         }
-        #[cfg(not(feature = "qemu"))]
+        #[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
         unsafe {
             check(sys::esp_lcd_panel_disp_on_off(self.panel, !on))?;
+        }
+        #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+        unsafe {
+            check(sys::esp_lcd_panel_disp_on_off(self.panel, on))?;
         }
         #[cfg(not(feature = "qemu"))]
         Ok(())
@@ -416,9 +501,14 @@ impl Display {
         self.battery_percent = percent;
     }
 
-    /// 整帧刷新：整宽条带自上而下连续发送（QSPI 唯一正确路径，
-    /// 见模块头坑 3）。条带行数与 max_transfer_sz 匹配。
-    #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
+    /// 刷新当前帧。旧板/QEMU：整宽条带自上而下连续发送
+    /// （AXS15231B QSPI 唯一正确路径，模块头坑 3）。新板
+    /// ST77922：脏区窗口推送（flush_dirty），名字保留是为
+    /// 调用方不感知板型——语义是「把帧缓冲推到屏上」。
+    #[cfg_attr(
+        any(feature = "qemu", feature = "board-jc4832"),
+        allow(clippy::needless_return)
+    )]
     pub fn flush_full_frame(&mut self) -> Result<()> {
         // QEMU：draw_bitmap 的 update_content 指针由设备模型读
         // guest 内存，PSRAM 帧缓冲读不到（实测全黑）。改拷进
@@ -437,7 +527,11 @@ impl Display {
             }
             return Ok(());
         }
-        #[cfg(not(feature = "qemu"))]
+        #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+        {
+            return self.flush_dirty();
+        }
+        #[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
         {
             let width = board::LCD_WIDTH as i32;
             let height = board::LCD_HEIGHT as i32;
@@ -456,6 +550,276 @@ impl Display {
                 y = y_end;
             }
             Ok(())
+        }
+    }
+
+    /// ST77922：发 TEON(0x35) 并探测 TE(GPIO42) 边沿。
+    /// 探测到（100ms 内 ≥2 边沿，60Hz 帧率量级）才启用
+    /// wait_te 防撕裂；探测不到（init 表未填/TE 未接/极性
+    /// 问题）自动禁用，刷新不被拖慢。极性/脉宽待实测，
+    /// 现用双边沿计数，实测后可改单边沿。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    fn probe_te(&mut self) {
+        use core::sync::atomic::Ordering;
+        unsafe {
+            // TEON 参数 0 = 仅 V-blanking 模式（datasheet
+            // TE mode，待实测确认本面板行为）。
+            let param = [0u8; 1];
+            if let Err(e) = check(sys::esp_lcd_panel_io_tx_param(
+                self.io,
+                0x35,
+                param.as_ptr() as *const core::ffi::c_void,
+                param.len(),
+            )) {
+                log::warn!("display: TEON failed {e:?}, TE sync disabled");
+                return;
+            }
+            let mut cfg: sys::gpio_config_t = core::mem::zeroed();
+            cfg.pin_bit_mask = 1u64 << board::LCD_TE;
+            cfg.mode = sys::gpio_mode_t_GPIO_MODE_INPUT;
+            cfg.pull_up_en = sys::gpio_pullup_t_GPIO_PULLUP_DISABLE;
+            cfg.pull_down_en = sys::gpio_pulldown_t_GPIO_PULLDOWN_DISABLE;
+            cfg.intr_type = sys::gpio_int_type_t_GPIO_INTR_ANYEDGE;
+            if check(sys::gpio_config(&cfg)).is_err() {
+                log::warn!("display: TE GPIO{} config failed", board::LCD_TE);
+                return;
+            }
+            // ISR service 可能已被 touch 的 PinDriver 装过，
+            // 重复安装返回 INVALID_STATE，忽略。
+            let _ = sys::gpio_install_isr_service(0);
+            if check(sys::gpio_isr_handler_add(
+                board::LCD_TE,
+                Some(te_isr),
+                ptr::null_mut(),
+            ))
+            .is_err()
+            {
+                log::warn!("display: TE ISR install failed");
+                return;
+            }
+        }
+        let before = TE_EDGE_COUNT.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let edges = TE_EDGE_COUNT.load(Ordering::Relaxed) - before;
+        self.te_active = edges >= 2;
+        log::info!(
+            "display: TE GPIO{} probe edges/100ms={edges} te_sync={}",
+            board::LCD_TE,
+            self.te_active
+        );
+    }
+
+    /// 等下一个 TE 边沿（防撕裂），最坏等 20ms 超时放行。
+    /// 只在整帧/大脏区推送前调用，小窗口撕裂不可见不值得等。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    fn wait_te(&self) {
+        use core::sync::atomic::Ordering;
+        if !self.te_active {
+            return;
+        }
+        let before = TE_EDGE_COUNT.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            if TE_EDGE_COUNT.load(Ordering::Relaxed) != before {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// ST77922 脏区窗口推送：与上一帧 diff（reader-core
+    /// dirty，x 已 4 对齐），无变化不推、脏区 ≥60% 全屏
+    /// 整帧条带、否则逐窗口 draw_bitmap。顶栏电量/横幅/
+    /// 按键反馈这类小更新传输量降到整帧的百分之几。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    fn flush_dirty(&mut self) -> Result<()> {
+        // prev 先 take 出来，避免与 &mut self 推送方法借用冲突；
+        // 任何路径返回前都放回（出错时放回旧基线，下次重推）。
+        let Some(mut prev) = self.prev_frame.take() else {
+            // 首帧：整帧推送并建立 prev 基线。
+            self.flush_strips()?;
+            let mut prev = FrameBuffer::new()?;
+            prev.as_mut_slice()
+                .copy_from_slice(self.framebuffer.as_slice());
+            self.prev_frame = Some(prev);
+            return Ok(());
+        };
+        let tracker = reader_core::dirty::diff_rects(
+            prev.as_slice(),
+            self.framebuffer.as_slice(),
+            board::LCD_WIDTH,
+            board::LCD_HEIGHT,
+        );
+        let result = (|| -> Result<()> {
+            if tracker.is_empty() {
+                return Ok(());
+            }
+            if tracker.should_full_frame(board::LCD_WIDTH, board::LCD_HEIGHT) {
+                self.wait_te();
+                self.flush_strips()?;
+                prev.as_mut_slice()
+                    .copy_from_slice(self.framebuffer.as_slice());
+                return Ok(());
+            }
+            for rect in tracker.rects() {
+                self.flush_rect(rect)?;
+                // prev 只同步已推窗口（行拷贝）。
+                let w = board::LCD_WIDTH as usize;
+                for y in rect.y..rect.y_end() {
+                    let row = y as usize * w;
+                    let x0 = rect.x as usize;
+                    let x1 = rect.x_end() as usize;
+                    prev.as_mut_slice()[row + x0..row + x1]
+                        .copy_from_slice(&self.framebuffer.as_slice()[row + x0..row + x1]);
+                }
+            }
+            Ok(())
+        })();
+        self.prev_frame = Some(prev);
+        result
+    }
+
+    /// 整帧条带推送（新板整帧路径，与旧板同条带口径）。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    fn flush_strips(&mut self) -> Result<()> {
+        let width = board::LCD_WIDTH as i32;
+        let height = board::LCD_HEIGHT as i32;
+        let strip = STRIP_ROWS as i32;
+        let base = self.framebuffer.ptr as *const u8;
+        let row_bytes = board::LCD_WIDTH as usize * 2;
+        let mut y = 0;
+        while y < height {
+            let y_end = (y + strip).min(height);
+            let p = unsafe { base.add(y as usize * row_bytes) } as *const core::ffi::c_void;
+            unsafe {
+                check(sys::esp_lcd_panel_draw_bitmap(
+                    self.panel, 0, y, width, y_end, p,
+                ))?;
+            }
+            y = y_end;
+        }
+        Ok(())
+    }
+
+    /// 窗口推送一个脏矩形（x 须已 4 对齐，dirty 模块保证）：
+    /// 逐行打包进 scratch 再 draw_bitmap，条带行数与
+    /// max_transfer_sz 匹配（窗口宽 × STRIP_ROWS 上限）。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    fn flush_rect(&mut self, rect: reader_core::dirty::Rect) -> Result<()> {
+        let w = board::LCD_WIDTH as usize;
+        let rect_w = rect.w as usize;
+        let mut y = rect.y;
+        while y < rect.y_end() {
+            let rows = (rect.y_end() - y).min(STRIP_ROWS) as usize;
+            self.scratch.clear();
+            self.scratch.reserve(rect_w * rows);
+            for row in 0..rows {
+                let start = (y as usize + row) * w + rect.x as usize;
+                self.scratch
+                    .extend_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
+            }
+            unsafe {
+                check(sys::esp_lcd_panel_draw_bitmap(
+                    self.panel,
+                    rect.x as i32,
+                    y as i32,
+                    rect.x_end() as i32,
+                    y as i32 + rows as i32,
+                    self.scratch.as_ptr() as *const core::ffi::c_void,
+                ))?;
+            }
+            y += rows as u16;
+        }
+        Ok(())
+    }
+
+    /// 显示休眠：ST77922 SLPIN(0x10)/SLPOUT(0x11) raw 命令
+    /// （组件未实现 disp_sleep）。Sleep In 停 DC/DC+振荡+
+    /// 面板驱动、GRAM 保持，唤醒不用重画；SLPOUT 后须等
+    /// 120ms。电流降幅与 SLPIN 后触摸应答待实测，与
+    /// light sleep 的配合时序实测后接 main（现未接线）。
+    /// **禁止**用 DTSB(0x4F) Deep Standby（RESX=EN 同网）。
+    #[allow(dead_code)]
+    pub fn set_sleep(&mut self, sleep: bool) -> Result<()> {
+        #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+        unsafe {
+            let cmd = if sleep { 0x10 } else { 0x11 };
+            check(sys::esp_lcd_panel_io_tx_param(self.io, cmd, ptr::null(), 0))?;
+            if !sleep {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            log::info!("display: ST77922 sleep={sleep}");
+            Ok(())
+        }
+        #[cfg(not(all(not(feature = "qemu"), feature = "board-jc4832")))]
+        {
+            let _ = sleep;
+            Err(sys::EspError::from_infallible::<
+                { sys::ESP_ERR_NOT_SUPPORTED },
+            >())
+        }
+    }
+
+    /// Partial mode 实验 API（PTLON 0x12 + Partial Area
+    /// 0x30，NORON 0x13 退出）：只扫描 sr..er 行省电。
+    /// datasheet 支持、本板无实机记录，未实测前不要在
+    /// 正式路径启用（docs/st77922-port.md §5 清单 5）。
+    #[allow(dead_code)]
+    pub fn set_partial_mode(&mut self, rows: Option<(u16, u16)>) -> Result<()> {
+        #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+        unsafe {
+            match rows {
+                Some((sr, er)) => {
+                    let param = [(sr >> 8) as u8, sr as u8, (er >> 8) as u8, er as u8];
+                    check(sys::esp_lcd_panel_io_tx_param(
+                        self.io,
+                        0x30,
+                        param.as_ptr() as *const core::ffi::c_void,
+                        param.len(),
+                    ))?;
+                    check(sys::esp_lcd_panel_io_tx_param(
+                        self.io,
+                        0x12,
+                        ptr::null(),
+                        0,
+                    ))?;
+                }
+                None => {
+                    check(sys::esp_lcd_panel_io_tx_param(
+                        self.io,
+                        0x13,
+                        ptr::null(),
+                        0,
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(all(not(feature = "qemu"), feature = "board-jc4832")))]
+        {
+            let _ = rows;
+            Err(sys::EspError::from_infallible::<
+                { sys::ESP_ERR_NOT_SUPPORTED },
+            >())
+        }
+    }
+
+    /// Idle mode 实验 API（IDMON 0x39 / IDMOFF 0x38）：
+    /// 8 色低功耗显示。datasheet 支持、本板无实机记录，
+    /// 色偏/电流实测后再定（docs/st77922-port.md §5 清单 6）。
+    #[allow(dead_code)]
+    pub fn set_idle_mode(&mut self, idle: bool) -> Result<()> {
+        #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+        unsafe {
+            let cmd = if idle { 0x39 } else { 0x38 };
+            check(sys::esp_lcd_panel_io_tx_param(self.io, cmd, ptr::null(), 0))?;
+            Ok(())
+        }
+        #[cfg(not(all(not(feature = "qemu"), feature = "board-jc4832")))]
+        {
+            let _ = idle;
+            Err(sys::EspError::from_infallible::<
+                { sys::ESP_ERR_NOT_SUPPORTED },
+            >())
         }
     }
 

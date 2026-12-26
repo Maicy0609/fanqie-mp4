@@ -403,8 +403,27 @@ fn reader_main() {
     // --- 触摸：INT 引脚所有权交给 touch 模块 ---
     #[cfg(feature = "qemu")]
     let mut touch = Some(qemu::QemuTouch::new());
-    #[cfg(not(feature = "qemu"))]
+    // 新板功放使能 GPIO1 低有效、板载上拉默认关；阅读器
+    // 不用喇叭，启动明确拉高关断（旧板功放常开无此脚）。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    unsafe {
+        let _ = esp_idf_svc::sys::gpio_set_direction(
+            board::AMP_ENABLE,
+            esp_idf_svc::sys::gpio_mode_t_GPIO_MODE_OUTPUT,
+        );
+        let _ = esp_idf_svc::sys::gpio_set_level(board::AMP_ENABLE, 1);
+        log::info!("amp: GPIO{} high (disabled)", board::AMP_ENABLE);
+    }
+    #[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
     let mut touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio3)) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log::error!("touch init failed: {e:?} (BOOT button only)");
+            None
+        }
+    };
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    let mut touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio47)) {
         Ok(t) => Some(t),
         Err(e) => {
             log::error!("touch init failed: {e:?} (BOOT button only)");

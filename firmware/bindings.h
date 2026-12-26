@@ -20,3 +20,9 @@
 #include "esp_lcd_qemu_rgb.h"
 
 #endif
+
+#if defined(ESP_IDF_COMP_ESPRESSIF__ESP_LCD_ST77922_ENABLED)
+
+#include "esp_lcd_st77922.h"
+
+#endif
