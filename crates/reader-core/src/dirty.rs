@@ -148,11 +148,11 @@ impl DirtyTracker {
         // 与已有贴边矩形反复合并（合并后可能又贴上新的）。
         loop {
             let mut hit = None;
-            for i in 0..self.len {
-                if let Some(r) = self.rects[i] {
-                    if merged.touches(&r) {
+            for (i, slot) in self.rects[..self.len].iter().enumerate() {
+                if let Some(r) = slot {
+                    if merged.touches(r) {
                         hit = Some(i);
-                        merged = merged.union(&r);
+                        merged = merged.union(r);
                         break;
                     }
                 }
@@ -196,6 +196,10 @@ pub fn diff_rects(prev: &[u16], curr: &[u16], screen_w: u16, screen_h: u16) -> D
     }
     for y in 0..screen_h {
         let row = y as usize * w;
+        // 整行相等走 slice memcmp 快路径，矩形结果严格不变。
+        if prev[row..row + w] == curr[row..row + w] {
+            continue;
+        }
         let mut min_x: Option<u16> = None;
         let mut max_x: u16 = 0;
         for x in 0..screen_w {

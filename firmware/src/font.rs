@@ -32,8 +32,13 @@ static FALLBACK_FONT16: &[u8] = include_bytes!("../assets/font16-1bpp.bin");
 const TF_FONT_DIR: &str = "/sdcard/font";
 
 pub struct Fonts {
-    /// TF 上成功加载的档位 (px, blob)，按 px 升序。
-    tf_tiers: Vec<(u8, Vec<u8>)>,
+    /// TF 上成功加载的档位 (px, 已解析字库)，按 px 升序。
+    /// blob 在 load 时 Box::leak 成 'static（字库本就驻留到关机），
+    /// BitmapFont 只解析一次缓存——此前 pick() 每次测宽/画字都
+    /// 重跑 parse 的 7552 条索引有序校验，一帧几十次纯浪费。
+    tf_tiers: Vec<(u8, BitmapFont<'static>)>,
+    /// 内置兜底字库解析缓存（同理只解析一次）。
+    fallback: BitmapFont<'static>,
     /// 缺字计数（画 □ 的次数），日志/设置页上报用。
     pub missing: MissingGlyphCounter,
 }
@@ -52,6 +57,8 @@ impl Fonts {
             ),
             Err(e) => log::error!("font: built-in fallback blob invalid: {e:?}"),
         }
+        let fallback =
+            BitmapFont::parse(FALLBACK_FONT16).expect("built-in fallback font validated at load");
         let mut tf_tiers = Vec::new();
         for px in [16u8, 20, 24] {
             let path = format!("{TF_FONT_DIR}/font{px}.bin");
@@ -66,7 +73,11 @@ impl Fonts {
                                 font.glyph_count(),
                                 data.len()
                             );
-                            tf_tiers.push((px, data));
+                            // 泄漏 blob 换 'static 借用，解析结果缓存复用。
+                            let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+                            let parsed =
+                                BitmapFont::parse(leaked).expect("TF font blob validated at load");
+                            tf_tiers.push((px, parsed));
                         }
                         Err(e) => {
                             log::warn!("font: TF {path} CRC check failed: {e:?}, ignoring")
@@ -83,6 +94,7 @@ impl Fonts {
         }
         Self {
             tf_tiers,
+            fallback,
             missing: MissingGlyphCounter::new(),
         }
     }
@@ -103,17 +115,12 @@ impl Fonts {
 
     /// 选档：不小于请求字号的最小 TF 档；没有则最大 TF 档；
     /// TF 全无则内置 16px 兜底。
-    fn pick(&self, px: u8) -> BitmapFont<'_> {
-        let chosen = self
-            .tf_tiers
+    fn pick(&self, px: u8) -> BitmapFont<'static> {
+        self.tf_tiers
             .iter()
             .find(|(tier_px, _)| *tier_px >= px)
-            .or_else(|| self.tf_tiers.last());
-        match chosen {
-            Some((_, data)) => BitmapFont::parse(data).expect("TF font blob validated at load"),
-            None => BitmapFont::parse(FALLBACK_FONT16)
-                .expect("built-in fallback font validated at load"),
-        }
+            .or_else(|| self.tf_tiers.last())
+            .map_or(self.fallback, |(_, font)| *font)
     }
 
     /// 文本在请求字号下的像素宽（缺字按 □ 宽计，与绘制一致）。

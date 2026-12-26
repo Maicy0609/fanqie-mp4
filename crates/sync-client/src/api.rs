@@ -781,6 +781,13 @@ fn field_string(obj: &Value, keys: &[&str]) -> Option<String> {
 }
 
 /// 字符串或数字形态的整数字段。
+fn field_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| match obj.get(key) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    })
+}
+
 fn field_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
     for key in keys {
         match obj.get(key) {
@@ -1148,18 +1155,18 @@ pub fn parse_chapter(
     let value = parse_body(status, body)?;
     check_business_code(&value)?;
     let data = value.get("data").unwrap_or(&value);
-    let raw = field_string(data, &["content", "text", "chapter_content"])
-        .or_else(|| field_string(&value, &["content", "text"]))
+    let raw = field_str(data, &["content", "text", "chapter_content"])
+        .or_else(|| field_str(&value, &["content", "text"]))
         .ok_or_else(|| SyncError::Malformed(String::from("chapter: content missing")))?;
     // 未解密哨兵与批量同口径：content="Invalid" 不是正文，
     // 按解析失败处理（flow 进失败态可重试），绝不落盘。
-    if is_undecrypted_sentinel(&raw) {
+    if is_undecrypted_sentinel(raw) {
         return Err(SyncError::Malformed(String::from(
             "chapter: undecrypted content",
         )));
     }
     let title = field_string(data, &["title", "chapter_title", "name"]).unwrap_or_default();
-    let paragraphs = html_to_paragraphs(&raw);
+    let paragraphs = html_to_paragraphs(raw);
     if paragraphs.is_empty() {
         return Err(SyncError::Malformed(String::from("chapter: empty content")));
     }
@@ -1257,14 +1264,16 @@ fn batch_entry(entry: &Value, key_id: Option<&str>) -> Option<(String, String, V
     if !valid_id(&item_id) {
         return None;
     }
-    let raw = field_string(inner, &["content", "text", "chapter_content"])
-        .or_else(|| field_string(entry, &["content", "text", "chapter_content"]))?;
+    // 正文借用解析，不整段 clone（20 章批量省约 200KB 拷贝）；
+    // 数字形态正文不存在于真实响应，field_string 的数字分支在此无用。
+    let raw = field_str(inner, &["content", "text", "chapter_content"])
+        .or_else(|| field_str(entry, &["content", "text", "chapter_content"]))?;
     // 未解密条目按缺章处理（回退单拉），见
     // is_undecrypted_sentinel。
-    if is_undecrypted_sentinel(&raw) {
+    if is_undecrypted_sentinel(raw) {
         return None;
     }
-    let paragraphs = html_to_paragraphs(&raw);
+    let paragraphs = html_to_paragraphs(raw);
     if paragraphs.is_empty() {
         return None;
     }

@@ -275,26 +275,24 @@ pub fn find_page(pages: &[Page], char_offset: usize) -> Option<usize> {
     if pages.is_empty() {
         return None;
     }
-    let mut found = 0;
-    for (i, page) in pages.iter().enumerate() {
-        if page.char_offset <= char_offset {
-            found = i;
-        } else {
-            break;
-        }
-    }
-    Some(found)
+    // 页起始偏移单调不减，二分查找（与原线性扫描结果严格一致，
+    // 含相同偏移时取最后一页：partition_point 给出 <= 的个数）。
+    let n = pages.partition_point(|page| page.char_offset <= char_offset);
+    Some(n.saturating_sub(1))
 }
 
 fn typeset_lines(text: &str, cfg: &LayoutConfig) -> Vec<Line> {
-    // Split into paragraphs on '\n', tracking char/byte offsets.
-    let mut paragraphs: Vec<(Vec<Item>, usize, usize)> = Vec::new();
+    // 逐段流式排版：只保留当前段的 Item 缓冲并复用其容量，
+    // 不再先把全文拆成 Vec<Vec<Item>>（省一轮分配与驻留内存）。
+    // 段落切分/偏移语义与原实现逐字一致（回归测试覆盖）。
+    let mut lines = Vec::new();
     let mut current: Vec<Item> = Vec::new();
     let mut para_start = (0usize, 0usize);
     let mut ended_with_newline = false;
     for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
         if ch == '\n' {
-            paragraphs.push((core::mem::take(&mut current), para_start.0, para_start.1));
+            wrap_paragraph(&current, para_start.0, para_start.1, cfg, &mut lines);
+            current.clear();
             para_start = (char_idx + 1, byte_idx + 1);
             ended_with_newline = true;
         } else {
@@ -307,25 +305,20 @@ fn typeset_lines(text: &str, cfg: &LayoutConfig) -> Vec<Line> {
         }
     }
     if !ended_with_newline && !text.is_empty() {
-        paragraphs.push((current, para_start.0, para_start.1));
-    }
-
-    let mut lines = Vec::new();
-    for (items, start_char, start_byte) in paragraphs {
-        wrap_paragraph(items, start_char, start_byte, cfg, &mut lines);
+        wrap_paragraph(&current, para_start.0, para_start.1, cfg, &mut lines);
     }
     lines
 }
 
 fn wrap_paragraph(
-    items: Vec<Item>,
+    items: &[Item],
     start_char: usize,
     start_byte: usize,
     cfg: &LayoutConfig,
     out: &mut Vec<Line>,
 ) {
     // Strip source leading/trailing whitespace; we add our own indent.
-    let mut slice = &items[..];
+    let mut slice = items;
     while let Some((first, rest)) = slice.split_first() {
         if is_space(first.ch) {
             slice = rest;
@@ -444,7 +437,10 @@ fn emit_line(out: &mut Vec<Line>, cur: &mut Vec<Item>, indent: bool, cfg: &Layou
     if cur.is_empty() {
         return;
     }
-    let mut text = String::new();
+    // 预留容量避免逐字 push 反复扩容（内容不变）。
+    let cap: usize =
+        cur.iter().map(|i| i.ch.len_utf8()).sum::<usize>() + usize::from(cfg.indent_chars) * 3;
+    let mut text = String::with_capacity(cap);
     if indent {
         for _ in 0..cfg.indent_chars {
             text.push('\u{3000}');
@@ -640,6 +636,22 @@ mod tests {
         assert_eq!(find_page(&pages, 3), Some(0));
         assert_eq!(find_page(&pages, 4), Some(1));
         assert_eq!(find_page(&pages, 9999), Some(2));
+    }
+
+    #[test]
+    fn find_page_duplicate_offsets_takes_last() {
+        // 二分实现与原线性扫描一致：相同起始偏移取最后一页。
+        let mk = |index, char_offset| Page {
+            index,
+            lines: Vec::new(),
+            char_offset,
+        };
+        let pages = vec![mk(0, 0), mk(1, 10), mk(2, 10), mk(3, 20)];
+        assert_eq!(find_page(&pages, 0), Some(0));
+        assert_eq!(find_page(&pages, 9), Some(0));
+        assert_eq!(find_page(&pages, 10), Some(2));
+        assert_eq!(find_page(&pages, 999), Some(3));
+        assert_eq!(find_page(&[], 0), None);
     }
 
     #[test]

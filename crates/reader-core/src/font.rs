@@ -98,9 +98,10 @@ impl Glyph<'_> {
         if x >= self.px || y >= self.px {
             return 0;
         }
+        // bpp ∈ {1,2,4}，除法/取模换移位掩码，结果严格一致。
         let bit = usize::from(y) * self.row_bytes() * 8 + usize::from(x) * usize::from(self.bpp);
-        let byte = self.bitmap[bit / 8];
-        let shift = 8 - usize::from(self.bpp) - (bit % 8);
+        let byte = self.bitmap[bit >> 3];
+        let shift = 8 - usize::from(self.bpp) - (bit & 7);
         (byte >> shift) & self.max_level()
     }
 

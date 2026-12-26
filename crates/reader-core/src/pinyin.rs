@@ -162,6 +162,40 @@ fn collect(syllables: &[(usize, u8)]) -> Vec<PinyinCandidate> {
     candidates
 }
 
+/// 音节表已排序（测试断言），前缀匹配用二分定位区间，
+/// 替代每次按键全表扫描；结果集与原扫描严格一致。
+fn partition_index(mut lo: usize, mut hi: usize, pred: impl Fn(usize) -> bool) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn prefix_range(prefix: &str) -> core::ops::Range<usize> {
+    let lo = partition_index(0, data::SYLLABLE_COUNT, |i| syllable(i) < prefix);
+    let hi = partition_index(lo, data::SYLLABLE_COUNT, |i| {
+        syllable(i).starts_with(prefix)
+    });
+    lo..hi
+}
+
+/// `syl.replace('v', "u")` 的零分配等价判定（逐字节 v→u 映射）。
+fn alias_starts_with(syl: &str, input: &str) -> bool {
+    syl.len() >= input.len()
+        && syl
+            .bytes()
+            .zip(input.bytes())
+            .all(|(a, b)| (if a == b'v' { b'u' } else { a }) == b)
+}
+fn alias_eq(syl: &str, input: &str) -> bool {
+    syl.len() == input.len() && alias_starts_with(syl, input)
+}
+
 /// Look up candidates for one input buffer, without any IME state.
 /// See the module docs for the matching rules. Non-letter input
 /// (after ASCII lower-casing) yields no candidates.
@@ -173,23 +207,33 @@ pub fn lookup_candidates(input: &str) -> PinyinLookup {
     if input.is_empty() || !input.bytes().all(|b| b.is_ascii_alphabetic()) {
         return empty;
     }
-    let input: String = input
-        .bytes()
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    let input = input.as_str();
+    // 全小写（常态）零分配借用；含大写才分配小写副本，结果一致。
+    let lowered: String;
+    let input = if input.bytes().all(|b| b.is_ascii_lowercase()) {
+        input
+    } else {
+        lowered = input
+            .bytes()
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        &lowered
+    };
 
     // 1. Full pinyin / prefix, plus the `u` for `ü` alias one tier
     //    below the corresponding direct match.
     let mut matched: Vec<(usize, u8)> = Vec::new();
+    for index in prefix_range(input) {
+        matched.push((index, u8::from(syllable(index) != input)));
+    }
     for index in 0..data::SYLLABLE_COUNT {
         let syl = syllable(index);
-        if syl.starts_with(input) {
-            matched.push((index, u8::from(syl != input)));
-        } else if syl.contains('v') && syl.replace('v', "u").starts_with(input) {
-            matched.push((index, 2 + u8::from(syl.replace('v', "u") != input)));
+        if syl.contains('v') && !syl.starts_with(input) && alias_starts_with(syl, input) {
+            matched.push((index, 2 + u8::from(!alias_eq(syl, input))));
         }
     }
+    // 原扫描按音节序产出；collect 排序键含 index，结果不变，
+    // 但保持 matched 同序以便等价性一目了然。
+    matched.sort_unstable_by_key(|&(index, _)| index);
     if !matched.is_empty() {
         return PinyinLookup {
             candidates: collect(&matched),
@@ -202,14 +246,18 @@ pub fn lookup_candidates(input: &str) -> PinyinLookup {
     for len in (1..input.len()).rev() {
         let prefix = &input[..len];
         let mut matched: Vec<(usize, u8)> = Vec::new();
+        for index in prefix_range(prefix) {
+            if syllable(index) == prefix {
+                matched.push((index, 0));
+            }
+        }
         for index in 0..data::SYLLABLE_COUNT {
             let syl = syllable(index);
-            if syl == prefix {
-                matched.push((index, 0));
-            } else if syl.contains('v') && syl.replace('v', "u") == prefix {
+            if syl.contains('v') && syl != prefix && alias_eq(syl, prefix) {
                 matched.push((index, 1));
             }
         }
+        matched.sort_unstable_by_key(|&(index, _)| index);
         if !matched.is_empty() {
             return PinyinLookup {
                 candidates: collect(&matched),
@@ -227,10 +275,7 @@ pub fn lookup_candidates(input: &str) -> PinyinLookup {
         1
     };
     let initial = &input[..initial_len];
-    let matched: Vec<(usize, u8)> = (0..data::SYLLABLE_COUNT)
-        .filter(|&index| syllable(index).starts_with(initial))
-        .map(|index| (index, 0))
-        .collect();
+    let matched: Vec<(usize, u8)> = prefix_range(initial).map(|index| (index, 0)).collect();
     PinyinLookup {
         candidates: collect(&matched),
         consume_len: initial_len,

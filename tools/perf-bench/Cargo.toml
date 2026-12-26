@@ -1,0 +1,13 @@
+[package]
+name = "perf-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side micro-benchmarks for fanqie-mp4 device hot paths (reader-core / sync-client)"
+license = "GPL-3.0-only"
+
+[dependencies]
+reader-core = { path = "../../crates/reader-core" }
+sync-client = { path = "../../crates/sync-client" }
+
+[profile.release]
+opt-level = 3

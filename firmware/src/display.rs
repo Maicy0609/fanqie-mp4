@@ -207,10 +207,16 @@ impl FrameBuffer {
     pub fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, rgb565: u16) {
         let x_end = (x + w).min(board::LCD_WIDTH);
         let y_end = (y + h).min(board::LCD_HEIGHT);
+        // 整行 slice fill（memset 级），替代逐像素 set_pixel 判界+乘法。
+        let width = board::LCD_WIDTH as usize;
+        let (x0, x1) = (x as usize, x_end as usize);
+        if x0 >= x1 {
+            return;
+        }
+        let fb = self.as_mut_slice();
         for yy in y..y_end {
-            for xx in x..x_end {
-                self.set_pixel(xx, yy, rgb565);
-            }
+            let row = yy as usize * width;
+            fb[row + x0..row + x1].fill(rgb565);
         }
     }
 }
