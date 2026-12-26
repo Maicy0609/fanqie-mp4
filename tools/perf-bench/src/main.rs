@@ -770,12 +770,13 @@ fn serde_json_escape(s: &str) -> String {
     out
 }
 
-/// TF 落盘模型：100 章同书，逐章写章节文件 + 回写索引
-/// （索引逐章 persist 是现行耐久性语义，模型两边都保留）。
+/// TF 落盘模型：100 章同书，逐章写章节文件 + 索引。
 /// 旧：每章 create_dir_all(书目录)+整章拼 String+fs::write，
-///     create_dir_all(shelf)+fs::write(索引) = 200 次建目录。
+///     create_dir_all(shelf)+fs::write(索引) = 200 次建目录、
+///     索引写 100 次。
 /// 新：目录各建一次（缓存），章节 BufWriter 逐段写，
-///     索引仍逐章写（只省建目录）。
+///     索引整轮批末写 1 次（Maicy 2026-12-26 拍板，
+///     UI 提醒勿断电；断电丢整批推进、重下覆盖）。
 fn tf_write_model_bench() {
     use std::io::Write as _;
     let title = String::from("第一章 雨夜");
@@ -793,7 +794,7 @@ fn tf_write_model_bench() {
     let new_root = root.join("new");
     let _ = std::fs::remove_dir_all(&root);
 
-    let write_old = |root: &std::path::Path| -> u64 {
+    let write_old = |root: &std::path::Path| -> (u64, u64) {
         let mut bytes = 0u64;
         for chapter in 0..100u32 {
             let dir = root.join("books/7143038691944959011");
@@ -811,9 +812,9 @@ fn tf_write_model_bench() {
             std::fs::create_dir_all(&shelf).unwrap();
             std::fs::write(shelf.join("index.txt"), &index).unwrap();
         }
-        bytes
+        (bytes, 100)
     };
-    let write_new = |root: &std::path::Path| -> u64 {
+    let write_new = |root: &std::path::Path| -> (u64, u64) {
         let mut bytes = 0u64;
         // 目录缓存：同书目录与 shelf 目录整轮各建一次。
         let dir = root.join("books/7143038691944959011");
@@ -832,12 +833,16 @@ fn tf_write_model_bench() {
                 bytes += (paragraph.len() + 1) as u64;
             }
             writer.flush().unwrap();
-            std::fs::write(shelf.join("index.txt"), &index).unwrap();
         }
-        bytes
+        // 批末写：整轮只写这一次索引。
+        std::fs::write(shelf.join("index.txt"), &index).unwrap();
+        (bytes, 1)
     };
     // 模型等价断言：两边落盘字节逐文件一致。
-    assert_eq!(write_old(&old_root), write_new(&new_root));
+    let (old_bytes, old_index_writes) = write_old(&old_root);
+    let (new_bytes, new_index_writes) = write_new(&new_root);
+    assert_eq!(old_bytes, new_bytes);
+    assert_eq!((old_index_writes, new_index_writes), (100, 1));
     for chapter in [0u32, 50, 99] {
         let rel = format!("books/7143038691944959011/{chapter}.txt");
         assert_eq!(
@@ -850,16 +855,16 @@ fn tf_write_model_bench() {
         std::fs::read(new_root.join("shelf/index.txt")).unwrap()
     );
     bench(
-        "TF模型 旧 100章+逐章索引",
+        "TF模型 旧 100章+逐章索引(写100次)",
         3,
         || write_old(&old_root),
-        |r| *r,
+        |r| r.0,
     );
     bench(
-        "TF模型 新 100章+逐章索引",
+        "TF模型 新 100章+批末索引(写1次)",
         3,
         || write_new(&new_root),
-        |r| *r,
+        |r| r.0,
     );
     let _ = std::fs::remove_dir_all(&root);
 }

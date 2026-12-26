@@ -2412,7 +2412,7 @@ impl Display {
     /// 进屏不联网，点下载键才阻塞执行、靠回调反复调用
     /// 本方法刷屏；完成/失败后停在本屏等点按。几何与
     /// 命中同在 ui 模块，颜色全走 theme token。
-    pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool) {
+    pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool, downloading: bool) {
         // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
         self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
@@ -2467,12 +2467,25 @@ impl Display {
         self.draw_button(crate::ui::update_button_rect(0), primary, true);
         self.draw_button(crate::ui::update_button_rect(1), "强制下载全部", false);
         self.draw_button(crate::ui::update_button_rect(2), "返回书架", false);
-        self.draw_centered(
-            "更新后自动断开 Wi-Fi 省电 · 失败可重试续跑",
-            316,
-            12,
-            self.theme.muted565(),
-        );
+        if downloading {
+            // 索引批末写：下载全程常驻勿断电横条（按钮
+            // 区下方，不遮进度横幅）；完成/失败后消失。
+            self.framebuffer.fill_rect(
+                8,
+                296,
+                crate::board::LCD_WIDTH - 16,
+                30,
+                self.theme.accent565(),
+            );
+            self.draw_centered("下载中，请勿断电或关机", 317, 16, self.theme.on_accent565());
+        } else {
+            self.draw_centered(
+                "更新后自动断开 Wi-Fi 省电 · 失败可重试续跑",
+                316,
+                12,
+                self.theme.muted565(),
+            );
+        }
     }
 
     /// 读完下载提醒屏：本地最后一章读完、远端还有时

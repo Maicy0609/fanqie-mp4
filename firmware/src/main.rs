@@ -1414,6 +1414,7 @@ fn render_screen(
             sync_service.update_headline(),
             sync_service.update_detail(),
             sync_service.update_failed(),
+            false,
         ),
         Screen::Settings => {
             // 服务不存在（QEMU 无射频/事件循环初始化失败）
@@ -2930,7 +2931,7 @@ fn run_update_blocking(
     {
         let mut progress = |headline: &str, detail: &str| {
             if let Some(d) = display.as_mut() {
-                d.render_update(headline, detail, false);
+                d.render_update(headline, detail, false, true);
                 let _ = d.flush_full_frame();
             }
         };

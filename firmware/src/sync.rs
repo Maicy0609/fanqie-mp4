@@ -117,6 +117,11 @@ pub struct SyncService {
     /// TF 目录存在性缓存（见 DirCache）：100 章同书
     /// 下载不再逐章 create_dir_all 两个目录。
     dir_cache: DirCache,
+    /// 书架索引有未落盘变更（下载批末写：整轮更新期间
+    /// 只置脏、结束时 persist 一次；Maicy 2026-12-26
+    /// 拍板，UI 全程提醒勿断电。断电丢整批 local_latest
+    /// 推进，章节文件已落盘、重下覆盖不丢书）。
+    shelf_index_dirty: bool,
 }
 
 impl SyncService {
@@ -146,6 +151,7 @@ impl SyncService {
             notice: None,
             last_paced_at: None,
             dir_cache: DirCache::default(),
+            shelf_index_dirty: false,
         }
     }
 
@@ -556,6 +562,7 @@ impl SyncService {
         }
         match write_shelf_index(&self.shelf, &mut self.dir_cache) {
             Ok(()) => {
+                self.shelf_index_dirty = false;
                 if self.shelf_notice.as_deref() == Some("无 TF 卡：书架只在内存，未落盘")
                 {
                     self.shelf_notice = None;
@@ -577,8 +584,9 @@ impl SyncService {
     /// 一键更新（阻塞执行）：逐本检测目录 → 逐章下载
     /// 本地缺失尾部 → 正文落盘 TF
     /// `/sdcard/books/<book_id>/<chapter_index>.txt`，
-    /// 每章推进 local_latest 并立刻回写索引（失败不丢
-    /// 已有、重试续跑不重下）。`progress(headline,
+    /// 每章推进 local_latest、索引整轮批末回写一次
+    /// （失败/中断也批末写保续跑；断电丢整批推进、
+    /// 章节重下覆盖不丢书，UI 全程提醒勿断电）。`progress(headline,
     /// detail)` 在每个 UpdateEvent 时回调，调用方刷屏。
     /// 调用方负责 Wi-Fi 自动连与事后断开省电。
     /// `force_all` 强制下载全部（不受每本单次 100 章
@@ -722,9 +730,20 @@ impl SyncService {
         }
         if let Some(message) = persist_failed {
             self.update_flow = None;
+            // 已落盘章节的推进批末写一次，保重试续跑
+            // 不重下；索引写失败则明示。
+            let message = if self.flush_index_batch() {
+                message
+            } else {
+                format!("{message}；书架索引回写失败，可重试")
+            };
             self.set_update("更新中断", &message, true, progress);
             return;
         }
+        // 批末写：整轮只写这一次索引。失败不冒充成功：
+        // Done 也降级为失败提示（章节已落盘，重试按旧
+        // 索引重下覆盖，不丢书）。
+        let index_ok = self.flush_index_batch();
         match flow.state() {
             UpdateState::Done(summary) => {
                 let detail = format!(
@@ -738,7 +757,16 @@ impl SyncService {
                         "（无卡未落盘）"
                     }
                 );
-                self.set_update("更新完成", &detail, false, progress);
+                if index_ok {
+                    self.set_update("更新完成", &detail, false, progress);
+                } else {
+                    self.set_update(
+                        "更新完成但索引未保存",
+                        &format!("{detail}；书架索引回写失败，点重试"),
+                        true,
+                        progress,
+                    );
+                }
             }
             UpdateState::Failed {
                 message, summary, ..
@@ -764,7 +792,7 @@ impl SyncService {
     }
 
     /// UpdateEvent 落到本地书架：检测结果回写远端章数
-    /// 并及时落盘索引（下载中途断电也不丢检测结果）。
+    /// 只置脏，索引整轮批末写一次（勿断电提醒见 UI）。
     #[cfg(not(feature = "qemu"))]
     fn apply_update_event(&mut self, event: &UpdateEvent) {
         match event {
@@ -783,7 +811,7 @@ impl SyncService {
                     None,
                     *chapter_count,
                 ) {
-                    self.persist_shelf();
+                    self.shelf_index_dirty = true;
                 }
             }
             UpdateEvent::Checked {
@@ -792,7 +820,7 @@ impl SyncService {
                 ..
             } => {
                 self.shelf.set_remote_latest(book_id, *remote_latest);
-                self.persist_shelf();
+                self.shelf_index_dirty = true;
             }
             UpdateEvent::BookDone {
                 book_id,
@@ -800,13 +828,25 @@ impl SyncService {
                 ..
             } => {
                 self.shelf.set_remote_latest(book_id, *remote_latest);
-                self.persist_shelf();
+                self.shelf_index_dirty = true;
             }
             _ => {}
         }
     }
 
-    /// 一章正文落盘并推进 local_latest + 回写索引。
+    /// 批末写索引：整轮更新结束（成功/失败/中断）调用
+    /// 一次。无脏/无卡返回 true（无卡画面已明示未落盘）。
+    #[cfg(not(feature = "qemu"))]
+    fn flush_index_batch(&mut self) -> bool {
+        if !self.shelf_index_dirty || !self.sd_mounted {
+            self.shelf_index_dirty = false;
+            return true;
+        }
+        self.persist_shelf()
+    }
+
+    /// 一章正文落盘并推进 local_latest（索引只置脏、
+    /// 整轮批末写一次）。
     /// 无卡时只推进 RAM 书架（画面已注明未落盘）；
     /// 有卡写失败返回 Err，调用方中断更新保完整性。
     #[cfg(not(feature = "qemu"))]
@@ -824,9 +864,7 @@ impl SyncService {
             }
         }
         self.shelf.mark_downloaded(book_id, chapter_index + 1);
-        if self.sd_mounted && !self.persist_shelf() {
-            return Err(String::from("书架索引回写失败（章节文件已落盘，可重试）"));
-        }
+        self.shelf_index_dirty = true;
         Ok(())
     }
 

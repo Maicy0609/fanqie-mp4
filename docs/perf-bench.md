@@ -186,9 +186,8 @@ LightSleep 34mA @5V）：字形直拷每翻页省 CPU 活跃
 1. TF 目录缓存 + BufWriter 逐段写：100 章同书
    create_dir_all 200 次（书目录+shelf 目录逐章）→ 2 次；
    章节文件不再整章拼 String。写失败失效缓存、重试
-   重建自愈。**索引逐章 persist 未改**——批末 persist
-   是耐久性语义变化（断电丢整批 local_latest 推进、
-   重下已落盘章），待 Maicy 拍板，不在本轮。
+   重建自愈。索引逐章 persist 当轮未改；2026-12-26
+   晚 Maicy 拍板批末写后已落地（见下节）。
 2. `library_payload` 深克隆整棵 payload 子树删除
    （`Value::take` 移动）。
 3. `deliver_chapter` 每章 `summary()` 全克隆只为计数
@@ -216,6 +215,7 @@ A/B（TF 模型落盘字节逐文件断言一致）。
 | UpdateFlow force_all 1500 章（summary 克隆） | 5567 µs | 4999 µs | 1.11× |
 | parse_chapter HTML 100 段 | 68.3 µs | 45.8 µs | 1.49× |
 | TF 模型 100 章+逐章索引（host FS） | 2702 µs | 1919 µs | 1.41× |
+| TF 模型 100 章索引批末写（写 100→1 次，host FS） | 2736 µs | 1147 µs | 2.39× |
 | 读章模型 6299 B（lossy 双拷贝） | 4.88 µs | 4.79 µs | ~1.0×（host 拷贝便宜，省的是 1 次分配+整章拷贝） |
 | HTTP body 模型 256 KiB/4 KiB chunk | 8.10 µs | 4.28 µs | 1.89× |
 
@@ -235,3 +235,16 @@ create_dir_all 要走目录项、相对更贵，200→2 次的
 收益是下载/翻章延迟与 RAM 峰值（payload 不再双份、
 body 不再 realloc 峰值、读章少一份整章拷贝）。
 上板后用 acceptance 计时点实测回填，估算不作结论。
+
+
+## 索引批末写（2026-12-26 晚，Maicy 拍板）
+
+整轮下载/同步期间书架索引只置脏，结束（成功/失败/
+中断）时写一次：100 章索引写 **100→1 次**。耐久性
+语义：下载中途断电丢整批 `local_latest` 推进，章节
+文件已落盘、重启后按旧索引重下覆盖，不丢书、不跳章
+（reader-core 恢复路径单测
+`batch_end_index_power_loss_recovers_by_redownload`）。
+下载 UI 全程常驻「下载中，请勿断电或关机」横条，
+完成/失败后消失。TF 模型基准已改批末写并断言写次数
+(100, 1) 与落盘字节一致。

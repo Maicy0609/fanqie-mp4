@@ -737,6 +737,31 @@ mod tests {
     }
 
     #[test]
+    fn batch_end_index_power_loss_recovers_by_redownload() {
+        // 索引批末写恢复路径：整轮下载 100 章期间索引
+        // 未落盘时断电，磁盘索引仍是旧 local_latest；
+        // 重启后书还在、待下载范围回到整批，重下覆盖
+        // 已落盘章节文件即可，不丢书、不跳章。
+        let mut shelf = Shelf::new();
+        shelf.add(book("111", 5, Some(105)));
+        let on_disk = shelf.to_index_string();
+        for chapter in 6..=105 {
+            assert!(shelf.mark_downloaded("111", chapter));
+        }
+        assert_eq!(shelf.get("111").unwrap().local_latest_chapter, 105);
+        // 断电：RAM 推进丢失，只剩旧索引。
+        let mut recovered = Shelf::parse_index(&on_disk).shelf;
+        let book = recovered.get("111").unwrap();
+        assert_eq!(book.local_latest_chapter, 5);
+        assert_eq!(book.pending_range(), Some(5..105));
+        // 重下整批后与断电前一致，批末写一次即持久化。
+        for chapter in 6..=105 {
+            assert!(recovered.mark_downloaded("111", chapter));
+        }
+        assert_eq!(recovered, shelf);
+    }
+
+    #[test]
     fn empty_shelf_round_trips() {
         let shelf = Shelf::new();
         assert_eq!(shelf.to_index_string(), "FQSHELF/1\n");
