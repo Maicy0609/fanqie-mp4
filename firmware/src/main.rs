@@ -495,8 +495,10 @@ fn reader_main() {
             );
             last_lockout_persist = Instant::now();
         }
-        // 非阅读屏周期重绘（扫描已用秒数/连接状态/锁屏冷却
-        // 倒计时靠它刷新；完整 UI 后改为状态变化才重绘）。
+        // 非阅读屏周期检查（500ms 节拍不变）：render_screen
+        // 内签名门控，内容没变跳过整屏重绘（静态屏零流量
+        // 省电），扫描秒数/连接状态/冷却倒计时/电量变化的
+        // 那一拍签名必然变、照常重绘，可见时序不变。
         if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
             render_screen(
                 &mut display,
@@ -1031,6 +1033,286 @@ fn tf_tier_flags(display: Option<&display::Display>) -> [bool; 3] {
     reader_core::FontSize::ALL.map(|tier| display.is_some_and(|d| d.fonts.has_tf_tier(tier.px())))
 }
 
+/// 非阅读屏内容签名：把 render_screen 即将画的这一帧的
+/// 全部可见决定因素逐项喂给签名构建器（口径见
+/// reader-core redraw 模块头）。阅读屏返回 None 不门控。
+///
+/// 审计口径（与 display.rs 各 render_* 入参逐项对表，
+/// 2026-12-26）：公共项 = 屏名 + 深色模式（主题）+ 电量
+/// 百分比（顶栏）+ TF 字库档位齐备情况（字形选择/空状态
+/// 文案/降级标注）；各屏再加其渲染入参。宁多勿漏：
+/// 不可见字段混入只多画一帧，可见字段漏掉会停在旧画面。
+/// 明确排除的不可见项：DirectoryState.origin（返回路径）、
+/// ServerKeyboard.return_to（返回目标）、密码明文（掩码时
+/// 只喂圆点数，见 write_text_input_visible）、书架/结果
+/// 列表的非可见页行（只喂总数+钳制页码+可见行，翻页或
+/// 总数变化签名必变）。
+#[allow(clippy::too_many_arguments)] // 与 render_screen 同一组状态借用
+fn screen_signature(
+    display: &display::Display,
+    screen: Screen,
+    wifi_service: Option<&wifi::WifiService>,
+    device_settings: &settings::Settings,
+    reading: Option<&ReadingSession>,
+    sync_service: &sync::SyncService,
+    ui_state: &UiState,
+    now_ms: u64,
+) -> Option<reader_core::FrameSignature> {
+    use reader_core::SignatureBuilder;
+    let mut sig = SignatureBuilder::new();
+    // 公共项：主题/顶栏电量/字库（每个 render_* 都用）。
+    sig.write_bool(device_settings.packed.dark_mode);
+    sig.write_opt_u64(device_settings.battery.percent().map(u64::from));
+    sig.write_usize(display.fonts.tf_tier_count());
+    for tier in reader_core::FontSize::ALL {
+        sig.write_bool(display.fonts.has_tf_tier(tier.px()));
+    }
+    match screen {
+        Screen::Reading => return None,
+        Screen::Lock => {
+            sig.tag("lock");
+            sig.write_usize(ui_state.pin_gate.entered());
+            sig.write_opt_str(ui_state.lock_error.as_deref());
+            // 冷却倒计时按显示的整秒喂（ceil，与渲染同式）。
+            let remaining_ms = ui_state.pin_gate.remaining_lockout_ms(now_ms);
+            sig.write_opt_u64((remaining_ms > 0).then(|| remaining_ms.div_ceil(1000)));
+        }
+        Screen::Home => sig.tag("home"),
+        Screen::Placeholder(app) => {
+            sig.tag("placeholder");
+            sig.write_u64(app as u64);
+        }
+        Screen::Directory => match (reading, ui_state.directory.as_ref()) {
+            (Some(session), Some(directory)) => {
+                sig.tag("directory");
+                sig.write_str(session.book_title());
+                sig.write_u64(u64::from(session.local_chapters()));
+                sig.write_opt_u64(session.remote_chapters().map(u64::from));
+                sig.write_u64(u64::from(session.chapter_index()));
+                sig.write_u64(match directory.mode {
+                    ui::DirectoryMode::List => 0,
+                    ui::DirectoryMode::Jump => 1,
+                });
+                sig.write_usize(directory.page);
+                sig.write_usize(directory.rows.len());
+                for row in &directory.rows {
+                    sig.write_u64(u64::from(row.chapter_index));
+                    sig.write_str(&row.title);
+                }
+                sig.write_str(&directory.input.text());
+                sig.write_opt_str(directory.notice.as_deref());
+            }
+            _ => sig.tag("reading-empty"),
+        },
+        Screen::DownloadPrompt => match reading {
+            Some(session) => {
+                sig.tag("download-prompt");
+                sig.write_str(session.book_title());
+                match session.download_prompt() {
+                    None => sig.write_bool(false),
+                    Some(prompt) => {
+                        sig.write_bool(true);
+                        sig.write_u64(u64::from(prompt.local_chapters));
+                        sig.write_u64(u64::from(prompt.remote_chapters));
+                    }
+                }
+            }
+            None => sig.tag("reading-empty"),
+        },
+        Screen::Shelf => {
+            sig.tag("shelf");
+            let books = sync_service.shelf_books();
+            let pages = books.len().div_ceil(ui::LIBRARY_PAGE_ROWS).max(1);
+            let page = ui_state.shelf_page.min(pages - 1);
+            sig.write_usize(books.len());
+            sig.write_usize(page);
+            sig.write_opt_str(
+                ui_state
+                    .shelf_notice
+                    .as_deref()
+                    .or_else(|| sync_service.shelf_notice()),
+            );
+            for book in books
+                .iter()
+                .skip(page * ui::LIBRARY_PAGE_ROWS)
+                .take(ui::LIBRARY_PAGE_ROWS)
+            {
+                sig.write_str(&book.book_id);
+                sig.write_str(&book.title);
+                sig.write_opt_str(book.author.as_deref());
+                sig.write_u64(u64::from(book.local_latest_chapter));
+                sig.write_opt_u64(book.remote_latest_chapter.map(u64::from));
+            }
+        }
+        Screen::Search => {
+            sig.tag("search");
+            sig.write_text_input_visible(&ui_state.search_input);
+            sig.write_pinyin_ime_visible(&ui_state.ime);
+            sig.write_opt_str(ui_state.search_notice.as_deref());
+        }
+        Screen::SearchResults => {
+            sig.tag("search-results");
+            let hits = sync_service.search_hits();
+            let pages = hits.len().div_ceil(ui::LIBRARY_PAGE_ROWS).max(1);
+            let page = ui_state.results_page.min(pages - 1);
+            sig.write_str(sync_service.search_query());
+            sig.write_usize(hits.len());
+            sig.write_usize(page);
+            sig.write_opt_str(ui_state.results_notice.as_deref());
+            for hit in hits
+                .iter()
+                .skip(page * ui::LIBRARY_PAGE_ROWS)
+                .take(ui::LIBRARY_PAGE_ROWS)
+            {
+                sig.write_str(&hit.book_id);
+                sig.write_str(&hit.title);
+                sig.write_opt_str(hit.author.as_deref());
+                sig.write_opt_u64(hit.word_count);
+                sig.write_opt_u64(hit.chapter_count);
+                // 「已在书架」高亮/标签由书架成员决定。
+                sig.write_bool(
+                    sync_service
+                        .shelf_books()
+                        .iter()
+                        .any(|book| book.book_id == hit.book_id),
+                );
+            }
+        }
+        Screen::Update => {
+            sig.tag("update");
+            sig.write_str(sync_service.update_headline());
+            sig.write_str(sync_service.update_detail());
+            sig.write_bool(sync_service.update_failed());
+        }
+        Screen::Settings => {
+            sig.tag("settings");
+            let wifi_label = match wifi_service {
+                None => "Wi-Fi 不可用".to_string(),
+                Some(service) => service
+                    .flow()
+                    .connected_ssid()
+                    .map(|ssid| format!("已连接 {ssid}"))
+                    .unwrap_or_else(|| "未连接".to_string()),
+            };
+            write_settings_visible(
+                &mut sig,
+                display,
+                device_settings,
+                &wifi_label,
+                wifi_service.and_then(|service| service.server_address()),
+                sync_service,
+                ui_state.settings_notice.as_deref(),
+            );
+        }
+        Screen::PinManage => sig.tag("pin-manage"),
+        Screen::PinSetup => {
+            sig.tag("pin-setup");
+            let (prompt, entered) = match ui_state.pin_setup.as_ref() {
+                Some(setup) => (pin_setup_prompt(setup.stage()), setup.entered()),
+                None => ("输入四位数 PIN", 0),
+            };
+            sig.write_str(prompt);
+            sig.write_usize(entered);
+            sig.write_opt_str(ui_state.pin_setup_error.as_deref());
+        }
+        Screen::Wifi => match wifi_service {
+            Some(service) => {
+                sig.tag("wifi");
+                sig.write_wifi_flow_visible(service.flow());
+            }
+            // 无 Wi-Fi 服务时 Wifi 屏渲染的是设置页（见
+            // render_screen），签名按设置页可见项喂，屏名
+            // 标签仍区分两屏、切换必重绘。
+            None => {
+                sig.tag("wifi-unavailable-settings");
+                write_settings_visible(
+                    &mut sig,
+                    display,
+                    device_settings,
+                    "Wi-Fi 不可用",
+                    None,
+                    sync_service,
+                    ui_state.settings_notice.as_deref(),
+                );
+            }
+        },
+        Screen::Sync => {
+            sig.tag("sync");
+            write_sync_state_visible(&mut sig, sync_service.state());
+            sig.write_opt_str(sync_service.notice());
+        }
+        Screen::ServerKeyboard { .. } => {
+            match wifi_service.and_then(|service| service.server_keyboard()) {
+                Some(keyboard) => {
+                    sig.tag("server-keyboard");
+                    sig.write_text_input_visible(keyboard);
+                    sig.write_opt_str(wifi_service.and_then(|s| s.server_notice()));
+                }
+                None => sig.tag("reading-empty"),
+            }
+        }
+    }
+    Some(sig.finish())
+}
+
+/// 设置页可见项（Settings 屏与 Wifi 无服务回退共用，
+/// 与 render_settings 入参逐项对应；sync 行文案由
+/// SyncState 确定性生成，喂状态本身等价）。
+fn write_settings_visible(
+    sig: &mut reader_core::SignatureBuilder,
+    display: &display::Display,
+    device_settings: &settings::Settings,
+    wifi_label: &str,
+    server: Option<&str>,
+    sync_service: &sync::SyncService,
+    notice: Option<&str>,
+) {
+    sig.write_str(pin_setting_label(device_settings));
+    sig.write_str(wake_setting_label(device_settings));
+    sig.write_usize(device_settings.packed.font_size.index());
+    sig.write_bool(
+        device_settings
+            .packed
+            .font_size
+            .is_degraded(display.fonts.has_tf_tier(device_settings.packed.font_px())),
+    );
+    sig.write_str(wifi_label);
+    sig.write_u64(u64::from(device_settings.packed.wifi_scan_timeout_secs));
+    sig.write_opt_str(server);
+    write_sync_state_visible(sig, sync_service.state());
+    sig.write_bool(device_settings.packed.dark_mode);
+    sig.write_opt_str(notice);
+}
+
+/// 同步状态可见投影：render_sync 横幅与设置页同步行
+/// 文案（SyncState::message）用到的全部字段。
+fn write_sync_state_visible(
+    sig: &mut reader_core::SignatureBuilder,
+    state: &sync_client::SyncState,
+) {
+    use sync_client::SyncState;
+    match state {
+        SyncState::Idle => sig.tag("sync-idle"),
+        SyncState::Running { stage } => {
+            sig.tag("sync-running");
+            sig.write_str(stage.label());
+        }
+        SyncState::Done(summary) => {
+            sig.tag("sync-done");
+            sig.write_usize(summary.shelf.len());
+            sig.write_usize(summary.adopted.len());
+            sig.write_usize(summary.kept_local);
+            sig.write_usize(summary.titles_enriched);
+            sig.write_usize(summary.titles_missing);
+        }
+        SyncState::Failed { stage, message } => {
+            sig.tag("sync-failed");
+            sig.write_str(stage.label());
+            sig.write_str(message);
+        }
+    }
+}
+
 /// 按当前屏渲染真文字界面并整帧刷新（字库见 font 模块：
 /// TF 三档为主、内置 16px 兜底）。参数是各屏渲染所需的
 /// 状态借用集合，拆结构体只会多一层转发，故放行参数个数。
@@ -1052,6 +1334,25 @@ fn render_screen(
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);
     display.set_battery_percent(device_settings.battery.percent());
+    // 非阅读屏签名门控：签名与已上屏帧相同说明这一帧逐
+    // 像素相同，跳过渲染+flush。阅读屏不门控（翻页/横幅
+    // 由点按直接驱动，签名为 None 照常画，render_reading
+    // 入口已 invalidate 门控基线，回非阅读屏必重绘）。
+    let signature = screen_signature(
+        display,
+        screen,
+        wifi_service,
+        device_settings,
+        reading,
+        sync_service,
+        ui_state,
+        now_ms,
+    );
+    if let Some(signature) = signature {
+        if !display.redraw_needed(signature) {
+            return;
+        }
+    }
     match screen {
         Screen::Lock => {
             let remaining_ms = ui_state.pin_gate.remaining_lockout_ms(now_ms);
@@ -1180,8 +1481,15 @@ fn render_screen(
             None => display.render_reading_empty(),
         },
     }
-    if let Err(e) = display.flush_full_frame() {
-        log::error!("frame flush failed: {e:?}");
+    match display.flush_full_frame() {
+        Ok(()) => {
+            // flush 成功才记账：失败时基线保持失效，下一
+            // 周期签名比对必然重试，不把失败帧当已上屏。
+            if let Some(signature) = signature {
+                display.mark_redrawn(signature);
+            }
+        }
+        Err(e) => log::error!("frame flush failed: {e:?}"),
     }
 }
 

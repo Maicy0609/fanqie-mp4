@@ -272,6 +272,12 @@ pub struct Display {
     /// 电量估计百分比（None=未校准，顶栏显示占位）。
     /// main 每次渲染前同步，模型在 reader-core battery。
     pub battery_percent: Option<u8>,
+    /// 非阅读屏重绘签名门控（reader-core redraw）：main
+    /// render_screen 算签名问 should_draw、flush 成功后
+    /// mark_drawn；每个 render_* 入口先 invalidate——
+    /// 门控外直接绘制（阅读页/PIN 抖动/阻塞进度）自动
+    /// 作废基线，调用方不可能忘记，回到非阅读屏必重绘。
+    redraw_gate: reader_core::RedrawGate,
     /// ST77922 脏区刷新：上一帧已推送内容（PSRAM 双缓冲，
     /// 多占 307200B，8MB PSRAM 可承受）。None=尚未整帧
     /// 推送过，下一次 flush 强制整帧。
@@ -310,6 +316,7 @@ impl Display {
                 fonts,
                 theme: reader_core::theme::LIGHT,
                 battery_percent: None,
+                redraw_gate: reader_core::RedrawGate::new(),
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 prev_frame: None,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
@@ -450,6 +457,7 @@ impl Display {
                 fonts,
                 theme: reader_core::theme::LIGHT,
                 battery_percent: None,
+                redraw_gate: reader_core::RedrawGate::new(),
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 prev_frame: None,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
@@ -478,6 +486,8 @@ impl Display {
     // qemu 分支 return 后真机代码被 cfg 掉，clippy 看成多余 return。
     #[cfg_attr(feature = "qemu", allow(clippy::needless_return))]
     pub fn set_display_on(&mut self, on: bool) -> Result<()> {
+        // 关屏再开后 GRAM 内容不保证与基线一致，作废门控。
+        self.redraw_gate.invalidate();
         // QEMU 虚拟面板 disp_on_off 返回 ESP_ERR_NOT_SUPPORTED
         // （组件源码实测），冒烟构建直接空操作。
         #[cfg(feature = "qemu")]
@@ -505,6 +515,20 @@ impl Display {
     /// 同步电量估计百分比（下一次 render 生效）。
     pub fn set_battery_percent(&mut self, percent: Option<u8>) {
         self.battery_percent = percent;
+    }
+
+    /// 非阅读屏门控：本帧签名与已上屏帧相同则返回 false，
+    /// 调用方跳过渲染+flush（静态屏零 fill/diff/QSPI 流量）。
+    /// 签名口径见 reader-core redraw 与 main 的
+    /// screen_signature 审计注释。
+    pub fn redraw_needed(&mut self, signature: reader_core::FrameSignature) -> bool {
+        self.redraw_gate.should_draw(signature)
+    }
+
+    /// 门控帧已成功 flush 上屏：记为新基线。flush 失败
+    /// 不许调，下一周期签名比对必然重试。
+    pub fn mark_redrawn(&mut self, signature: reader_core::FrameSignature) {
+        self.redraw_gate.mark_drawn(signature);
     }
 
     /// 刷新当前帧。旧板/QEMU：整宽条带自上而下连续发送
@@ -746,6 +770,8 @@ impl Display {
     /// **禁止**用 DTSB(0x4F) Deep Standby（RESX=EN 同网）。
     #[allow(dead_code)]
     pub fn set_sleep(&mut self, sleep: bool) -> Result<()> {
+        // 休眠唤醒后同 set_display_on：作废门控基线。
+        self.redraw_gate.invalidate();
         #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
         unsafe {
             let cmd = if sleep { 0x10 } else { 0x11 };
@@ -841,6 +867,8 @@ impl Display {
         session: &reader_core::ReadingSession,
         degraded_tier: Option<reader_core::FontSize>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         // 顶栏放不下「书名 · 章节名」时只留章节名，
         // 不截出半截省略号（书名在书架/底栏章数可辨）。
@@ -977,6 +1005,8 @@ impl Display {
     /// 阅读页空状态：尚未打开任何书（无书签/书签失效时
     /// 开机直达书架，这里只作兜底画面，不许白屏无提示）。
     pub fn render_reading_empty(&mut self) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("电子书");
         self.draw_centered("尚未打开书籍", 210, 20, self.theme.ink565());
@@ -1002,6 +1032,8 @@ impl Display {
         cooldown_remaining_secs: Option<u64>,
         dot_offset: i32,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         let status = match cooldown_remaining_secs {
             Some(secs) => format!("输错次数过多，请在 {}:{:02} 后重试", secs / 60, secs % 60),
             None => error.unwrap_or_default().to_string(),
@@ -1022,6 +1054,8 @@ impl Display {
     /// 中间功能键是「取消」（放弃流程回设置），标题/提示随
     /// PinSetup 阶段由 main 给。
     pub fn render_pin_setup(&mut self, prompt: &str, entered: usize, error: Option<&str>) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.render_pin_entry(
             "锁屏 PIN",
             prompt,
@@ -1126,6 +1160,8 @@ impl Display {
     /// 网格本身就是导航。图标是色块 + 大字字形，无图片资产；
     /// 颜色全走 theme token（电子书强调色、占位格弱化）。
     pub fn render_home(&mut self) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("主屏");
         self.draw_centered("番茄阅读器", 64, 22, self.theme.ink565());
@@ -1202,6 +1238,8 @@ impl Display {
     /// 占位应用页：「敬请期待」大字 + 返回主屏大按钮
     /// （几何 ui::placeholder_back_rect，与命中共用）。
     pub fn render_placeholder(&mut self, app: reader_core::AppId) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         let entry = reader_core::app_entry(app);
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar(entry.name);
@@ -1219,6 +1257,8 @@ impl Display {
     /// PIN 管理页（已设 PIN 时点设置行进入）：更改 / 关闭 /
     /// 返回设置，纵向大按钮（几何 ui::pin_manage_button_rect）。
     pub fn render_pin_manage(&mut self) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("锁屏 PIN");
         self.draw_centered("锁屏 PIN 已设置", 104, 24, self.theme.ink565());
@@ -1254,6 +1294,8 @@ impl Display {
         dark_mode: bool,
         notice: Option<&str>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("设置");
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
@@ -1429,6 +1471,8 @@ impl Display {
     /// Wi-Fi 屏真文字版：按 WifiFlow 状态画列表/键盘/状态子屏，
     /// 几何全部来自 reader-core，与 ui::wifi_tap_at 命中共用。
     pub fn render_wifi(&mut self, flow: &reader_core::WifiFlow) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         use reader_core::wifi::WifiState;
         match flow.state() {
             WifiState::Idle | WifiState::Scanning => self.render_wifi_list(flow),
@@ -1646,6 +1690,8 @@ impl Display {
         input: &reader_core::TextInput,
         error: Option<&str>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         use reader_core::keyboard::{
             input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,
             reveal_button_rect, KeyKind, KeyboardPage, ShiftState,
@@ -1859,6 +1905,8 @@ impl Display {
     /// Wi-Fi 服务不可用）：有值时横幅直接显示原因，
     /// 不许只进串口日志让点按看起来没反应。
     pub fn render_sync(&mut self, state: &sync_client::SyncState, notice: Option<&str>) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         use sync_client::SyncState;
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("手动同步");
@@ -1940,6 +1988,8 @@ impl Display {
         page: usize,
         notice: Option<&str>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地书架");
         for (index, label) in ["搜索", "更新", "目录", "阅读", "设置", "主屏"]
@@ -2026,6 +2076,8 @@ impl Display {
         input_text: &str,
         notice: Option<&str>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         let title = format!("目录 · {}", session.book_title());
         let title = self.truncate(&title, 13, 232);
@@ -2263,6 +2315,8 @@ impl Display {
         notice: Option<&str>,
         shelf: &[reader_core::shelf::LocalBook],
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("搜索结果");
         self.draw_button(crate::ui::results_back_rect(), "返回书架", false);
@@ -2359,6 +2413,8 @@ impl Display {
     /// 本方法刷屏；完成/失败后停在本屏等点按。几何与
     /// 命中同在 ui 模块，颜色全走 theme token。
     pub fn render_update(&mut self, headline: &str, detail: &str, failed: bool) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("一键更新");
         let banner = crate::ui::update_banner_rect();
@@ -2427,6 +2483,8 @@ impl Display {
     /// 与命中同在 ui 模块，颜色全走 theme token，
     /// 深色模式不漏浅色块。
     pub fn render_download_prompt(&mut self, session: &reader_core::ReadingSession) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地已读完");
         let banner = crate::ui::update_banner_rect();
@@ -2493,6 +2551,8 @@ impl Display {
     /// 通用阻塞进度屏（连 Wi-Fi/搜索中）：大横幅标题+
     /// 细节，阻塞期间回调刷屏，无按钮（不可取消）。
     pub fn render_progress(&mut self, headline: &str, detail: &str) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("请稍候");
         let banner = crate::ui::update_banner_rect();
@@ -2557,6 +2617,8 @@ impl Display {
         ime: &reader_core::PinyinIme,
         error: Option<&str>,
     ) {
+        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
+        self.redraw_gate.invalidate();
         use reader_core::keyboard::{KeyKind, ShiftState};
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("搜索小说");
