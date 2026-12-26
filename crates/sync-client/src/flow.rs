@@ -838,10 +838,18 @@ impl UpdateFlow {
                 .iter()
                 .filter(|w| !w.downloaded_chapters.is_empty())
                 .count(),
-            chapters_downloaded: self.books.iter().map(|w| w.downloaded_chapters.len()).sum(),
+            chapters_downloaded: self.chapters_downloaded_total(),
             per_book,
             skipped_book_ids: self.skipped_book_ids.clone(),
         }
+    }
+
+    /// 已下载章数总计（只计数，不克隆 per_book）：
+    /// deliver_chapter 每章上报进度只用这个数，旧实现
+    /// 每章调 summary() 全克隆每本书的结果（含
+    /// downloaded_chapters Vec 随章数增长）纯属浪费。
+    fn chapters_downloaded_total(&self) -> usize {
+        self.books.iter().map(|w| w.downloaded_chapters.len()).sum()
     }
 
     /// 设置/更换配置。更新进行中拒绝更换。
@@ -1313,7 +1321,7 @@ impl UpdateFlow {
             chapter_total,
             pending_pos,
             pending_total,
-            chapters_downloaded_total: self.summary().chapters_downloaded,
+            chapters_downloaded_total: self.chapters_downloaded_total(),
         });
     }
 
