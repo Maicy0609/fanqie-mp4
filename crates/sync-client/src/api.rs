@@ -750,12 +750,15 @@ fn check_business_code(value: &Value) -> Result<(), SyncError> {
 /// payload}`，上游失败时 payload 为 null 并带 error——
 /// 文档明确要求客户端检查包装，不能只看 HTTP 状态。
 fn library_payload(status: u16, body: &[u8]) -> Result<Value, SyncError> {
-    let value = parse_body(status, body)?;
+    let mut value = parse_body(status, body)?;
     check_business_code(&value)?;
-    match value.get("payload") {
+    match value.get_mut("payload") {
         Some(payload) if !payload.is_null() => {
             check_business_code(payload)?;
-            Ok(payload.clone())
+            // take 移动整棵 payload 子树，不深克隆（书架/
+            // 进度 payload 可达上百 KB，克隆是纯浪费）；
+            // 原位置留 Null，value 随即丢弃，结果不变。
+            Ok(payload.take())
         }
         _ => {
             let message = value
@@ -1344,55 +1347,97 @@ pub fn parse_chapters_batch(
 /// 标签、解常见实体、去首尾空白、丢空段。手写小解析，
 /// 不引 HTML 库（设备端体积）；畸形标签不 panic。
 fn html_to_paragraphs(raw: &str) -> Vec<String> {
+    // 字节扫描 + 切片拷贝：普通文本整段 slice push_str，
+    // 标签名进栈上小数组、实体借用切片，逐 char 与小
+    // 分配全免。语义与旧逐 char 实现逐字节一致（含
+    // 畸形标签/实体截断等边角），差分测试
+    // html_to_paragraphs_matches_reference 锁定。
+    // '<'/'&'/'\n' 都是 ASCII，UTF-8 多字节序列的
+    // 字节恒 >= 0x80，字节扫描不会切碎字符，切片
+    // 边界恒在字符边界上。
+    let bytes = raw.as_bytes();
     let mut paragraphs = Vec::new();
     let mut current = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '<' => {
-                // 收集标签名（字母/数字），判断是否切段。
-                let mut tag = String::new();
+    let mut run_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                current.push_str(&raw[run_start..i]);
+                push_paragraph(&mut paragraphs, &mut current);
+                i += 1;
+                run_start = i;
+            }
+            b'<' => {
+                current.push_str(&raw[run_start..i]);
+                // 收集标签名（字母/数字，至多 8 字节小写），
+                // 判断是否切段；与旧实现同口径：'/' 只在
+                // 标签名为空时记 closing，其余字节忽略。
+                let mut tag = [0u8; 8];
+                let mut tag_len = 0usize;
                 let mut closing = false;
-                for tc in chars.by_ref() {
-                    if tc == '>' {
-                        break;
-                    }
-                    if tc == '/' && tag.is_empty() {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'>' {
+                    let tc = bytes[j];
+                    if tc == b'/' && tag_len == 0 {
                         closing = true;
-                    } else if tc.is_ascii_alphanumeric() && tag.len() < 8 {
-                        tag.push(tc.to_ascii_lowercase());
+                    } else if tc.is_ascii_alphanumeric() && tag_len < 8 {
+                        tag[tag_len] = tc.to_ascii_lowercase();
+                        tag_len += 1;
                     }
+                    j += 1;
                 }
-                if (tag == "p" && closing) || tag == "br" {
+                if j < bytes.len() {
+                    j += 1; // 吞掉 '>'
+                }
+                let tag = &tag[..tag_len];
+                if (tag == b"p" && closing) || tag == b"br" {
                     push_paragraph(&mut paragraphs, &mut current);
                 }
+                i = j;
+                run_start = i;
             }
-            '&' => {
-                let mut entity = String::new();
-                for ec in chars.by_ref() {
-                    if ec == ';' || entity.len() > 8 {
+            b'&' => {
+                current.push_str(&raw[run_start..i]);
+                // 实体消费口径与旧实现一致：逐 char 收集，
+                // 遇 ';' 结束；收集长度（字节）超过 8 后
+                // 再来一个 char 就截断且该 char 被吞掉；
+                // EOF 未闭合也按收集到的内容判定。
+                let entity_start = i + 1;
+                let mut entity_end = entity_start;
+                let mut j = entity_start;
+                for ec in raw[entity_start..].chars() {
+                    if ec == ';' {
+                        j += 1;
                         break;
                     }
-                    entity.push(ec);
+                    if entity_end - entity_start > 8 {
+                        j += ec.len_utf8();
+                        break;
+                    }
+                    entity_end += ec.len_utf8();
+                    j = entity_end;
                 }
-                match entity.as_str() {
+                match &raw[entity_start..entity_end] {
                     "amp" => current.push('&'),
                     "lt" => current.push('<'),
                     "gt" => current.push('>'),
                     "quot" => current.push('"'),
                     "apos" | "#39" => current.push('\''),
                     "nbsp" => current.push(' '),
-                    _ => {
+                    entity => {
                         current.push('&');
-                        current.push_str(&entity);
+                        current.push_str(entity);
                         current.push(';');
                     }
                 }
+                i = j;
+                run_start = i;
             }
-            '\n' => push_paragraph(&mut paragraphs, &mut current),
-            _ => current.push(c),
+            _ => i += 1,
         }
     }
+    current.push_str(&raw[run_start..]);
     push_paragraph(&mut paragraphs, &mut current);
     paragraphs
 }
@@ -2026,6 +2071,142 @@ mod tests {
             parse_chapters_batch(500, b"{}", "111", &["9001"]),
             Err(SyncError::Http { status: 500 })
         );
+    }
+
+    /// 旧逐 char 实现原样保留作差分 reference：字节扫描
+    /// 版输出必须与它逐字节一致（含畸形标签/实体截断）。
+    fn html_to_paragraphs_reference(raw: &str) -> Vec<String> {
+        let mut paragraphs = Vec::new();
+        let mut current = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '<' => {
+                    let mut tag = String::new();
+                    let mut closing = false;
+                    for tc in chars.by_ref() {
+                        if tc == '>' {
+                            break;
+                        }
+                        if tc == '/' && tag.is_empty() {
+                            closing = true;
+                        } else if tc.is_ascii_alphanumeric() && tag.len() < 8 {
+                            tag.push(tc.to_ascii_lowercase());
+                        }
+                    }
+                    if (tag == "p" && closing) || tag == "br" {
+                        push_paragraph(&mut paragraphs, &mut current);
+                    }
+                }
+                '&' => {
+                    let mut entity = String::new();
+                    for ec in chars.by_ref() {
+                        if ec == ';' || entity.len() > 8 {
+                            break;
+                        }
+                        entity.push(ec);
+                    }
+                    match entity.as_str() {
+                        "amp" => current.push('&'),
+                        "lt" => current.push('<'),
+                        "gt" => current.push('>'),
+                        "quot" => current.push('"'),
+                        "apos" | "#39" => current.push('\''),
+                        "nbsp" => current.push(' '),
+                        _ => {
+                            current.push('&');
+                            current.push_str(&entity);
+                            current.push(';');
+                        }
+                    }
+                }
+                '\n' => push_paragraph(&mut paragraphs, &mut current),
+                _ => current.push(c),
+            }
+        }
+        push_paragraph(&mut paragraphs, &mut current);
+        paragraphs
+    }
+
+    #[test]
+    fn html_to_paragraphs_matches_reference() {
+        // 固定边角语料 + 确定性伪随机片段组合（LCG，
+        // 无外部依赖）：畸形标签、实体截断/未闭合、
+        // 多字节实体、空白修剪全覆盖。
+        let fragments = [
+            "<p>",
+            "</p>",
+            "<p idx=\"3\">",
+            "</P >",
+            "<P>",
+            "<br>",
+            "<br/>",
+            "</br>",
+            "<div class=\"x\">",
+            "</div>",
+            "<p",
+            "</",
+            "<>",
+            "</>",
+            "<123456789>",
+            "<p/>",
+            "a<b",
+            "&amp;",
+            "&amp",
+            "&lt;",
+            "&gt;",
+            "&quot;",
+            "&apos;",
+            "&#39;",
+            "&nbsp;",
+            "&unknown;",
+            "&abcdefghij;",
+            "&abcdefghijk",
+            "&;",
+            "&",
+            "中文正文",
+            "  ",
+            "\n",
+            "\r\n",
+            "\u{3000}",
+            "他说：",
+            "&中文中文中文;",
+            "&中文字超过八个字节;",
+            "😀",
+            "<span>字</span>",
+            "第一段。",
+            "\t",
+            "&ampx;",
+            "< p>",
+            "</ p>",
+            "<bR>",
+            "尾巴",
+        ];
+        let mut cases: Vec<String> = fragments.iter().map(|f| String::from(*f)).collect();
+        cases.push(String::new());
+        cases.push(String::from("<p>第一段&amp;第二段</p><p>第三段</p>"));
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..3000 {
+            let count = 1 + (next() % 8) as usize;
+            let mut case = String::new();
+            for _ in 0..count {
+                case.push_str(fragments[(next() as usize) % fragments.len()]);
+            }
+            cases.push(case);
+        }
+        for case in &cases {
+            assert_eq!(
+                html_to_paragraphs(case),
+                html_to_paragraphs_reference(case),
+                "mismatch on {case:?}"
+            );
+        }
     }
 
     #[test]
