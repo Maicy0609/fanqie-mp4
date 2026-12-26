@@ -58,7 +58,7 @@
 | 屏幕 | 3.5" 320×480 IPS，AXS15231B QSPI，电容触摸（I²C 0x3B，INT=GPIO3 待实测） |
 | 存储 | TF 卡（SDMMC 1-bit：CLK=12、CMD=11、D0=13） |
 | 供电 | 路线 A 全插接薄版，见下 |
-| 整机 | 约 95×62×16~18mm、145~155g【估算】；BOM 约 ¥150~210【估算，未核价】 |
+| 整机 | 带壳默认参数 66.6×99.1×19.8mm（16~18mm 为厚度目标，差在主板含屏厚估算，见 hardware.md）；重量含壳约 166~177g【估算】；BOM 合计约 ¥152~219【估算，未核价】 |
 
 引脚表、strapping 注意事项、功耗预算见 [docs/hardware.md](docs/hardware.md)。
 
@@ -83,9 +83,17 @@
   （新批次 D1 位疑似改 0Ω，若属实余量风险消失，同样要实测确认）。
 - **JST 极性先查、防反接**：JST 极性不统一，插前对红黑线与板上标注，
   反接烧板；电芯插头规格须与充放电板电池座匹配。
-- **充放电板须带充电指示灯**：无电量计，靠指示灯判充满、再在设置页
-  「充满重置电量」校准电量估计；同时须具备 JST 电池座、螺丝端子
-  5V 输出、USB-C 充电，升压常开、无小电流断电逻辑。
+- **充电指示灯是硬要求**：无电量计、主板又无 VBUS 感测（固件
+  感知不到 USB 插入/充电），靠指示灯判充满、再在设置页
+  「充满重置电量」校准电量估计，无指示灯的板子直接不选；
+  同时须具备 JST 电池座、螺丝端子 5V 输出、USB-C 充电，
+  升压常开、无小电流断电逻辑。
+- **主板 Type-C 的 CC 无 Rd（基线口径）**：原理图 V1.0 未接
+  5.1kΩ Rd，PD 头/部分电脑 C 口可能不给电；新批次疑似已加
+  CC 下拉、待实测确认，确认前刷机用 USB-A 口 + A-to-C 线。
+- **外壳骨架**：`case/` OpenSCAD 参数化模型（默认带壳
+  66.6×99.1×19.8mm），主板实测厚度/孔位后改参数再代工打印，
+  见 [case/README.md](case/README.md)。
 
 **IP5306 在链路中间**是这条路线的命门：它在 VIN 有电时是否保持 VOUT
 常开，datasheet 没有原文保证，是到货**第一验收项**（真实睡眠电流下
@@ -115,17 +123,19 @@ fanqie-mp4/
 │   ├── reader-core/     # 平台无关核心：中文排版分页、书签、状态机、电量估计
 │   └── sync-client/     # 同步客户端：对 fanqie-api-collection 的 HTTP 接口
 ├── sim/                 # 电脑模拟器：320×480 帧缓冲，离屏 PNG / 窗口模式
+├── case/                # OpenSCAD 外壳参数化骨架（默认带壳 66.6×99.1×19.8mm，实测后定版）
 ├── tools/
-│   └── epub2txt/        # EPUB 转设备本地书文件（host 工具）
+│   ├── epub2txt/        # EPUB 转设备本地书文件（host 工具）
+│   └── sync-probe/      # 同步只读联调 host 工具（连自托管服务验证接口形状）
 └── docs/
     ├── hardware.md      # 引脚表、strapping、供电链（全插接薄版方案书摘要）
-    ├── acceptance.md    # 到货验收清单（10 项，顺序即优先级）
+    ├── acceptance.md    # 到货验收清单（11 项，0~10，顺序即优先级）+ 验收固件入口
     ├── flashing.md      # 刷写指南（未上真机，逐处标注依据）
     ├── sync-protocol.md # 与 fanqie-api-collection 的同步协议
     ├── qemu.md          # QEMU 模拟冒烟
     ├── font-subset.md   # 中文字体子集方案与体积预算
     ├── ui.md            # UI 规范：状态流转、控件尺寸、锁屏 PIN/冷却、数字输入法
-    └── ui-preview.html  # UI 实现对照稿（320×480，浏览器直接打开）
+    └── ui-preview.html  # UI 旧稿对照（尺寸口径已作废，见页内横幅；现行口径看 ui.md）
 ```
 
 ## 构建
@@ -147,9 +157,9 @@ cargo run -- --screen home     # 主屏（2×2 应用方格）-> sim-home.png
 cargo run --features window -- --window   # 窗口模式：←/→/空格/左右 1/3 点击翻页，Esc 退出
 ```
 
-UI 口径（[docs/ui.md](docs/ui.md) + [docs/ui-preview.html](docs/ui-preview.html)
-六屏对照稿）：锁屏 → 主屏 → 电子书（书架/阅读/目录/设置）。锁屏为四位
-PIN（默认无密码自动跳过、只存加盐 hash 不做真加密；输错抖动清空，
+UI 口径（[docs/ui.md](docs/ui.md) 为准；[docs/ui-preview.html](docs/ui-preview.html)
+是尺寸口径已作废的旧稿）：锁屏 → 主屏 → 电子书（书架/阅读/目录/设置）。锁屏为四位
+PIN（默认无密码自动跳过、只存固定域分隔 FNV hash、无随机 salt，不做真加密；输错抖动清空，
 连续错 3 次起冷却 1→5→10 分钟封顶、键盘置灰倒计时、重启不能绕过）；
 主屏 2×2 应用方格 104×104px，第一格电子书、其余占位格点进「敬请期待」；
 深睡唤醒目标可设置（默认回阅读页 / 回锁屏）。320×480 米白底 `#f7f3ea`、
@@ -174,8 +184,11 @@ PIN（默认无密码自动跳过、只存加盐 hash 不做真加密；输错�
 
 ## 验收清单（摘要）
 
-硬件到货后按顺序测，完整版见 [docs/acceptance.md](docs/acceptance.md)：
+硬件到货后按顺序测，共 **11 项（0~10）**，完整版与验收固件
+（`firmware --features acceptance`，串口菜单 + 心跳/ADC/INT
+计数配合仪表记录）见 [docs/acceptance.md](docs/acceptance.md)：
 
+0. JST 极性与外观先查（极性没确认不许上电）
 1. IP5306 在 VIN 供电时 VOUT 长时间不断电（路线 A 命门）
 2. 供电链压降与批次差异（5.0V 充放电板输出经 D1 后 VIN 余量、
    CC 下拉 / D1 是否已改版、JST 极性）

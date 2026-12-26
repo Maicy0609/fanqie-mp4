@@ -75,10 +75,11 @@ esp-idf-svc = { version = "=0.54.2", features = ["std", "native"] }
 embuild = "0.33"
 
 [package.metadata.esp-idf-sys]
-# ESP-IDF 版本：AXS15231B 组件要求 IDF >= 5.3。原钉 v5.5.5，
-# 但 esp-idf-sys 0.39.0 的 libc 检查与 IDF 5.5 头文件不兼容
-# （check_functions!(flock) 在 libc crate 中找不到 flock，
-# 2026-12-24 实测编译失败），降到 v5.3.4 钉住保证可复现；
+# ESP-IDF 版本：AXS15231B 组件要求 IDF >= 5.3，现行钉 v5.4.3
+# （与 .cargo/config.toml 的 ESP_IDF_VERSION 保持一致）。原钉
+# v5.5.5，但 esp-idf-sys 0.39.0 的 libc 检查与 IDF 5.5 头文件
+# 不兼容（check_functions!(flock) 在 libc crate 中找不到 flock，
+# 2026-12-24 实测编译失败），故降到 v5.4.3 钉住保证可复现；
 # 升级前先验证 esp-idf-sys 与目标 IDF 的 libc 检查兼容性。
 esp_idf_version = "tag:v5.4.3"
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]

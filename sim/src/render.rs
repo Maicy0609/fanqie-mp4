@@ -586,8 +586,9 @@ pub fn render_catalog_jump(
 //
 // Only shown when a PIN has been set in 设置; with no PIN (the
 // default) boot goes straight to the home screen and this screen is
-// skipped entirely. The PIN itself is never stored — only a salted
-// hash — and this is a casual-access barrier, not real encryption
+// skipped entirely. The PIN itself is never stored — only a fixed
+// domain-separated FNV hash (no random salt; reader-core pin) —
+// and this is a casual-access barrier, not real encryption
 // (a 4-digit space is tiny; docs/ui.md「锁屏 PIN 规则」).
 //
 // Wrong PIN: dots shake and clear. Escalating cooldown (iPhone-style):

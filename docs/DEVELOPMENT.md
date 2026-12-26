@@ -40,42 +40,51 @@
 
 ### 3. 通过全部检查才提交
 
-本仓分四层，门禁按层跑全；改哪层至少跑哪层，跨层改动全跑：
+本仓分层如下，门禁按层跑全；改哪层至少跑哪层，跨层改动全跑。
+以下命令均从仓库根目录起、每段用子 shell 切目录，可整段粘贴连跑：
 
 ```bash
 # crates/reader-core（纯 Rust 逻辑，host 可测）
-cd crates/reader-core
-cargo fmt -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+(cd crates/reader-core && cargo fmt -- --check && \
+  cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 
 # crates/sync-client（同步客户端纯逻辑，host 可测）
-cd crates/sync-client
-cargo fmt -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+(cd crates/sync-client && cargo fmt -- --check && \
+  cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 
 # sim（电脑模拟器）
-cd sim
-cargo fmt -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+(cd sim && cargo fmt -- --check && \
+  cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 
-# firmware（esp-idf-svc，底下 ESP-IDF/FreeRTOS）
+# firmware（esp-idf-svc，底下 ESP-IDF v5.4.3/FreeRTOS）
 source ~/export-esp.sh
-cd firmware
-cargo fmt -- --check
-cargo clippy --release --locked -- -D warnings
-cargo build --release --locked
+(cd firmware && cargo fmt -- --check && \
+  cargo clippy --release --locked -- -D warnings && \
+  cargo build --release --locked && \
+  cargo clippy --release --locked --features qemu -- -D warnings && \
+  cargo build --release --locked --features qemu && \
+  cargo clippy --release --locked --features acceptance -- -D warnings && \
+  cargo build --release --locked --features acceptance)
+# 上面含 QEMU 冒烟版与硬件验收版（改固件时三版都过；
+# qemu 版绝不能烧真机，acceptance 版见 docs/acceptance.md）
+
+# tools/epub2txt（EPUB 转本地书 host 工具）
+(cd tools/epub2txt && cargo fmt -- --check && \
+  cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+
+# case（OpenSCAD 外壳骨架；需 openscad CLI，生成 STL 即过）
+(cd case && ./build.sh)
 ```
 
 - 纯文档修正可说明未跑代码门禁的原因。
 - firmware 编译通过只证明能编译，不证明能上板运行；未上板验证的
   结论（引脚、初始化表、睡眠唤醒、电流）必须如实标注「未验证」，
   不许把推断写成实测。
-- UI 改动须开无头浏览器/离屏渲染截图冒烟（`docs/ui-preview.html`
-  对照稿 + sim 离屏 PNG），界面响应式、控件大目标（可点区域
-  ≥48px、列表行 ≥56px），文案不堆密字。
+- UI 改动须开无头浏览器/离屏渲染截图冒烟（sim 离屏 PNG 为准，
+  `docs/ui-preview.html` 是旧稿、只作历史对照），界面响应式、
+  控件按真机物理尺寸（可点区域高 40~46px、列表行高 40px、
+  双行书架行 44px、数字键 64×44px，细则见 `docs/ui.md`），
+  文案不堆密字。
 
 **代码风格检查**：除 `clippy -D warnings` 外，提交前自查一遍 diff ——
 注释是否解释了「为什么」而不是「是什么」、是否有遗留的调试输出、
