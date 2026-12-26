@@ -13,9 +13,11 @@
 //! 静态约 13mA）：阅读亮屏约 56~79mA 取 68mA，light sleep
 //! 约 30~38mA 取 34mA，deep sleep 以功放静态为主取 15mA，
 //! 关机（物理断电）为 0。可用能量 = 电芯 3000mAh × 3.7V
-//! × 85% 可用系数 = 9435mWh（升压损耗含在电流参数与可用
-//! 系数的保守取值里）。这些都是估算，真机电流实测后只改
-//! 本模块常量即可重新校准，不动调用方。
+//! × 85% 可用系数 × 85% 升压效率 = 8020mWh（5V 侧口径，
+//! 与 docs/hardware.md 续航表同源；电流参数也是 5V 侧，
+//! 两边必须同口径，漏乘升压效率会把续航高估约 18%）。
+//! 这些都是估算，真机电流实测后只改本模块常量即可重新
+//! 校准，不动调用方。
 //!
 //! # 误差来源（UI 必须标注「估」）
 //!
@@ -39,10 +41,15 @@
 pub const CELL_CAPACITY_MAH: u32 = 3000;
 /// 电芯标称电压（mV）。
 pub const CELL_VOLTAGE_MV: u32 = 3700;
-/// 可用能量系数（%）：不放到截止电压、升压损耗的保守折算。
+/// 可用能量系数（%）：不放到截止电压的保守折算。
 pub const USABLE_PERCENT: u32 = 85;
-/// 可用能量（mWh）= 3000 × 3.7 × 85% = 9435。
-pub const USABLE_MWH: u32 = CELL_CAPACITY_MAH * CELL_VOLTAGE_MV / 1000 * USABLE_PERCENT / 100;
+/// 充放电一体板升压效率（%）：电芯能量折到 5V 侧的损耗。
+pub const BOOST_EFFICIENCY_PERCENT: u32 = 85;
+/// 可用能量（mWh，5V 侧）= 3000 × 3.7 × 85% × 85%
+/// = 8019.75，四舍五入 8020。
+pub const USABLE_MWH: u32 =
+    (CELL_CAPACITY_MAH * CELL_VOLTAGE_MV / 1000 * USABLE_PERCENT * BOOST_EFFICIENCY_PERCENT + 5000)
+        / 10000;
 
 /// 低电提醒阈值（%）：估计剩余 ≤ 此值状态栏变色提醒充电。
 pub const LOW_BATTERY_PERCENT: u8 = 20;
@@ -184,8 +191,9 @@ mod tests {
 
     #[test]
     fn usable_energy_matches_scheme() {
-        // 3000mAh × 3.7V = 11.1Wh，可用 85% = 9435mWh。
-        assert_eq!(USABLE_MWH, 9435);
+        // 3000mAh × 3.7V = 11.1Wh，可用 85% × 升压 85%
+        // = 8019.75mWh，四舍五入 8020（5V 侧口径）。
+        assert_eq!(USABLE_MWH, 8020);
     }
 
     #[test]
@@ -210,15 +218,21 @@ mod tests {
 
     #[test]
     fn active_reading_drains_at_scheme_rate() {
-        // 阅读 68mA@5V = 340mW，9435mWh 约 27.7 小时
-        // （方案书保守口径 20~29h 区间内）。
+        // 阅读中值 68mA@5V = 340mW，8020mWh 约 23.6 小时
+        // （方案书保守口径 20~29h 区间内）；light sleep
+        // 中值 34mA@5V = 170mW，约 47.2 小时（42~53h 内）。
+        // 十分位四舍五入：(8020×10 + 功率/2) / 功率。
+        let active_mw = PowerState::Active.current_ma() * 5;
+        assert_eq!((USABLE_MWH * 10 + active_mw / 2) / active_mw, 236, "23.6h");
+        let light_mw = PowerState::LightSleep.current_ma() * 5;
+        assert_eq!((USABLE_MWH * 10 + light_mw / 2) / light_mw, 472, "47.2h");
         let mut est = BatteryEstimate::uncalibrated();
         est.reset_full();
         est.accumulate(PowerState::Active, 3600);
         assert_eq!(est.consumed_mwh(), 340);
         assert_eq!(est.percent(), Some(96));
-        est.accumulate(PowerState::Active, 3600 * 26);
-        assert_eq!(est.percent(), Some(3), "剩余 255/9435 ≈ 2.7% 四舍五入");
+        est.accumulate(PowerState::Active, 3600 * 21);
+        assert_eq!(est.percent(), Some(7), "剩余 540/8020 ≈ 6.7% 四舍五入");
     }
 
     #[test]

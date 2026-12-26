@@ -477,7 +477,7 @@ pub fn render_catalog_list(
         draw_big_button(
             fb,
             renderer,
-            CoreRect::new(6 + index as u16 * 106, 32, 100, 40),
+            CoreRect::new(8 + index as u16 * 104, 32, 96, 40),
             label,
             index == 0,
         );
@@ -1496,7 +1496,7 @@ pub fn render_sync(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &SyncFlo
     let (bg, fg) = match flow.state() {
         SyncState::Idle => (fb.theme.surface, fb.theme.ink),
         SyncState::Running { .. } | SyncState::Done(_) => (fb.theme.accent, fb.theme.on_accent),
-        SyncState::Failed { .. } => (fb.theme.ink, fb.theme.on_accent),
+        SyncState::Failed { .. } => (fb.theme.banner_bg(), fb.theme.banner_fg()),
     };
     fb.fill_rect(
         banner.x as i32,

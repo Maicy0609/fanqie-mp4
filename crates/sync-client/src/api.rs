@@ -1127,6 +1127,14 @@ pub fn parse_directory(status: u16, body: &[u8]) -> Result<Vec<ChapterMeta>, Syn
     Ok(parse_directory_info(status, body)?.chapters)
 }
 
+/// 未解密正文哨兵：联调实测未带 book_id 时服务端不解密，
+/// content="Invalid"、crypt_status=2。单章/批量（对象与
+/// 字符串两种条目形态）共用此判定，绝不能把 "Invalid"
+/// 当正文落盘。
+fn is_undecrypted_sentinel(raw: &str) -> bool {
+    raw.trim() == "Invalid"
+}
+
 /// 解析单章正文响应。正文容器文档未逐字段声明，按上游
 /// 常见形状容错：`data.content` / `data.text` / 顶层
 /// `content`；内容可能是 HTML（`<p idx="N">` 段落）或
@@ -1143,6 +1151,13 @@ pub fn parse_chapter(
     let raw = field_string(data, &["content", "text", "chapter_content"])
         .or_else(|| field_string(&value, &["content", "text"]))
         .ok_or_else(|| SyncError::Malformed(String::from("chapter: content missing")))?;
+    // 未解密哨兵与批量同口径：content="Invalid" 不是正文，
+    // 按解析失败处理（flow 进失败态可重试），绝不落盘。
+    if is_undecrypted_sentinel(&raw) {
+        return Err(SyncError::Malformed(String::from(
+            "chapter: undecrypted content",
+        )));
+    }
     let title = field_string(data, &["title", "chapter_title", "name"]).unwrap_or_default();
     let paragraphs = html_to_paragraphs(&raw);
     if paragraphs.is_empty() {
@@ -1213,6 +1228,10 @@ fn batch_container(value: &Value) -> Option<BatchContainer<'_>> {
 /// 没拿到」返回 None，由调用方回退单拉，不拖垮整批。
 fn batch_entry(entry: &Value, key_id: Option<&str>) -> Option<(String, String, Vec<String>)> {
     if let Some(raw) = entry.as_str() {
+        // 字符串形态同样防未解密哨兵（按缺章回退单拉）。
+        if is_undecrypted_sentinel(raw) {
+            return None;
+        }
         let item_id = key_id.filter(|id| valid_id(id))?;
         let paragraphs = html_to_paragraphs(raw);
         if paragraphs.is_empty() {
@@ -1240,10 +1259,9 @@ fn batch_entry(entry: &Value, key_id: Option<&str>) -> Option<(String, String, V
     }
     let raw = field_string(inner, &["content", "text", "chapter_content"])
         .or_else(|| field_string(entry, &["content", "text", "chapter_content"]))?;
-    // 联调实测：未解密条目 content="Invalid"、crypt_status=2。
-    // 这种条目按缺章处理（回退单拉），绝不能把 "Invalid"
-    // 当正文落盘。
-    if raw.trim() == "Invalid" {
+    // 未解密条目按缺章处理（回退单拉），见
+    // is_undecrypted_sentinel。
+    if is_undecrypted_sentinel(&raw) {
         return None;
     }
     let paragraphs = html_to_paragraphs(&raw);
@@ -1704,6 +1722,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_chapter_rejects_undecrypted_sentinel() {
+        // 单章同样防未解密哨兵：content="Invalid" 不是
+        // 正文，解析失败（可重试），不能当一章落盘。
+        for body in [
+            r#"{"code":0,"data":{"title":"第一章","content":"Invalid","crypt_status":2}}"#
+                .as_bytes(),
+            br#"{"code":0,"data":{"content":" Invalid "}}"#.as_slice(),
+            br#"{"code":0,"content":"Invalid"}"#.as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    parse_chapter(200, body, "111", "9001"),
+                    Err(SyncError::Malformed(_))
+                ),
+                "body={}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
     fn search_request_encodes_query_and_pins_novel_tab() {
         let req = config().search_request(" 斗破 苍穹+1 ").unwrap();
         assert_eq!(req.method, HttpMethod::Get);
@@ -1927,6 +1966,19 @@ mod tests {
         assert_eq!(chapters.len(), 1);
         assert_eq!(chapters[0].item_id, "9001");
         assert_eq!(chapters[0].title, "第一章");
+
+        // 字符串形态条目同样防哨兵：值就是 "Invalid" 时
+        // 按缺章处理，不把哨兵当正文。
+        let body = r#"{"code":0,"data":{
+            "9001":"<p>甲</p>",
+            "9002":"Invalid",
+            "9003":" Invalid "
+        }}"#
+        .as_bytes();
+        let chapters = parse_chapters_batch(200, body, "111", &["9001", "9002", "9003"]).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].item_id, "9001");
+        assert_eq!(chapters[0].paragraphs, vec!["甲"]);
     }
 
     #[test]

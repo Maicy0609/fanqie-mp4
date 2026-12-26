@@ -548,7 +548,7 @@ impl Display {
                     banner.y,
                     banner.w,
                     banner.h,
-                    self.theme.ink565(),
+                    self.theme.banner_bg565(),
                 );
                 self.framebuffer.stroke_rect(
                     i32::from(banner.x),
@@ -561,20 +561,25 @@ impl Display {
                     &format!("字号 {}px 需 TF 字库 {}", tier.px(), tier.tf_file_name()),
                     i32::from(banner.y) + 24,
                     14,
-                    self.theme.on_accent565(),
+                    self.theme.banner_fg565(),
                 );
                 self.draw_centered(
                     "已回退 16px 显示 · 档位保留",
                     i32::from(banner.y) + 44,
                     14,
-                    self.theme.on_accent565(),
+                    self.theme.banner_fg565(),
                 );
             }
         }
         if let Some(notice) = session.notice() {
             let banner = reader_core::Rect::new(8, 404, board::LCD_WIDTH - 16, 44);
-            self.framebuffer
-                .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.ink565());
+            self.framebuffer.fill_rect(
+                banner.x,
+                banner.y,
+                banner.w,
+                banner.h,
+                self.theme.banner_bg565(),
+            );
             self.framebuffer.stroke_rect(
                 i32::from(banner.x),
                 i32::from(banner.y),
@@ -593,7 +598,7 @@ impl Display {
                     line,
                     first_baseline + i as i32 * 18,
                     14,
-                    self.theme.on_accent565(),
+                    self.theme.banner_fg565(),
                 );
             }
         }
@@ -946,12 +951,17 @@ impl Display {
         self.draw_button(crate::ui::settings_bottom_rect(1), "充满重置电量", false);
         self.draw_button(crate::ui::settings_bottom_rect(2), "返回书架", false);
         // 点按反馈横幅（Wi-Fi/服务器不可用等）：覆盖最后
-        // 一行整行，ink 底+on_accent 字与失败横幅同口径，
+        // 一行整行，banner_bg 底+banner_fg 字与失败横幅同口径，
         // 一眼可见；下一次设置点按由 main 先清掉。
         if let Some(notice) = notice {
             let banner = crate::ui::settings_notice_rect();
-            self.framebuffer
-                .fill_rect(banner.x, banner.y, banner.w, banner.h, self.theme.ink565());
+            self.framebuffer.fill_rect(
+                banner.x,
+                banner.y,
+                banner.w,
+                banner.h,
+                self.theme.banner_bg565(),
+            );
             self.framebuffer.stroke_rect(
                 i32::from(banner.x),
                 i32::from(banner.y),
@@ -970,7 +980,7 @@ impl Display {
                     line,
                     first_baseline + i as i32 * 18,
                     14,
-                    self.theme.on_accent565(),
+                    self.theme.banner_fg565(),
                 );
             }
         }
@@ -1484,14 +1494,14 @@ impl Display {
         self.draw_top_bar("手动同步");
         let banner = sync_client::sync_status_banner_rect();
         let (bg, fg) = if notice.is_some() {
-            (self.theme.ink565(), self.theme.on_accent565())
+            (self.theme.banner_bg565(), self.theme.banner_fg565())
         } else {
             match state {
                 SyncState::Idle => (self.theme.surface565(), self.theme.ink565()),
                 SyncState::Running { .. } | SyncState::Done(_) => {
                     (self.theme.accent565(), self.theme.on_accent565())
                 }
-                SyncState::Failed { .. } => (self.theme.ink565(), self.theme.on_accent565()),
+                SyncState::Failed { .. } => (self.theme.banner_bg565(), self.theme.banner_fg565()),
             }
         };
         self.framebuffer
@@ -1983,7 +1993,7 @@ impl Display {
         self.draw_top_bar("一键更新");
         let banner = crate::ui::update_banner_rect();
         let (bg, fg) = if failed {
-            (self.theme.ink565(), self.theme.on_accent565())
+            (self.theme.banner_bg565(), self.theme.banner_fg565())
         } else {
             (self.theme.accent565(), self.theme.on_accent565())
         };
@@ -2207,7 +2217,23 @@ impl Display {
                 self.theme.muted565(),
             );
         } else {
-            let shown = self.tail_text(input.text(), 19, i32::from(box_rect.w) - 24);
+            // 拼音缓冲必须整段留在框内：先按框内宽钳制
+            // 缓冲本身（缓冲最长 24 字母，19px 下远超
+            // 196px 框宽），再给它预留宽度截已上屏文本
+            // 的尾部——反过来画会让缓冲溢出框外压住
+            // 「英文上屏」键。
+            let inner_w = i32::from(box_rect.w) - 24;
+            let ime_shown = if ime.is_empty() {
+                String::new()
+            } else {
+                self.tail_text(ime.input(), 19, inner_w)
+            };
+            let ime_reserved = if ime_shown.is_empty() {
+                0
+            } else {
+                self.fonts.text_width(&ime_shown, 19) + 4
+            };
+            let shown = self.tail_text(input.text(), 19, (inner_w - ime_reserved).max(0));
             let end_x = self.fonts.draw_text(
                 &mut self.framebuffer,
                 &shown,
@@ -2216,11 +2242,12 @@ impl Display {
                 19,
                 self.theme.ink565(),
             );
-            if !ime.is_empty() {
+            if !ime_shown.is_empty() {
+                let gap = if shown.is_empty() { 0 } else { 4 };
                 self.fonts.draw_text(
                     &mut self.framebuffer,
-                    ime.input(),
-                    end_x + 4,
+                    &ime_shown,
+                    end_x + gap,
                     baseline,
                     19,
                     self.theme.accent565(),
@@ -2455,13 +2482,22 @@ impl Display {
                 self.theme.border565()
             },
         );
-        let tw = self.fonts.text_width(label, 16);
+        // 标签放不下就降字号（96px 三键里的六字标签
+        // 16px 正好满宽会贴边裁字），不许溢出键外。
+        let px = if self.fonts.text_width(label, 16) <= i32::from(rect.w) - 8 {
+            16
+        } else if self.fonts.text_width(label, 14) <= i32::from(rect.w) - 8 {
+            14
+        } else {
+            12
+        };
+        let tw = self.fonts.text_width(label, px);
         self.fonts.draw_text(
             &mut self.framebuffer,
             label,
             i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-            i32::from(rect.y) + i32::from(rect.h) / 2 + 6,
-            16,
+            i32::from(rect.y) + i32::from(rect.h) / 2 + i32::from(px) * 3 / 8,
+            px,
             fg,
         );
     }
