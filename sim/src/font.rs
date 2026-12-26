@@ -226,39 +226,41 @@ impl TextRenderer {
     ) -> f32 {
         let mut pen = x;
         for ch in text.chars() {
+            // Bitmap path resolves glyph+advance in one index search
+            // (and one tier parse); other paths measure then draw.
+            if !ch.is_whitespace() && self.bitmap_tier(px).is_some() {
+                pen += self.draw_bitmap_glyph(fb, ch, pen, baseline_y, px, color);
+                continue;
+            }
             let adv = self.advance(ch, px);
             if !ch.is_whitespace() {
-                if self.bitmap_tier(px).is_some() {
-                    self.draw_bitmap_glyph(fb, ch, pen, baseline_y, px, color);
-                } else {
-                    match self {
-                        TextRenderer::Font { font, .. } if font.glyph_id(ch).0 == 0 => {
-                            // Missing glyph fallback: hollow box (□),
-                            // never the font's .notdef and never blank.
-                            draw_fallback_box(fb, pen, baseline_y, adv, px, color);
-                        }
-                        TextRenderer::Font { font, .. } => {
-                            let glyph = font.glyph_id(ch).with_scale_and_position(
-                                PxScale::from(px),
-                                ab_glyph::point(pen, baseline_y),
-                            );
-                            if let Some(outlined) = font.outline_glyph(glyph) {
-                                let bounds = outlined.px_bounds();
-                                outlined.draw(|gx, gy, coverage| {
-                                    fb.blend(
-                                        bounds.min.x as i32 + gx as i32,
-                                        bounds.min.y as i32 + gy as i32,
-                                        color,
-                                        coverage,
-                                    );
-                                });
-                            }
-                        }
-                        TextRenderer::PlaceholderBoxes => {
-                            draw_fallback_box(fb, pen, baseline_y, adv, px, color);
-                        }
-                        TextRenderer::Bitmap { .. } => {}
+                match self {
+                    TextRenderer::Font { font, .. } if font.glyph_id(ch).0 == 0 => {
+                        // Missing glyph fallback: hollow box (□),
+                        // never the font's .notdef and never blank.
+                        draw_fallback_box(fb, pen, baseline_y, adv, px, color);
                     }
+                    TextRenderer::Font { font, .. } => {
+                        let glyph = font.glyph_id(ch).with_scale_and_position(
+                            PxScale::from(px),
+                            ab_glyph::point(pen, baseline_y),
+                        );
+                        if let Some(outlined) = font.outline_glyph(glyph) {
+                            let bounds = outlined.px_bounds();
+                            outlined.draw(|gx, gy, coverage| {
+                                fb.blend(
+                                    bounds.min.x as i32 + gx as i32,
+                                    bounds.min.y as i32 + gy as i32,
+                                    color,
+                                    coverage,
+                                );
+                            });
+                        }
+                    }
+                    TextRenderer::PlaceholderBoxes => {
+                        draw_fallback_box(fb, pen, baseline_y, adv, px, color);
+                    }
+                    TextRenderer::Bitmap { .. } => {}
                 }
             }
             pen += adv;
@@ -269,8 +271,11 @@ impl TextRenderer {
 
 impl TextRenderer {
     /// Blit one bitmap glyph, bilinearly scaled from its tier cell to
-    /// the requested `px` cell. Cell top = baseline - 0.82*px, the
-    /// same baseline fraction the subset tool rasterized with.
+    /// the requested `px` cell; returns the advance width. Cell top
+    /// = baseline - 0.82*px, the same baseline fraction the subset
+    /// tool rasterized with. Identity scale (px == tier, reading
+    /// sizes) unpacks rows as integers instead of bilinear float
+    /// sampling, mirroring the firmware path.
     fn draw_bitmap_glyph(
         &self,
         fb: &mut Framebuffer,
@@ -279,24 +284,44 @@ impl TextRenderer {
         baseline_y: f32,
         px: f32,
         color: Color,
-    ) {
+    ) -> f32 {
         let TextRenderer::Bitmap { missing, .. } = self else {
-            return;
+            return px;
         };
         let Some(font) = self.bitmap_tier(px) else {
-            return;
+            return px;
         };
         let mut counter = reader_core::MissingGlyphCounter {
             missing_count: missing.get(),
         };
-        let glyph = font.resolve(ch, &mut counter);
+        let (glyph, advance_units) = font.resolve_with_advance(ch, &mut counter);
         missing.set(counter.missing_count);
+        let advance = advance_units as f32 * px / f32::from(font.px());
         let Some(glyph) = glyph else {
             draw_fallback_box(fb, pen, baseline_y, px, px, color);
-            return;
+            return advance;
         };
         let tier = f32::from(font.px());
         let top = baseline_y - px * 0.82;
+        if px == tier {
+            let mut row = [0u8; 64];
+            let max_level = f32::from(glyph.max_level());
+            for dy in 0..font.px() {
+                glyph.unpack_row(dy, &mut row);
+                for dx in 0..font.px() {
+                    let level = row[usize::from(dx)];
+                    if level > 0 {
+                        fb.blend(
+                            pen as i32 + i32::from(dx),
+                            top as i32 + i32::from(dy),
+                            color,
+                            f32::from(level) / max_level,
+                        );
+                    }
+                }
+            }
+            return advance;
+        }
         let dest = px.ceil() as i32;
         let max_level = f32::from(glyph.max_level());
         for dy in 0..dest {
@@ -314,6 +339,7 @@ impl TextRenderer {
                 }
             }
         }
+        advance
     }
 }
 

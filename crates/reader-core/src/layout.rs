@@ -287,11 +287,24 @@ fn typeset_lines(text: &str, cfg: &LayoutConfig) -> Vec<Line> {
     // 段落切分/偏移语义与原实现逐字一致（回归测试覆盖）。
     let mut lines = Vec::new();
     let mut current: Vec<Item> = Vec::new();
+    // Line-building buffers reused across paragraphs and line breaks
+    // (see wrap_paragraph): capacities survive, so a chapter does
+    // not regrow `cur` from empty on every line.
+    let mut cur: Vec<Item> = Vec::new();
+    let mut carried: Vec<Item> = Vec::new();
     let mut para_start = (0usize, 0usize);
     let mut ended_with_newline = false;
     for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
         if ch == '\n' {
-            wrap_paragraph(&current, para_start.0, para_start.1, cfg, &mut lines);
+            wrap_paragraph(
+                &current,
+                para_start.0,
+                para_start.1,
+                cfg,
+                &mut lines,
+                &mut cur,
+                &mut carried,
+            );
             current.clear();
             para_start = (char_idx + 1, byte_idx + 1);
             ended_with_newline = true;
@@ -305,7 +318,15 @@ fn typeset_lines(text: &str, cfg: &LayoutConfig) -> Vec<Line> {
         }
     }
     if !ended_with_newline && !text.is_empty() {
-        wrap_paragraph(&current, para_start.0, para_start.1, cfg, &mut lines);
+        wrap_paragraph(
+            &current,
+            para_start.0,
+            para_start.1,
+            cfg,
+            &mut lines,
+            &mut cur,
+            &mut carried,
+        );
     }
     lines
 }
@@ -316,6 +337,8 @@ fn wrap_paragraph(
     start_byte: usize,
     cfg: &LayoutConfig,
     out: &mut Vec<Line>,
+    cur: &mut Vec<Item>,
+    carried: &mut Vec<Item>,
 ) {
     // Strip source leading/trailing whitespace; we add our own indent.
     let mut slice = items;
@@ -347,7 +370,14 @@ fn wrap_paragraph(
     let capacity = cfg.capacity_half();
     let indent_half = u32::from(cfg.indent_chars) * 2;
     let mut first_line = true;
-    let mut cur: Vec<Item> = Vec::new();
+    // `cur`/`carried` arrive empty with reusable capacity and leave
+    // empty. Previously every line break replaced `cur` with the
+    // freshly allocated `carried`, discarding cur's capacity, so
+    // each line regrew from zero (~5 reallocations × ~180 lines per
+    // chapter). Now the two buffers swap: emit_line clears `cur`
+    // (capacity kept), then swap puts the carried items in `cur`
+    // and the empty capacity in `carried` for the next break.
+    debug_assert!(cur.is_empty() && carried.is_empty());
     let mut cur_width: u32 = 0;
 
     for &item in slice {
@@ -359,11 +389,11 @@ fn wrap_paragraph(
                 continue;
             }
             if cur_width + 1 > line_capacity(capacity, indent_half, first_line) {
-                let carried = split_trailing_no_end(&mut cur);
-                emit_line(out, &mut cur, first_line, cfg);
+                split_trailing_no_end(cur, carried);
+                emit_line(out, cur, first_line, cfg);
                 first_line = false;
-                cur_width = width_of(&carried);
-                cur = carried;
+                cur_width = width_of(carried);
+                core::mem::swap(cur, carried);
                 continue;
             }
             cur.push(Item { ch: ' ', ..item });
@@ -384,18 +414,19 @@ fn wrap_paragraph(
             cur_width += w;
         } else {
             // Break before `ch`, pushing trailing no-end chars down.
-            let carried = split_trailing_no_end(&mut cur);
-            emit_line(out, &mut cur, first_line, cfg);
+            split_trailing_no_end(cur, carried);
+            emit_line(out, cur, first_line, cfg);
             first_line = false;
-            cur = carried;
-            cur_width = width_of(&cur);
+            core::mem::swap(cur, carried);
+            cur_width = width_of(cur);
             cur.push(item);
             cur_width += w;
         }
     }
     if !cur.is_empty() {
-        emit_line(out, &mut cur, first_line, cfg);
+        emit_line(out, cur, first_line, cfg);
     }
+    debug_assert!(cur.is_empty() && carried.is_empty());
 }
 
 fn line_capacity(capacity: u32, indent_half: u32, first_line: bool) -> u32 {
@@ -413,10 +444,11 @@ fn width_of(items: &[Item]) -> u32 {
         .sum()
 }
 
-/// Remove trailing no-end items (keeping at least one item on the line)
-/// and return them in order, to start the next line.
-fn split_trailing_no_end(cur: &mut Vec<Item>) -> Vec<Item> {
-    let mut carried = Vec::new();
+/// Move trailing no-end items (keeping at least one item on the
+/// line) into `carried` in order, to start the next line. `carried`
+/// must arrive empty; its capacity is reused across breaks.
+fn split_trailing_no_end(cur: &mut Vec<Item>, carried: &mut Vec<Item>) {
+    debug_assert!(carried.is_empty());
     while cur.len() > 1 {
         match cur.last() {
             Some(last) if is_no_end(last.ch) => {
@@ -426,7 +458,6 @@ fn split_trailing_no_end(cur: &mut Vec<Item>) -> Vec<Item> {
         }
     }
     carried.reverse();
-    carried
 }
 
 fn emit_line(out: &mut Vec<Line>, cur: &mut Vec<Item>, indent: bool, cfg: &LayoutConfig) {
@@ -636,6 +667,36 @@ mod tests {
         assert_eq!(find_page(&pages, 3), Some(0));
         assert_eq!(find_page(&pages, 4), Some(1));
         assert_eq!(find_page(&pages, 9999), Some(2));
+    }
+
+    #[test]
+    fn paginate_snapshot_hash_unchanged() {
+        // Same deterministic corpus as tools/perf-bench; hash taken
+        // before the cur/carried buffer-reuse rewrite. Any line
+        // text/offset drift changes it.
+        let para = "他说：「第3章的答案是42！」然后笑了笑（小声地），问道：真的吗？\
+            她点了点头……窗外雨声渐密，Chapter 12 的标题在灯下泛着微光。\
+            价格是3.14元，折扣50%！这怎么可能？（是的）——他又点了点头，\
+            把书翻到下一页，继续读下去，仿佛整个世界都安静了下来。";
+        let mut text = String::from("第一章 雨夜\n");
+        for _ in 0..18 {
+            text.push_str(para);
+            text.push('\n');
+        }
+        let pages = paginate(&text, &LayoutConfig::default());
+        assert_eq!(pages.len(), 6);
+        assert_eq!(pages.iter().map(|p| p.lines.len()).sum::<usize>(), 127);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for page in &pages {
+            for line in &page.lines {
+                for b in line.text.bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                hash = (hash ^ line.char_offset as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                hash = (hash ^ line.byte_offset as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_eq!(hash, 0x1c5e_8626_5e6e_7881);
     }
 
     #[test]
