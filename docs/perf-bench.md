@@ -11,7 +11,7 @@ cargo run --release --manifest-path tools/perf-bench/Cargo.toml
 
 覆盖 paginate 整章、find_page、拼音 lookup（多输入）、
 char_width/kinsoku 内层、diff_rects（小变化/整帧）、
-parse_chapters_batch 20 章。每项预热后 7 轮取中位数，
+parse_chapters_batch 20 章、sync 第二轮五项（见文末）。每项预热后 7 轮取中位数，
 带校验和防结果漂移。语料确定性生成（章节 2365 字、
 batch JSON 227KB/20 章），不依赖网络与真实账号数据。
 
@@ -116,3 +116,60 @@ QEMU 冒烟（截图 ~/workspace/your_files/qemu-perf-display/）：
 QSPI 推送，省的是 fill+diff+文字绘制的 CPU/PSRAM
 活跃时间，量级小于旧板。上板后用 acceptance 计时点
 实测单帧 render+flush 耗时回填本节，估算不作结论。
+
+## sync 优化第二轮（2026-12-26，分支 perf/sync-round2）
+
+五项严格等价优化（结果逐字节/逐值不变，checksum 全同）：
+
+1. TF 目录缓存 + BufWriter 逐段写：100 章同书
+   create_dir_all 200 次（书目录+shelf 目录逐章）→ 2 次；
+   章节文件不再整章拼 String。写失败失效缓存、重试
+   重建自愈。**索引逐章 persist 未改**——批末 persist
+   是耐久性语义变化（断电丢整批 local_latest 推进、
+   重下已落盘章），待 Maicy 拍板，不在本轮。
+2. `library_payload` 深克隆整棵 payload 子树删除
+   （`Value::take` 移动）。
+3. `deliver_chapter` 每章 `summary()` 全克隆只为计数
+   删除（改为只数 downloaded 长度）。
+4. `html_to_paragraphs` 字节扫描 + 切片拷贝（逐 char
+   与标签/实体小分配全免）；差分测试
+   `html_to_paragraphs_matches_reference`（旧实现作
+   reference，固定边角 + 3000 组确定性片段组合）
+   锁定输出逐字节一致。
+5. 读章 `from_utf8` 移动零拷贝（坏字节才 lossy，
+   输出不变）；HTTP body 按 Content-Length 预留
+   容量（封顶 1 MiB，无头 16 KiB 起步）。
+
+### 基准（host，tools/perf-bench 扩展覆盖本路）
+
+公开 API 三项用 master 基线二进制与优化版交替 A/B
+各 3 轮；沙箱并行任务抢 CPU 噪声大，取各轮 min
+再取最小（受污染最少口径），中位数同向。固件层
+三项 host 编不了，用逐行镜像新旧路径的模型同进程
+A/B（TF 模型落盘字节逐文件断言一致）。
+
+| 项 | 前 | 后 | 倍率 |
+|---|---|---|---|
+| parse_progress_list 1000 行（library 深克隆） | 4406 µs | 2311 µs | 1.91× |
+| UpdateFlow force_all 1500 章（summary 克隆） | 5567 µs | 4999 µs | 1.11× |
+| parse_chapter HTML 100 段 | 68.3 µs | 45.8 µs | 1.49× |
+| TF 模型 100 章+逐章索引（host FS） | 2702 µs | 1919 µs | 1.41× |
+| 读章模型 6299 B（lossy 双拷贝） | 4.88 µs | 4.79 µs | ~1.0×（host 拷贝便宜，省的是 1 次分配+整章拷贝） |
+| HTTP body 模型 256 KiB/4 KiB chunk | 8.10 µs | 4.28 µs | 1.89× |
+
+TF 模型在 host 文件系统上；真机 FAT 每次
+create_dir_all 要走目录项、相对更贵，200→2 次的
+次数差是真机收益下限口径。checksum 优化前后一致
+（progress 100100000、UpdateFlow 30000、HTML
+12600000、TF 2216400）。
+
+### 能耗收益（估算，非实测）
+
+同步期 Wi-Fi 射频是能耗大头，本轮省的是 CPU/内存
+流量与 TF 目录遍历活跃时间：按 host 节省量 × 设备
+慢 10–30 倍粗估，100 章下载全程 CPU 活跃时间省
+约 0.1–1 秒量级（TF 目录遍历真机单次成本未知，
+是最大不确定项），相对整段联网时长占比小。真正
+收益是下载/翻章延迟与 RAM 峰值（payload 不再双份、
+body 不再 realloc 峰值、读章少一份整章拷贝）。
+上板后用 acceptance 计时点实测回填，估算不作结论。

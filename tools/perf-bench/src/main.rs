@@ -169,6 +169,7 @@ fn main() {
         |r| r.iter().map(|c| c.paragraphs.len() as u64).sum(),
     );
     redraw_gate_bench();
+    sync_round2_bench();
 }
 
 /// 非阅读屏 500ms 周期重绘：签名门控前后对比（60 秒静态屏）。
@@ -333,4 +334,311 @@ fn redraw_gate_bench() {
     assert_eq!(redraws, 60);
     assert_eq!(after_redraws, 1);
     assert_eq!(before_redraws, TICKS);
+}
+
+/// sync 性能优化第二轮（perf/sync-round2）基准。
+///
+/// 口径分两类，报告时分开标注：
+/// - 公开 API 实测（library_payload 深克隆 / summary 每章
+///   克隆 / html_to_paragraphs）：优化前后同基准直接对比，
+///   checksum 必须不变。
+/// - 固件层模型 A/B（TF 落盘 / 读章 lossy / HTTP body 预留）：
+///   固件代码 host 编不了，模型逐行镜像固件新旧两条路径在
+///   同一进程内对比；host 文件系统（tmpfs/ext4）与 TF 卡
+///   FAT 的绝对成本差很多，模型只证明拷贝/系统调用次数
+///   量级，真机收益以次数差为准（见报告）。
+fn sync_round2_bench() {
+    // ---- library_payload：1000 行进度 library 包装 ----
+    let mut progress = String::from(
+        "{\"resource\":\"progress_list\",\"device_id\":\"d\",\"upstream_status\":200,\
+         \"payload\":{\"code\":0,\"data\":[",
+    );
+    for i in 0..1000 {
+        if i > 0 {
+            progress.push(',');
+        }
+        progress.push_str(&format!(
+            "{{\"book_id\":\"7143038691944959{i:03}\",\"item_id\":\"8000{i:04}\",\
+             \"index\":\"{i}\",\"read_progress\":9,\"read_timestamp\":\"1700000000\",\
+             \"genre_type\":\"0\",\"extra_field\":\"填充字段让子树不算小{i}\"}}"
+        ));
+    }
+    progress.push_str("]}}");
+    let progress = progress.into_bytes();
+    println!(
+        "语料: progress library JSON {} 字节 / 1000 行",
+        progress.len()
+    );
+    bench(
+        "parse_progress_list 1000行",
+        200,
+        || sync_client::parse_progress_list(200, &progress).expect("progress parse"),
+        |r| r.len() as u64 + r.iter().map(|x| u64::from(x.index)).sum::<u64>(),
+    );
+
+    // ---- summary() 每章克隆：force_all 一本 1500 章 ----
+    // 正文极短压低解析占比，让 deliver_chapter 里
+    // summary().chapters_downloaded 的全克隆占比可见。
+    let chapters = 1500u32;
+    let directory = {
+        let items: Vec<String> = (0..chapters)
+            .map(|i| {
+                format!(
+                    "{{\"item_id\":\"{}\",\"title\":\"第{}章\"}}",
+                    900_000 + i,
+                    i + 1
+                )
+            })
+            .collect();
+        format!(
+            "{{\"code\":0,\"data\":{{\"item_data_list\":[{}]}}}}",
+            items.join(",")
+        )
+        .into_bytes()
+    };
+    let drive_update = || -> usize {
+        let cfg = sync_client::SyncConfig::new("192.168.1.10:18921", "fqtest").unwrap();
+        let mut flow = sync_client::UpdateFlow::new(Some(cfg));
+        let book = reader_core::shelf::LocalBook::new(
+            String::from("7143038691944959011"),
+            String::from("长篇示例"),
+        );
+        flow.start_with_force_all(vec![book], true);
+        let mut step = flow.on_response(200, &directory);
+        let mut delivered = 0usize;
+        loop {
+            let mut next = None;
+            for action in step.actions {
+                match action {
+                    sync_client::UpdateAction::ChapterReady { .. } => delivered += 1,
+                    sync_client::UpdateAction::Http(req) => {
+                        let ids: Vec<&str> = req
+                            .url
+                            .split("item_ids=")
+                            .nth(1)
+                            .expect("batch url")
+                            .split('&')
+                            .next()
+                            .expect("ids")
+                            .split(',')
+                            .collect();
+                        let items: Vec<String> = ids
+                            .iter()
+                            .map(|id| {
+                                format!(
+                                    "{{\"item_id\":\"{id}\",\"title\":\"章{id}\",\
+                                     \"content\":\"<p>正文{id}</p>\"}}"
+                                )
+                            })
+                            .collect();
+                        let body =
+                            format!("{{\"code\":0,\"data\":[{}]}}", items.join(",")).into_bytes();
+                        next = Some(flow.on_response(200, &body));
+                    }
+                }
+            }
+            match next {
+                Some(s) => step = s,
+                None => break,
+            }
+        }
+        delivered
+    };
+    assert_eq!(drive_update(), chapters as usize);
+    bench("UpdateFlow force_all 1500章", 20, drive_update, |r| {
+        *r as u64
+    });
+
+    // ---- html_to_paragraphs：单章 100 段 HTML+实体 ----
+    let mut content = String::new();
+    for i in 0..100 {
+        content.push_str(&format!(
+            "<p idx=\"{i}\">他站在雨里&amp;望着远处的灯火，心里想着那些没有说出口的话，\
+             久久不能平静下来。&quot;走吧&quot;他说。</p>"
+        ));
+    }
+    let chapter_body = format!(
+        "{{\"code\":0,\"data\":{{\"title\":\"第一章\",\"content\":{}}}}}",
+        serde_json_escape(&content)
+    )
+    .into_bytes();
+    println!("语料: HTML 单章 JSON {} 字节 / 100 段", chapter_body.len());
+    bench(
+        "parse_chapter HTML 100段",
+        1_000,
+        || sync_client::parse_chapter(200, &chapter_body, "111", "9001").expect("chapter parse"),
+        |r| r.paragraphs.iter().map(|p| p.len() as u64).sum(),
+    );
+
+    tf_write_model_bench();
+    lossy_model_bench();
+    body_reserve_model_bench();
+}
+
+/// 最小 JSON 字符串转义（基准语料构造用）。
+fn serde_json_escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// TF 落盘模型：100 章同书，逐章写章节文件 + 回写索引
+/// （索引逐章 persist 是现行耐久性语义，模型两边都保留）。
+/// 旧：每章 create_dir_all(书目录)+整章拼 String+fs::write，
+///     create_dir_all(shelf)+fs::write(索引) = 200 次建目录。
+/// 新：目录各建一次（缓存），章节 BufWriter 逐段写，
+///     索引仍逐章写（只省建目录）。
+fn tf_write_model_bench() {
+    use std::io::Write as _;
+    let title = String::from("第一章 雨夜");
+    let paragraphs: Vec<String> = (0..60)
+        .map(|i| {
+            format!(
+                "第{i}段，他站在雨里，望着远处的灯火，心里想着那些没有说出口的话，久久不能平静下来。"
+            )
+        })
+        .collect();
+    let index = "FQSHELF/1\n7143038691944959011\t100\t1500\t3201288\t1496\t十日终焉\t杀虫队队员\n"
+        .repeat(10);
+    let root = std::env::temp_dir().join(format!("fanqie-perf-bench-{}", std::process::id()));
+    let old_root = root.join("old");
+    let new_root = root.join("new");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let write_old = |root: &std::path::Path| -> u64 {
+        let mut bytes = 0u64;
+        for chapter in 0..100u32 {
+            let dir = root.join("books/7143038691944959011");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut text = String::new();
+            text.push_str(&title);
+            text.push_str("\n\n");
+            for paragraph in &paragraphs {
+                text.push_str(paragraph);
+                text.push('\n');
+            }
+            bytes += text.len() as u64;
+            std::fs::write(dir.join(format!("{chapter}.txt")), text).unwrap();
+            let shelf = root.join("shelf");
+            std::fs::create_dir_all(&shelf).unwrap();
+            std::fs::write(shelf.join("index.txt"), &index).unwrap();
+        }
+        bytes
+    };
+    let write_new = |root: &std::path::Path| -> u64 {
+        let mut bytes = 0u64;
+        // 目录缓存：同书目录与 shelf 目录整轮各建一次。
+        let dir = root.join("books/7143038691944959011");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shelf = root.join("shelf");
+        std::fs::create_dir_all(&shelf).unwrap();
+        for chapter in 0..100u32 {
+            let file = std::fs::File::create(dir.join(format!("{chapter}.txt"))).unwrap();
+            let mut writer = std::io::BufWriter::with_capacity(8192, file);
+            writer.write_all(title.as_bytes()).unwrap();
+            writer.write_all(b"\n\n").unwrap();
+            bytes += (title.len() + 2) as u64;
+            for paragraph in &paragraphs {
+                writer.write_all(paragraph.as_bytes()).unwrap();
+                writer.write_all(b"\n").unwrap();
+                bytes += (paragraph.len() + 1) as u64;
+            }
+            writer.flush().unwrap();
+            std::fs::write(shelf.join("index.txt"), &index).unwrap();
+        }
+        bytes
+    };
+    // 模型等价断言：两边落盘字节逐文件一致。
+    assert_eq!(write_old(&old_root), write_new(&new_root));
+    for chapter in [0u32, 50, 99] {
+        let rel = format!("books/7143038691944959011/{chapter}.txt");
+        assert_eq!(
+            std::fs::read(old_root.join(&rel)).unwrap(),
+            std::fs::read(new_root.join(&rel)).unwrap()
+        );
+    }
+    assert_eq!(
+        std::fs::read(old_root.join("shelf/index.txt")).unwrap(),
+        std::fs::read(new_root.join("shelf/index.txt")).unwrap()
+    );
+    bench(
+        "TF模型 旧 100章+逐章索引",
+        3,
+        || write_old(&old_root),
+        |r| *r,
+    );
+    bench(
+        "TF模型 新 100章+逐章索引",
+        3,
+        || write_new(&new_root),
+        |r| *r,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 读章模型：合法 UTF-8 章节字节 → String。
+/// 旧 from_utf8_lossy(&bytes).into_owned() 整章再拷一份；
+/// 新 String::from_utf8(bytes) 移动零拷贝（池子供给 owned
+/// 字节模拟 fs::read 的分配，池子补充成本摊薄 1/128）。
+fn lossy_model_bench() {
+    let chapter = chapter_text().into_bytes();
+    println!("语料: 读章模型 {} 字节", chapter.len());
+    bench(
+        "读章模型 旧 lossy双拷贝",
+        20_000,
+        || String::from_utf8_lossy(&chapter).into_owned(),
+        |r| r.len() as u64,
+    );
+    let mut pool: Vec<Vec<u8>> = (0..128).map(|_| chapter.clone()).collect();
+    bench(
+        "读章模型 新 from_utf8移动",
+        20_000,
+        || {
+            if pool.is_empty() {
+                pool = (0..128).map(|_| chapter.clone()).collect();
+            }
+            String::from_utf8(pool.pop().unwrap()).unwrap()
+        },
+        |r| r.len() as u64,
+    );
+}
+
+/// HTTP body 模型：256KiB 响应按 4KiB chunk extend。
+/// 旧 Vec::new() 几何增长反复 realloc 拷贝；新按
+/// Content-Length 预留容量一次到位。
+fn body_reserve_model_bench() {
+    let chunk = [0xABu8; 4096];
+    let total = 256 * 1024;
+    bench(
+        "HTTP body模型 旧 无预留",
+        2_000,
+        || {
+            let mut body = Vec::new();
+            while body.len() < total {
+                body.extend_from_slice(&chunk);
+            }
+            body
+        },
+        |r| r.len() as u64,
+    );
+    bench(
+        "HTTP body模型 新 预留容量",
+        2_000,
+        || {
+            let mut body = Vec::with_capacity(total);
+            while body.len() < total {
+                body.extend_from_slice(&chunk);
+            }
+            body
+        },
+        |r| r.len() as u64,
+    );
 }
