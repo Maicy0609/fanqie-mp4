@@ -12,7 +12,7 @@ linker = "ldproxy"
 runner = "espflash flash --monitor --chip esp32s3 --flash-size 16mb --partition-table partitions.csv"
 # ESP-IDF >= 5.0 的 time_t 是 64 位，libc crate 靠这个 cfg 对齐。
 # 注意：若改用 picolibc（CONFIG_LIBC_PICOLIBC=y，IDF 6.0 默认）还要加
-# --cfg espidf_picolibc；本工程 IDF v5.5.5 + newlib，不要加。
+# --cfg espidf_picolibc；本工程 IDF v5.4.3 + newlib，不要加。
 rustflags = ["--cfg", "espidf_time64"]
 
 [unstable]
@@ -21,6 +21,6 @@ build-std = ["std", "panic_abort"]
 
 [env]
 MCU = "esp32s3"
-# 与 Cargo.toml esp_idf_version 保持一致（v5.5.5 与 esp-idf-sys
-# 0.39.0 的 libc flock 检查不兼容，2026-12-24 实测，降 v5.3.4）。
+# 与 Cargo.toml esp_idf_version 保持一致（现行 v5.4.3；v5.5.5 与
+# esp-idf-sys 0.39.0 的 libc flock 检查不兼容，2026-12-24 实测）。
 ESP_IDF_VERSION = "tag:v5.4.3"
