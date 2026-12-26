@@ -204,3 +204,60 @@ S4 数据集 CC BY 4.0。本报告所有结论均为引脚/拓扑事实，未抄
 ②量电池座极性、扩展座 VCC、CC 对地电阻；③点屏 + 触摸 +
 TF 4-bit 读写；④电池直连跑睡眠电流、USB 插拔切换不复位、
 充电电流/饱和电压实测；⑤低电 3.5V 附近 3.3V 轨跌落点。
+
+## 7. 优点利用相关硬件事实（2026-12-26 追加核验）
+
+- **TE 已引出到 GPIO42**【已证·原理图+实机，S3】：原理图网名 TE
+  （厂家 IO 表误标 D/C、规格书引脚表漏列）；社区实机观察到该脚
+  电平随帧变化。ST77922 datasheet 有 TEON (0x35)/TEOFF (0x34)
+  命令、两种 TE 行模式【已证，S15】；xiaozhi-esp32 的 ES3C35P
+  板级 init 收尾即发 0x35 开 TE【已证·实机工程，S16】。结论：
+  撕裂同步（等 TE 边沿再刷帧）硬件条件具备；TE 极性/脉宽与
+  帧率对应关系【待实测】示波器或 GPIO 中断计数确认，固件先发
+  TEON 再开中断。
+- **触摸 INT=GPIO47（低有效）、RST=GPIO48（低有效）**【已证，
+  S1/S3】：INT 可作下降沿中断唤醒/触发读坐标，不必轮询；
+  RST 必须固件主动脉冲（低约 20ms→高→等 200~300ms），悬空
+  时触摸时好时坏【已证·实机，S3】。显示 SLPIN 后触摸是否还
+  应答、INT 是否还能唤醒【查不到】公开证据【待实测】——这是
+  "熄屏触摸唤醒"能否成立的关键，到货必测。
+- **背光是 GPIO PWM，不是驱动 IC 亮度命令**【已证】：GPIO41
+  高有效、LEDC PWM 调光（社区实机用 25kHz，S16），BSS138 切
+  LED 阴极、栅极下拉默认灭（S2）。ST77922 虽有 WRDISBV
+  (0x51)/WRCTRLD (0x53) 亮度命令，但 datasheet 写明它只驱动
+  芯片的 LEDPWM 输出脚去控制外部 LED 驱动 IC【已证，S15
+  §9.7】；本板背光回路里没有这条线（手册背光电路只有
+  GPIO41+Q4，S2），故 **0x51/0x53 在本板预计无任何效果**
+  【强推断】，不要指望用它调光或关背光，亮度一律走 GPIO41
+  PWM。CABC/SRE (0x55) 同理预计无效【强推断】。
+- **显示休眠 SLPIN (0x10)/SLPOUT (0x11)**【已证·datasheet，
+  S15】：Sleep In 停 DC/DC、内部振荡与面板驱动，只留 MCU
+  接口与显存内容（帧缓冲保留、唤醒不用重画）；厂家/xiaozhi
+  init 均以 SLPOUT (0x11)+120ms→DISPON (0x29) 收尾，证明
+  本面板 SLPOUT 路径可用【已证·实机工程，S16】。SLPIN 在
+  本板实机进出与电流降幅【待实测】（公开资料无本板实测值；
+  datasheet 功耗表该项为 TBD）。DISPOFF (0x28)/DISPON
+  (0x29) 只关输出不关驱动，可作快速熄屏【已证·datasheet】。
+- **Partial mode**：PTLON (0x12) + Partial Area (0x30/0x31)
+  datasheet 明确支持，NORON (0x13) 退出；功耗等级表把
+  partial 列为比全屏低一档【已证·datasheet，S15】。但商家
+  示例/社区工程均未见在本板实际启用 partial 的记录【查不到
+  实机证据】，且本板 CASET 须 4 像素对齐、partial 区域与
+  扫描方向的实际表现【待实测】。可作为省电实验项，不要在
+  未实测前写进续航承诺。
+- **Idle mode** IDMON (0x39)/IDMOFF (0x38)：8 色低功耗显示，
+  datasheet 支持【已证】，本板无实机启用记录【待实测】；
+  阅读器黑白文字场景理论契合，效果与色偏实测后再定。
+- **Deep Standby DTSB (0x4F) 禁止使用**【已证·datasheet，
+  S15】：退出只能靠 RESX 低脉冲 >1ms，而本板 RESX 与 ESP32
+  EN 同网、无独立 LCD RST GPIO，进了只能整机复位（与旧板
+  同一坑）。固件须确保任何路径不发 0x4F。
+- 垂直滚动 VSCRDEF (0x33)/VSCSAD (0x37) datasheet 支持
+  【已证】，本板无实机记录【待实测】；硬件滚动若可用可省
+  整帧重绘，列为实验项。
+
+追加来源：
+- S15 ST77922 datasheet Preliminarily 0.1（Sitronix，乐鑫镜像，
+  专有文档只取事实）：https://dl.espressif.com/AE/esp-iot-solution/ST77922_SPEC_V0.1.pdf
+- S16 xiaozhi-esp32 ES3C35P 适配实录（init 含 0x11/0x29/0x35、
+  背光 25kHz PWM、INT47/RST48）：https://blog.csdn.net/gitblog_00706/article/details/168656680
