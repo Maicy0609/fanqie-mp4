@@ -5,23 +5,26 @@
 //   Z = 厚度方向（Z=0 为正面外表面，向背面递增）。
 // 原点在外壳平面中心。所有 *_x / *_y 均为相对中心的偏移。
 //
-// 重要：主板厚度、孔位、接口位置均未实测。带 PLACEHOLDER 的参数只是
+// 当前口径：JC4832W535 类新板（强推断 ES3C35P 同款）+ 电芯直连
+// 板上 1.25 电池座（TP4054 板载充电，外部充放电板已取消，见
+// docs/hardware.md 与 docs/board-jc4832w535-pins.md）。主板平面/电芯
+// 平面尺寸为商家/实购数据，厚度、孔位、接口位置均未实测。带 PLACEHOLDER 的参数只是
 // 占位默认值，定版打印前必须用卡尺实测后改参数（见 README.md 清单）。
 // 本模型是骨架：验证结构与可打印性，不保证与实物贴合。
 //
 // 用法：
 //   openscad -o front.stl -D 'part="front"' case.scad
 //   openscad -o back.stl  -D 'part="back"'  case.scad
-//   part="assembly" 为预览（带主板/电芯/充放电板示意体，不要拿去打印）
+//   part="assembly" 为预览（带主板/电芯示意体，不要拿去打印）
 //   part="shells"   为前后壳合体（无示意体）
 
 part = "assembly"; // "front" | "back" | "shells" | "assembly"
 explode = 14;      // assembly 预览时前后壳沿 Z 拉开的距离（mm）
 
-/* ---------- 主板（JC3248W535C_I_Y） ---------- */
-board_w = 62.0;    // 主板宽【已核实：模块 94.5x62.0，见 docs/hardware.md】
-board_l = 94.5;    // 主板长【已核实】
-board_t = 10.0;    // 含屏厚度【估算，待卡尺实测】改这个数整机厚度自动跟随
+/* ---------- 主板（JC4832W535 类，3.5 寸） ---------- */
+board_w = 54.5;    // 主板宽【商家数据 PCB 约 101.5x54.5，待卡尺复核】
+board_l = 101.5;   // 主板长【商家数据，待卡尺复核】
+board_t = 10.0;    // 总厚约 10【商家数据，待卡尺实测最厚处】改这个数整机厚度自动跟随
 
 /* ---------- 屏幕开窗 ---------- */
 screen_w = 49.0;        // 开窗宽（显示区）
@@ -29,18 +32,21 @@ screen_l = 73.4;        // 开窗长（显示区）
 screen_r = 2.0;         // 开窗圆角
 screen_y_offset = 4.0;  // PLACEHOLDER 开窗中心相对主板中心的 Y 偏移，待实测
 
-/* ---------- 电芯（成品扁聚合物，带 PCM + JST） ---------- */
-cell_w = 50.0;  // 约 50（605080 类），待实测所购电芯
-cell_l = 80.0;  // 约 80，待实测
-cell_t = 6.0;   // 约 6，待实测（鼓包余量靠 stack_gap，不要压紧）
+/* ---------- 电芯（605080，3000mAh，带保护板，PH2.0 红正黑负） ---------- */
+cell_w = 50.0;  // 50【实购规格，待卡尺复核含保护板/出线端】
+cell_l = 80.0;  // 80【实购规格，待复核】
+cell_t = 6.0;   // 6【实购规格，待复核】鼓包余量靠 stack_gap，不要压紧
 
-/* ---------- 充放电一体板（与电芯并排、不叠层） ---------- */
-// PLACEHOLDER：以下尺寸未定型。默认占位 34x12 是为了塞进电芯下方
-// 剩余的条带（内长 95.5 - 电芯 80 后只剩约 15）；实测板子若更长，
-// 须改小电芯或加大 extra_l_bottom（见 README「布局余量」）。
-charger_w = 34.0;  // PLACEHOLDER 沿 X
-charger_l = 12.0;  // PLACEHOLDER 沿 Y
-charger_t = 5.0;   // PLACEHOLDER 含 USB-C 座高度
+/* ---------- 充放电一体板（已取消，保留为备选开关） ---------- */
+// 供电核验确认板载 TP4054+Q3+LDO 拓扑后外部充放电板取消，
+// 默认 charger_enable=false：无底部条带、电芯居中、外壳不加长加宽。
+// 若回退外部板方案，置 true 并把 extra_l_bottom/extra_w 改回 6/6
+// （电芯 80 + 充放电板 25 + 间隙边距 3.5 = 108.5 内长；加宽保
+// 螺丝柱避电芯），外形变为 65.1x112.1x19.8，见 docs/hardware.md。
+charger_enable = false;
+charger_w = 42.0;  // 沿 X【实购规格 25x42 横放，备选时用】
+charger_l = 25.0;  // 沿 Y【实购规格，备选时用】
+charger_t = 5.0;   // PLACEHOLDER 含 USB-C 座/端子高度，备选时待实测
 
 /* ---------- 外壳 ---------- */
 wall = 1.8;          // 侧壁厚
@@ -49,22 +55,24 @@ back_wall = 1.6;     // 背面厚
 clearance = 0.5;     // 主板四周单边间隙（FDM 打印误差 + 装配）
 corner_r = 4.0;      // 外壳平面圆角
 stack_gap = 0.6;     // 主板背面与电芯之间的间隙（可塞薄泡棉，防压电芯）
-extra_l_bottom = 0;  // 底部额外加长（给充放电板让位时改大，如 8）
-extra_w = 0;         // 宽度额外加宽（一般不用）
+extra_l_bottom = 0;  // 底部加长（回退外部充放电板方案时改 6，见上）
+extra_w = 0;         // 宽度加宽（同上改 6）。默认电芯居中、螺丝柱在
+                     // 电芯长度方向之外（Y 向分离，assert 二维校验），
+                     // 无需加宽。
 
 /* ---------- 螺丝柱 ---------- */
 // 4 颗 M2 自攻螺丝从背面穿入、拧进前壳柱子。柱位在四角、
 // X 方向在电芯 footprint 之外，螺丝绝不顶电芯（assert 校验）。
 post_r = 3.0;         // 柱半径
-post_inset = 2.6;     // 柱中心距内壁
+post_inset = 2.4;     // 柱中心距内壁
 screw_pilot_d = 1.6;  // 前壳柱子导孔（M2 自攻）
 screw_clear_d = 2.4;  // 后壳过孔
 screw_head_d = 4.2;   // 后壳螺丝头沉孔直径
 screw_head_depth = 1.2;
 
 /* ---------- 接口与按键孔（全部 PLACEHOLDER，待实测位置） ---------- */
-// 充放电板 USB-C 充电口：默认在底边（-Y 侧壁）、X 居中。
-charger_usb_enable = true;
+// 充放电板 USB-C 充电口（备选方案才用）：底边（-Y 侧壁）、X 居中。
+charger_usb_enable = false;
 charger_usb_x = 0;        // PLACEHOLDER
 charger_usb_w = 10.5;     // 孔宽（USB-C 座约 9 + 间隙）
 charger_usb_h = 4.2;      // 孔高
@@ -83,13 +91,14 @@ tf_z = 6.0;               // PLACEHOLDER 槽中心距正面
 // BOOT / RESET / KEY 针孔：默认在背面底部条带、电芯与充放电板 footprint 之外
 // （细针戳；若实测按键在电芯下方，针孔方案不成立，须改侧边按键，见 README）。
 boot_enable = true;
-boot_x = -23; boot_y = -38;   // PLACEHOLDER
+boot_x = -26.5; boot_y = -34;   // PLACEHOLDER（避开充放电板 footprint）
 reset_enable = true;
-reset_x = -19.5; reset_y = -38; // PLACEHOLDER
+reset_x = -26.5; reset_y = -42; // PLACEHOLDER
 key_enable = true;
-key_x = 23; key_y = -38;      // PLACEHOLDER（KEY 接 IP5306，非开关机）
+key_x = 26.5; key_y = -38;      // PLACEHOLDER（新板按键构成/位置待实测）
 pinhole_d = 2.0;
-// 背面散热槽（充放电板上方）：默认关，怕进灰；需要再开。
+// 背面散热槽：默认关，怕进灰。板载充电（TP4054 线性，商家数据
+// 最高 62°C）装壳温升实测后决定是否开、开在哪（位置待实测）。
 vent_enable = false;
 
 /* ---------- 派生尺寸 ---------- */
@@ -107,7 +116,9 @@ inner_y1 = inner_l / 2;
 layout_margin = 1.0;
 layout_gap = 1.5; // 电芯与充放电板之间的走线间隙
 charger_cy = inner_y0 + layout_margin + charger_l / 2;
-cell_cy = inner_y0 + layout_margin + charger_l + layout_gap + cell_l / 2;
+cell_cy = charger_enable
+    ? inner_y0 + layout_margin + charger_l + layout_gap + cell_l / 2
+    : 0; // 默认电芯居中（主板背面），上下各留约 11.25 条带
 cell_cx = 0;
 charger_cx = 0;
 // 螺丝柱位置（四角）
@@ -131,9 +142,11 @@ assert(cell_w + 2 * layout_margin <= inner_w,
        "电芯比内腔还宽：改小 cell_w 或加大 extra_w");
 assert(charger_w <= inner_w, "充放电板比内腔还宽");
 assert(screen_w < board_w && screen_l < board_l, "开窗必须小于主板");
-// 螺丝柱（连同半径）必须完全在电芯 footprint 的 X 范围之外。
-assert(post_x - post_r > cell_cx + cell_w / 2,
-       "螺丝柱侵入电芯 footprint：减小 cell_w 或加大 extra_w");
+// 螺丝柱（连同半径）必须与电芯 footprint 二维分离：X 向在电芯
+// 之外，或 Y 向在电芯之外（默认电芯居中时靠 Y 向分离）。
+assert(post_x - post_r > cell_cx + cell_w / 2 ||
+       post_y - post_r > cell_cy + cell_l / 2,
+       "螺丝柱侵入电芯 footprint：减小 cell_w 或加大 extra_w/extra_l_bottom");
 
 /* ---------- 基础形体 ---------- */
 // 圆角矩形棱柱：中心在原点，Z 从 0 到 h。
@@ -182,7 +195,7 @@ module front_shell() {
 
 /* ---------- 后壳：电芯仓 + 充放电板位 ---------- */
 // 电芯围栏：四边低栏固定电芯、防滑动挤压；栏高低于电芯厚，
-// 合盖时不压电芯。底栏留走线缺口（JST 线去充放电板）。
+// 合盖时不压电芯。底栏留走线缺口（PH2.0 转接线去主板 1.25 电池座，座子位置待实测）。
 module cell_fence() {
     rail_t = 1.2;
     rail_h = cell_t - 1.0;
@@ -235,7 +248,7 @@ module back_shell() {
             }
             // 腔体切完后再加围栏与螺丝柱座，否则会被内腔切掉
             cell_fence();
-            charger_fence();
+            if (charger_enable) charger_fence();
             for (p = posts)
                 translate([p[0], p[1], back_wall])
                     cylinder(r = post_r, h = back_depth - back_wall);
@@ -262,7 +275,7 @@ module back_shell() {
         if (key_enable)
             translate([key_x, key_y, -1])
                 cylinder(d = pinhole_d, h = back_wall + 2);
-        // 可选散热槽（充放电板上方背面）
+        // 可选散热槽（位置占位，TP4054 温升实测后定）
         if (vent_enable)
             for (i = [-2 : 2])
                 translate([i * 6, charger_cy, back_wall / 2])
@@ -285,11 +298,12 @@ module ghosts() {
         translate([cell_cx, cell_cy,
                    front_depth + stack_gap + cell_t / 2])
             cbox(cell_w, cell_l, cell_t);
-    // 充放电板
-    color([0.6, 0.3, 0.75, 0.9])
-        translate([charger_cx, charger_cy,
-                   front_depth + stack_gap + charger_t / 2])
-            cbox(charger_w, charger_l, charger_t);
+    // 充放电板（备选方案才显示）
+    if (charger_enable)
+        color([0.6, 0.3, 0.75, 0.9])
+            translate([charger_cx, charger_cy,
+                       front_depth + stack_gap + charger_t / 2])
+                cbox(charger_w, charger_l, charger_t);
 }
 
 /* ---------- 输出选择 ---------- */
