@@ -47,6 +47,7 @@
 use std::time::{Duration, Instant};
 
 use embedded_svc::http::client::Client;
+use embedded_svc::http::Headers as _;
 use embedded_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy};
 use esp_idf_svc::io::Write as _;
@@ -113,6 +114,9 @@ pub struct SyncService {
     /// 上次节流请求（account/补书名目录）开始时刻，
     /// pacing 1 秒口径。
     last_paced_at: Option<Instant>,
+    /// TF 目录存在性缓存（见 DirCache）：100 章同书
+    /// 下载不再逐章 create_dir_all 两个目录。
+    dir_cache: DirCache,
 }
 
 impl SyncService {
@@ -141,6 +145,7 @@ impl SyncService {
             pending_update_params: None,
             notice: None,
             last_paced_at: None,
+            dir_cache: DirCache::default(),
         }
     }
 
@@ -398,9 +403,15 @@ impl SyncService {
                         );
                         return Err(String::from("章节文件过大，无法打开"));
                     }
-                    // 本层写入时是 UTF-8；手拷文件若有坏字节，
-                    // lossy 替换显示，不让整章打不开。
-                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                    // 本层写入时是 UTF-8：from_utf8 移动
+                    // 零拷贝（旧 lossy+into_owned 整章再拷
+                    // 一份）；手拷文件若有坏字节才走 lossy
+                    // 替换显示，不让整章打不开，输出与旧
+                    // 路径逐字节一致。
+                    Ok(match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    })
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
                     "本地无第 {} 章文件，先同步更新下载",
@@ -543,7 +554,7 @@ impl SyncService {
             self.shelf_notice = Some(String::from("无 TF 卡：书架只在内存，未落盘"));
             return false;
         }
-        match write_shelf_index(&self.shelf) {
+        match write_shelf_index(&self.shelf, &mut self.dir_cache) {
             Ok(()) => {
                 if self.shelf_notice.as_deref() == Some("无 TF 卡：书架只在内存，未落盘")
                 {
@@ -552,6 +563,10 @@ impl SyncService {
                 true
             }
             Err(e) => {
+                // 写失败失效目录缓存：目录被外部删掉等
+                // 情况下，下次重试会重新 create_dir_all
+                // 自愈，而不是拿着过期缓存一直失败。
+                self.dir_cache.invalidate();
                 log::error!("sync: persist shelf index failed: {e}");
                 self.shelf_notice = Some(String::from("书架索引落盘失败，未保存"));
                 false
@@ -802,8 +817,11 @@ impl SyncService {
         content: &ChapterContent,
     ) -> Result<(), String> {
         if self.sd_mounted {
-            write_chapter_file(book_id, chapter_index, content)
-                .map_err(|e| format!("章节落盘失败：{e}（已下载章节保留，可重试）"))?;
+            if let Err(e) = write_chapter_file(book_id, chapter_index, content, &mut self.dir_cache)
+            {
+                self.dir_cache.invalidate();
+                return Err(format!("章节落盘失败：{e}（已下载章节保留，可重试）"));
+            }
         }
         self.shelf.mark_downloaded(book_id, chapter_index + 1);
         if self.sd_mounted && !self.persist_shelf() {
@@ -992,7 +1010,15 @@ fn execute_http(request: &HttpRequest) -> std::result::Result<(u16, Vec<u8>), St
         String::from("服务器无响应，请稍后再试")
     })?;
     let status = response.status();
-    let mut body = Vec::new();
+    // 按 Content-Length 预留容量（封顶 1 MiB 防畸形头
+    // 预占 RAM；无头时 16 KiB 起步）：旧 Vec::new()
+    // 几何增长，256 KiB 批量响应要反复 realloc 拷贝
+    // 约一倍体量。超限判定与结果不变。
+    let reserve = response
+        .content_len()
+        .map(|len| len.min(1024 * 1024) as usize)
+        .unwrap_or(16 * 1024);
+    let mut body = Vec::with_capacity(reserve);
     let mut chunk = [0u8; 4096];
     loop {
         let read = response.read(&mut chunk).map_err(|e| {
@@ -1074,28 +1100,75 @@ fn load_shelf(sd_mounted: bool) -> (Shelf, Option<String>) {
     }
 }
 
-fn write_shelf_index(shelf: &Shelf) -> std::io::Result<()> {
-    std::fs::create_dir_all(SHELF_DIR)?;
+/// TF 目录存在性缓存：shelf 目录与当前书目录整轮
+/// 各 create_dir_all 一次。旧路径每章落盘做两次
+/// create_dir_all（书目录 + shelf 目录），100 章同书
+/// 就是 200 次目录遍历（FAT 上每次都要走目录项）。
+/// 前提：目录只由本进程在挂载后创建；外部删目录
+/// 不在保证内——写失败时调用方 invalidate，下次
+/// 重试重新建目录自愈。索引逐章 persist 的耐久性
+/// 语义不在本优化范围（批末 persist 待 Maicy 拍板），
+/// 这里只省建目录，索引仍逐章写。
+#[derive(Default)]
+#[cfg_attr(feature = "qemu", allow(dead_code))]
+struct DirCache {
+    shelf_ensured: bool,
+    book_dir: Option<String>,
+}
+
+impl DirCache {
+    fn ensure_shelf_dir(&mut self) -> std::io::Result<()> {
+        if !self.shelf_ensured {
+            std::fs::create_dir_all(SHELF_DIR)?;
+            self.shelf_ensured = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "qemu"))]
+    fn ensure_book_dir(&mut self, book_id: &str) -> std::io::Result<String> {
+        let dir = format!("{BOOKS_DIR}/{book_id}");
+        if self.book_dir.as_deref() != Some(dir.as_str()) {
+            std::fs::create_dir_all(&dir)?;
+            self.book_dir = Some(dir.clone());
+        }
+        Ok(dir)
+    }
+
+    fn invalidate(&mut self) {
+        self.shelf_ensured = false;
+        self.book_dir = None;
+    }
+}
+
+fn write_shelf_index(shelf: &Shelf, dirs: &mut DirCache) -> std::io::Result<()> {
+    dirs.ensure_shelf_dir()?;
     std::fs::write(SHELF_INDEX_PATH, shelf.to_index_string())
 }
 
 /// 章节正文落盘：首行标题，空行，段落逐行。
+/// BufWriter 逐段写（标题/段落直接进缓冲），不再
+/// 整章拼一份 String 再 fs::write（省一次整章分配+
+/// 拷贝）；落盘字节与旧路径逐字节一致，flush 错误
+/// 同样上报（不靠 Drop 静默吞）。
 #[cfg(not(feature = "qemu"))]
 fn write_chapter_file(
     book_id: &str,
     chapter_index: u32,
     content: &ChapterContent,
+    dirs: &mut DirCache,
 ) -> std::io::Result<()> {
-    let dir = format!("{BOOKS_DIR}/{book_id}");
-    std::fs::create_dir_all(&dir)?;
-    let mut text = String::new();
-    text.push_str(&content.title);
-    text.push_str("\n\n");
+    use std::io::Write as _;
+    let dir = dirs.ensure_book_dir(book_id)?;
+    let file = std::fs::File::create(format!("{dir}/{chapter_index}.txt"))?;
+    let mut writer = std::io::BufWriter::with_capacity(8192, file);
+    writer.write_all(content.title.as_bytes())?;
+    writer.write_all(b"\n\n")?;
     for paragraph in &content.paragraphs {
-        text.push_str(paragraph);
-        text.push('\n');
+        writer.write_all(paragraph.as_bytes())?;
+        writer.write_all(b"\n")?;
     }
-    std::fs::write(format!("{dir}/{chapter_index}.txt"), text)
+    writer.flush()
 }
 
 /// UpdateEvent → 进度横幅（标题, 细节）：哪本书、
