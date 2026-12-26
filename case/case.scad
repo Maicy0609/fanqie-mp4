@@ -141,9 +141,30 @@ battery_y = -9.14;        // 图：17.76+19.70+22.43（电池座距右端）
 // 其余背面座子（壳内，不开孔，仅记录位置供走线避让）：
 // 串口座 y=-33.02（再加 23.88）、I2C 座 y=+13.29（17.76+19.70）、
 // 扩展座 y=+32.99（17.76），均在外壳左侧条带。
-// 背面散热槽：默认关。板载充电（TP4054 线性，商家数据最高
-// 62°C）装壳温升实测后决定。
-vent_enable = false;
+// 背面散热槽（2026-12-26 Maicy 定版：不买导热硅胶垫等额外
+// 材料，靠外壳通风把热量带走）。热源：TP4054 线性充电耗散
+// 约 0.38W【计算】、商家数据最高 62°C；芯片确切位置图上没
+// 标，估算在主板背面靠 USB-C/电池座的底部区域【估算】，
+// 故底部条带作进风口、顶部条带作出风口，竖置时形成烟囱
+// 对流，空气经电芯两侧条带（单边约 2.75）与电芯-主板间隙
+// （stack_gap）流过电芯与主板背面。
+// 槽位只开在电芯 footprint 之外的上下条带（|y|>42，电芯
+// 半长 40 + 围栏），绝不开在电芯正后方：防异物直刺电芯、
+// 不削弱电芯仓防刺穿背面。槽宽 1.6 手指进不去；内侧另有
+// 错位挡板（vent_baffle，槽位与外槽错开半个 pitch）形成
+// 迷宫风道，细针也不能直戳到主板，且挡灰。槽区避开螺丝
+// 柱（x=+-23.95，槽最外 x=+-17.0）。
+vent_enable = true;
+vent_slot_w = 1.6;    // 外槽宽（沿 X，手指/异物防护）
+vent_slot_l = 6.0;    // 外槽长（沿 Y）
+vent_pitch = 3.6;     // 槽中心距（槽间筋 2.0，保背面强度）
+vent_count = 10;      // 每区槽数，x=-16.2..+16.2
+vent_y = 46.4;        // 槽区中心 |y|（条带 42.0 围栏外沿至
+                      // 内壁 51.25 之间，槽 y=43.4..49.4）
+vent_baffle_t = 0.8;  // 内挡板厚
+vent_baffle_z = 2.6;  // 挡板下表面 z（与背面内壁间隙 1.2 风道）
+vent_baffle_w = 38.0; // 挡板沿 X 长（覆盖槽区 x=+-17 并留边）
+vent_baffle_l = 8.0;  // 挡板沿 Y 宽（y=42.4..50.4，裙边支撑）
 
 /* ---------- 派生尺寸 ---------- */
 inner_w = board_w + 2 * clearance + extra_w;
@@ -191,6 +212,14 @@ assert(screen_w < board_w && screen_l < board_l, "开窗必须小于主板");
 assert(post_x - post_r > cell_cx + cell_w / 2 ||
        post_y - post_r > cell_cy + cell_l / 2,
        "螺丝柱侵入电芯 footprint：减小 cell_w 或加大 extra_w/extra_l_bottom");
+// 散热槽必须落在电芯 footprint 之外、且不碰螺丝柱（见 vent_*）。
+assert(!vent_enable ||
+       vent_y - vent_slot_l / 2 > cell_cy + cell_l / 2 + 2.0,
+       "散热槽侵入电芯区：加大 vent_y 或缩短 vent_slot_l");
+assert(!vent_enable ||
+       (vent_count - 1) * vent_pitch / 2 + vent_slot_w / 2 <
+           post_x - post_r,
+       "散热槽碰螺丝柱：减小 vent_count/vent_pitch");
 
 /* ---------- 基础形体 ---------- */
 // 圆角矩形棱柱：中心在原点，Z 从 0 到 h。
@@ -304,6 +333,55 @@ module charger_fence() {
             cbox((charger_w - 14) / 2, rail_t, rail_h);
 }
 
+// 散热槽外槽切割体：sign=+1 顶部出风区、-1 底部进风区
+// （TP4054 估算在底部，见 vent_* 注释）。圆头槽，只切穿
+// 背面壁（z=-1..back_wall+1），不切内挡板。
+module vent_slots(sign) {
+    for (i = [0 : vent_count - 1]) {
+        x = (i - (vent_count - 1) / 2) * vent_pitch;
+        hull() for (sy = [-1, 1])
+            translate([x, sign * vent_y +
+                           sy * (vent_slot_l - vent_slot_w) / 2, -1])
+                cylinder(d = vent_slot_w, h = back_wall + 1);
+    }
+}
+
+// 内挡板：与背面内壁之间留 1.2 风道，挡板自身槽位与外槽
+// 错开半个 pitch（迷宫，防直戳/挡灰）；两条长边裙边落到
+// 背面内壁支撑，挡板桥跨仅约 8mm，FDM 无需支撑。挡板顶
+// z=3.4，距主板 SMD 面（后壳局部 z=back_depth=7.8）4.4，
+// 不碰板上元件【估算，装配时目视确认】。
+module vent_baffle(sign) {
+    skirt_t = 1.0;
+    difference() {
+        union() {
+            // 挡板本体
+            translate([0, sign * vent_y,
+                       vent_baffle_z + vent_baffle_t / 2])
+                cbox(vent_baffle_w, vent_baffle_l, vent_baffle_t);
+            // 长边裙边（背面内壁 -> 挡板）
+            for (sy = [-1, 1])
+                translate([0, sign * vent_y +
+                               sy * (vent_baffle_l / 2 - skirt_t / 2),
+                           (back_wall + vent_baffle_z +
+                            vent_baffle_t) / 2])
+                    cbox(vent_baffle_w, skirt_t,
+                         vent_baffle_z + vent_baffle_t - back_wall);
+        }
+        // 挡板槽：与外槽错半 pitch，少一根（x=-14.4..+14.4）
+        for (i = [0 : vent_count - 2]) {
+            x = (i - (vent_count - 2) / 2) * vent_pitch;
+            hull() for (sy = [-1, 1])
+                translate([x, sign * vent_y +
+                               sy * (vent_slot_l - 1.2 -
+                                     vent_slot_w) / 2,
+                           vent_baffle_z - 1])
+                    cylinder(d = vent_slot_w,
+                             h = vent_baffle_t + 2);
+        }
+    }
+}
+
 module back_shell() {
     difference() {
         union() {
@@ -317,6 +395,7 @@ module back_shell() {
             // 腔体切完后再加围栏与螺丝柱座，否则会被内腔切掉
             cell_fence();
             if (charger_enable) charger_fence();
+            if (vent_enable) for (s = [-1, 1]) vent_baffle(s);
             for (p = posts)
                 translate([p[0], p[1], back_wall])
                     cylinder(r = post_r, h = back_depth - back_wall);
@@ -333,11 +412,8 @@ module back_shell() {
             translate([charger_usb_x, -outer_l / 2,
                        back_wall + charger_t / 2])
                 cbox(charger_usb_w, wall + 2, charger_usb_h);
-        // 可选散热槽（位置占位，TP4054 温升实测后定）
-        if (vent_enable)
-            for (i = [-2 : 2])
-                translate([i * 6, charger_cy, back_wall / 2])
-                    cbox(3, charger_l - 2, back_wall + 2);
+        // 背面散热槽：底部进风 + 顶部出风（见 vent_* 注释）
+        if (vent_enable) for (s = [-1, 1]) vent_slots(s);
     }
 }
 
