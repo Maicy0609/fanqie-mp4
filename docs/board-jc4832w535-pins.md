@@ -1,0 +1,206 @@
+# 新板引脚与供电拓扑核验（JC4832W535 类 / 实为 ES3C35P 同款）
+
+> 核验日期 2026-12-26。只核验 + 记录，不含固件改动。
+> 标注约定：**【已证】**原理图/厂家规格书与实机多源一致；
+> **【强推断】**机理与多项旁证成立但无原文或未经本机实测；
+> **【待实测】**到货必须验；**【查不到】**公开资料未找到，不编造。
+
+## 0. 先说清板子身份（最重要）
+
+**【强推断】Maicy 买的这块板不是 Guition 原厂 JC4832W535，而是
+LCDWIKI / QDtech（深圳全动）ES3C35P 同款（或其克隆）。**
+理由：任务给出的规格逐项与 ES3C35P 厂家规格书 V1.0 原文吻合——
+ST77922、有效显示区 48.96×73.44mm、PCB 101.5×54.5mm、总厚 10mm、
+充电电流实际 290mA、充电饱和电压 4.24V、RGB 三色灯一个 IO、
+扩展 GPIO45/46、串口/I2C/喇叭/电池全是 1.25mm 座子——这些数字在
+ES3C35P 规格书里是同一组原文值【已证，见来源 S1】。
+
+而真正的 Guition JC4832W535 是 AXS15231B 驱动（与旧板
+JC3248W535C 同系），QSPI 引脚 CS=45/SCLK=47/D0~D3=21/48/40/39、
+背光 GPIO1、触摸 I2C 0x3B（SDA=4/SCL=8/INT=3）【已证，多源 S7/S8】，
+与下表完全不同。商家页（spotpear）标题写 JC4832W535、Part Number
+甚至写 JC3248W535，属商家混用型号【已证，S6】，不能按标题套引脚。
+
+**因此下表全部是 ES3C35P 的数据。**到货第一件事【待实测】：
+看 PCB 丝印（ES3C35P 丝印有 "3.5inch LCD Display / ESP32-S3
+320x480 / Capacitive Touch" 类字样，个别批次丝印分辨率印错）、
+I2C 扫描应见 0x55（触摸）+ 0x18（ES8311）；若扫到 0x3B 或丝印
+JC4832/JC3248，则实际到手的是 Guition 系板，本表作废、按旧板
+`hardware.md` 引脚走。
+
+另注意批次差异【已证】：ES3C35P 存在旧版资料包/IO 表与现行
+Wiki 引脚不一致的版本（社区实机确认现行 Wiki 表
+CS10/SCK12/D0~D3=11/13/14/9/BL41/触摸 38/39/48/47@0x55 与其实物
+一致，旧包为另一修订版，S9）。下表取现行规格书 + 原理图核对 +
+实机验证三方一致的版本；克隆板仍可能改版，到货以 I2C 扫描和
+点屏实测为准。
+
+## 1. 引脚表（ES3C35P）
+
+| 功能 | 引脚 | 证据 |
+|---|---|---|
+| LCD QSPI CS（低有效） | GPIO10 | 【已证】S1/S2/S3/S4 |
+| LCD QSPI SCLK | GPIO12 | 【已证】同上 |
+| LCD QSPI D0/D1/D2/D3 | GPIO11 / 13 / 14 / 9 | 【已证】同上 |
+| LCD TE | GPIO42 | 【已证·原理图】S3（规格书引脚表漏列 TE，IO 表误标 D/C，以原理图为准） |
+| LCD RST | 无独立 GPIO，与 ESP32 EN（CHIP_PU）同网，RESET 键同拉 | 【已证】S1/S2/S3 |
+| 背光 | GPIO41，**高有效**，可 PWM；BSS138 N-MOS 切 LED 阴极，栅极有下拉、默认灭；背光 LED 正极接 3.3V | 【已证】S1/S2/S3 实机确认 |
+| 触摸 I2C 地址 | **0x55**（ST77922 内置触摸） | 【已证】S1 原文 + S3 实机。个别网站写 0x38（S10）与规格书/实机矛盾，弃用 |
+| 触摸 SDA / SCL | GPIO38 / GPIO39（与 ES8311、I2C 扩展座共用） | 【已证】S1/S3 |
+| 触摸 INT | GPIO47，低有效（触摸时拉低） | 【已证】S1/S3（厂家 IO 表 xlsx 把 47/48 写反，原理图与 Wiki 一致） |
+| 触摸 RST | GPIO48，低有效，**必须主动驱动**：拉低约 20ms→拉高→等 200~300ms 后才应答；悬空时时好时坏 | 【已证·实机】S3 |
+| TF 卡 | **SDMMC 4-bit（SDIO）**：CLK=5、CMD=4、D0=6、D1=7、D2=2、D3=3；各线有板载上拉 | 【已证】S1/S2/S3。4-bit 可用，也可只用 1-bit 子集 |
+| 功放使能 | GPIO1，**低有效**（拉低才出声），板载上拉、默认关断 | 【已证】S1/S3 实机 |
+| I2S（对 ES8311 codec） | MCLK=17、BCLK=18、LRCK/WS=21、DOUT（ESP→codec）=15、DIN（codec→ESP）=16 | 【已证】S1/S3 |
+| ES8311 I2C 地址 | 0x18（与触摸共用 GPIO38/39） | 【已证】S2/S3 实机 ID 确认 |
+| 麦克风 | 板载下进式模拟 MEMS（原理图标 LMA2718B381-OA7），进 ES8311 MIC1P/N，无独立 GPIO；音频 3.3V LDO 单独供电 | 【已证】S2/S3 实机（个别样本麦克风电路有贴片偏移的个案，S3） |
+| RGB 三色灯 | GPIO40，WS2812B 类单线时序，5V 供电 | 【已证】S1/S3 实机点亮确认 |
+| 电池 ADC | GPIO8，分压比 2:1（读数×2 = 电池电压） | 【已证】S1/S2（分压电阻具体阻值【查不到】，手册只给倍率） |
+| BOOT 键 | GPIO0，按下低；上电/复位时按住进下载模式，其余可作普通按键 | 【已证】S1/S2 |
+| RESET 键 | 拉 CHIP_PU（EN）低，同时复位 LCD | 【已证】S1/S2 |
+| 串口座 1.25mm 4P | U0TXD=GPIO43、U0RXD=GPIO44，另两脚电源/GND（规格书把 43/44 都误写 "receive"，以原理图为准） | 【已证】S3；座子脚序【待实测】通断确认 |
+| I2C 扩展座 1.25mm 4P | SDA=GPIO38、SCL=GPIO39 + 电源/GND | 【已证】S1；脚序【待实测】 |
+| 扩展座 1.25mm 4P | GPIO45、GPIO46 + GND、VCC | 【已证】S1；脚序【待实测】 |
+| USB | Type-C 直连 ESP32-S3 原生 USB（GPIO19/20），USB-Serial-JTAG 下载/日志，免按 BOOT | 【已证】S1/S2 |
+| 不可用 | GPIO19/20（USB）、26~32（Flash）、33~37（Octal PSRAM） | 【已证】S3 |
+
+触摸协议要点【已证·实机，S3】：I2C 400kHz，**16 位大端寄存器
+地址**，写地址后 repeated-start 再读；0x0000 固件版本、0x0005
+maxX/maxY/maxTouches、0x0010 状态（bit3=有坐标）、0x0014 起
+每点 8 字节报告块，必须整块一次读完（部分读会留旧点）；竖屏
+320×480 坐标与显示 1:1、无需交换/镜像。用 8 位寄存器地址读会
+误返 info 块，不要用。
+
+显示要点【已证·实机，S3】：QSPI 40MHz、mode 0、命令 32 位
+（0x02<<24|cmd<<8）、像素 0x32<<24|0x2C<<8；无 LCD RST GPIO，
+init 前发软件复位 0x01；须用厂家 63 条 init 表（乐鑫默认
+ST77922 表是 532×300 面板、不能用）；CASET 起止须 4 像素对齐；
+RGB565 大端。init 表本身不在本报告抄录（许可证见 §5），移植时
+从厂家资料包/示例提取事实参数、自写驱动。
+
+手册勘误【已证】：用户手册触摸小节写 "2.8 寸 FT6336G" 是从
+别型号抄来的残留，与规格书、原理图、实机（ST77922 内置触摸
+0x55）矛盾，弃用。背光电流规格书 120mA、Wiki 旧版 79mA，
+两版不一致【待实测】，续航估算按大值保守。
+
+## 2. 音频链
+
+- codec：ES8311【已证】，I2C 0x18 配置，I2S 双工（引脚见上表），
+  ESP32 做 I2S 主机、MCLK=256fs（实机 16kHz 验证，S3）。
+- 功放：型号两说——用户手册写 **FM8002E**【S2】，社区按原理图
+  记 **SC8002B**【S3】，同为富满 8002 系 BTL 功放、SHUTDOWN
+  脚高电平关断；板上 GPIO1 低有效使能、上拉默认关【已证】，
+  即**固件可关断**，与旧板 NS4168 使能拉死常开（静态约 13mA）
+  完全不同。
+- 静态电流：FM8002E 约 4.4mA、SC8002B 典型 6.5mA（均为 5V、
+  无信号 datasheet/分销参数，S11）；关断电流典型 0.6µA【已证·
+  datasheet】。阅读器不用喇叭时保持 GPIO1 高即可，功放静态
+  消耗可忽略；但 ES8311 与音频 LDO 不受 GPIO1 控制，其静态
+  电流【查不到】板级实测值【待实测】整机睡眠电流时一并量。
+- 喇叭座 1.25mm 2P，最大 1.5W@8Ω / 2W@4Ω【已证，S1】。
+
+## 3. 供电拓扑（核心结论）
+
+```
+Type-C 5V ──▶ +5V 网 ──┬──▶ TP4054 VCC ──BAT──▶ 电池座 JP1（1.25mm 2P）── 3.7V 电芯
+                       ├──▶ ME6217C33M5G LDO ×2 ──▶ 3.3V（主）/ 3.3V（音频）
+                       ├──▶ 功放 / RGB 灯（5V 轨）
+                       └──▶ Q3（P-MOS）栅极：USB 在=5V→Q3 关断，电池与 +5V 网断开
+电芯 ──▶ Q3（USB 不在时栅极下拉→导通）──▶ +5V 网（此时实际 = 电池电压 3.0~4.24V）──▶ 两颗 LDO ──▶ 3.3V
+```
+
+- 充电芯片 **TP4054**【已证，S2/S3】：单节锂电线性 CC/CV 充电，
+  PROG 电阻定电流，板上实际 290mA、饱和电压规格书 4.24V
+  （TP4054 本体预置 4.2V±1%，4.24 在容差内）；C/10 终止、
+  自动复充、热调节。TP4054 本身**没有**电源路径管理、没有
+  升压、没有放电保护【已证，datasheet S12】，路径切换靠板上
+  Q3 P-MOS + 栅极下拉电阻 R13【已证，S2 手册逐句说明】。
+- **电池座直连 3.7V 电芯：可行，就是设计用法**【已证】。规格书
+  明写电池座接 3.7V 聚合物锂电、可充电也可供电。旧方案的
+  充放电一体板 + 升压 5V + JST 喂 VIN 整套**不再需要**。
+- **没有 IP5306 类小电流自动关断**【已证·拓扑】：链路里没有
+  升压芯片、没有轻载检测逻辑，Q3 只看 USB 在不在。睡眠电流
+  再低也不会被断电——旧板第一验收命门在这块板上不存在。
+- **边充边放：成立且干净**【已证·拓扑，S2】。USB 在时系统由
+  USB 5V 供电、Q3 把电池与系统轨断开，TP4054 独立给电池充电，
+  负载不偷充电电流、C/10 终止判断不受负载干扰。USB 拔掉瞬间
+  Q3 导通切电池，切换瞬间是否掉电复位【待实测】（靠轨上电容
+  撑，厂家未给指标）。
+- **无升压、LDO 直降**【已证】：两颗 ME6217C33M5G（主/音频各
+  一颗，800mA、压差约 100~200mV@300mA、静态约 100µA/颗，
+  S13）。电池供电时 +5V 网 = 电池电压，电池降到约 3.5V 以下
+  3.3V 轨开始跟随跌落【强推断，由压差推得】，ESP32-S3 工作
+  电压下限 3.0V、背光 LED 正极挂 3.3V 会先变暗。固件应把
+  约 3.5V 当"电量空"处理，不要用到电芯保护板跳闸。LDO 线性
+  降压效率 = 3.3/Vbat（满电约 78%、3.7V 时约 89%），无升压
+  损耗但也无稳压余量，续航估算按此口径、不要套旧板 85%×85%。
+- **放电保护：板上没有**【已证·拓扑】。TP4054 不管放电，
+  Q3 不限流不断压，电芯过放只能靠电芯自带 PCM。**电芯必须
+  带保护板**，且固件低电关机阈值要高于 PCM 跳闸点。电池座
+  极性不统一、插前对红黑线与板上标注，反接烧板【待实测】到货
+  先量座子极性。
+- 电量检测：GPIO8 ADC、分压 2:1【已证】，是真电池电压（不像
+  旧板 GPIO5 假满电）。但 USB 充电时读到的是充电中的电池端
+  电压、偏高；且无 VBUS 感测脚【已证·引脚表无此项】，固件
+  无法直接知道是否在充电，只能由电压趋势推断【强推断】。
+  TP4054 的 CHRG 状态脚是否引到 LED/GPIO【查不到】，手册
+  未提充电指示灯【待实测】看板上有无充电灯。
+- Type-C：CC 有 5.1kΩ 下拉（手册 R7/R8 pull-down）【已证，
+  S2】，PD 充电头应能给 5V【强推断，待实测】；VBUS 经肖特基
+  D8 防反灌进 +5V 网。充电 290mA 对 3000mAh 电芯约 10 小时
+  充满量级，慢充要有心理预期【估算】。
+- 串口座也带电源脚且有 Q5 防反电路【已证，S2】，可从串口座
+  喂 5V；与 Type-C/电池同时接的互斥关系【待实测】，不要三路
+  同时上电试。
+
+## 4. Strapping / BOOT / RESET 注意点
+
+ESP32-S3 strapping 脚 GPIO0/3/45/46【已证，S14】，本板占用情况：
+
+- GPIO0 = BOOT 键（板载上拉）：正常高、按住复位进下载。
+- **GPIO3 = SD D3**，板载上拉。GPIO3 只在烧了
+  EFUSE_STRAP_JTAG_SEL 时才决定 JTAG 来源，默认 eFuse 下被
+  忽略【已证】，上拉高无害；不要去烧那个 eFuse。
+- **GPIO45/46 在扩展座上裸引出**：GPIO45 复位时必须低
+  （高 = VDD_SPI 1.8V，3.3V Flash/PSRAM 起不来），GPIO46
+  复位时须低才能进下载模式。外接电路绝不能在复位期间拉高
+  这两脚；扩展座 VCC 脚电压（3.3V 还是 5V 网）【查不到】
+  【待实测】，量过再接外设。
+- JTAG 四脚 GPIO39~42 被 SCL/RGB/背光/TE 占用，硬件 JTAG
+  不可用，靠 USB-Serial-JTAG【已证·引脚表】。
+- LCD RST 与 EN 同网：无法独立复位屏，刷机后屏黑先整机断电
+  重上（社区实测经验，S4）；固件 init 前发软件复位 0x01。
+- 触摸 RST（GPIO48）与 LCD RST 不是一回事，触摸必须按 §1
+  时序单独脉冲。
+
+## 5. 来源与许可证
+
+- S1 厂家规格书 V1.0（QDtech，2025-06-14）：https://www.lcdwiki.com/res/ES3C35P/3.5inch_IPS_ESP32-S3_Specification_V1.0.pdf
+- S2 厂家用户手册（含原理图逐电路说明）：https://www.lcdwiki.com/res/ES3C35P/3.5inch_IPS_ESP32-S3_User_Manual.pdf
+- S3 社区实机 bring-up 记录（原理图核对 + 2026-12-11 实机验证）：https://git.baumann.gr/adebaumann/ES3C35P/src/commit/f1c137eb97ef9acbd7446e26cfefc58e57b89c4d/BOARD.md
+- S4 LCD Wizard 引脚预设页（数据集 CC BY 4.0）：https://lcdwizard.com/boards/lcdwiki-es3c35p
+- S6 商家页（标题 JC4832W535）：https://spotpear.cn/shop/ESP32-S3-3.5-inch-LCD-Captive-TouchScreen-Display-480x320-Tablet-MP3-Video-Weather-Clock.html
+- S7 真 JC4832W535/JC3248W535C 引脚（AXS15231B）：https://spotpear.com/ESP32-S3-3.5-inch-LCD-Captive-TouchScreen-Display-480x320-Tablet-MP3-Video-Weather-Clock/forum-answer/317.html
+- S8 ESPHome issue（JC4832W535 CS=45）：https://github.com/esphome/esphome/issues/10722
+- S9 ES3C35P 批次差异实机记录：https://github.com/jimgat/cym/blob/HEAD/docs/hardware/hosyond-s3-family.md
+- S10 写触摸 0x38 的网站（与规格书矛盾，弃用）：https://esp32s.com/wiki/es3c35p-esp32-s3-35-inch-display-setup/
+- S11 功放参数：https://www.lcsc.com/product-detail/Audio-Amplifiers_Shenzhen-Fuman-Elec-SC8002B_C82124.html
+- S12 TP4054 datasheet：https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/5014/TP4054.pdf
+- S13 ME6217 datasheet 摘录：https://partsplanai.com/datasheet/fa5da3a17123585b4e30e5a03b389a659cf028f6cef5bf8d08e52c1169b7fb90/microne-me6217c33m5g
+- S14 ESP32-S3 strapping（引 datasheet v2.2）：https://datasheetvend.com/blog/esp32-s3-strapping-pins
+
+许可证：S1/S2 厂家文档未标注许可证（专有资料，只取事实）；
+S3 仓库未标注许可证【查不到】，只取事实、不抄代码/init 表；
+S4 数据集 CC BY 4.0。本报告所有结论均为引脚/拓扑事实，未抄录
+任何外部代码，未使用 CC-NC 代码。
+
+## 6. 查不到 / 待实测清单
+
+查不到：电池 ADC 分压电阻阻值、扩展座 VCC 电压、TP4054 CHRG
+指示灯有无、各 1.25mm 座子脚序、ES8311+音频 LDO 静态电流、
+克隆板与 ES3C35P 原厂板的逐项差异。
+
+到货验收顺序建议：①丝印 + I2C 扫描（0x55/0x18）定身份；
+②量电池座极性、扩展座 VCC、CC 对地电阻；③点屏 + 触摸 +
+TF 4-bit 读写；④电池直连跑睡眠电流、USB 插拔切换不复位、
+充电电流/饱和电压实测；⑤低电 3.5V 附近 3.3V 轨跌落点。
