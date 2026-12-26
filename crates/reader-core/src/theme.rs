@@ -27,7 +27,8 @@ pub struct Theme {
     pub border: u32,
     /// Accent (primary button, selection, emphasis text).
     pub accent: u32,
-    /// Text/icon color on top of `accent` (and on `ink` banners).
+    /// Text/icon color on top of `accent` only — never on `ink`
+    /// (dark theme: both are cream, contrast ~1.17:1).
     pub on_accent: u32,
     /// Highlight wash (connected row, in-shelf row, active key).
     pub highlight: u32,
@@ -107,6 +108,28 @@ impl Theme {
     pub const fn nav_bg565(&self) -> u16 {
         Self::rgb565(self.nav_bg)
     }
+
+    /// Notice/failure banner background: the page inverted
+    /// (`ink` wash). Pair with [`Theme::banner_fg`] only.
+    pub const fn banner_bg(&self) -> u32 {
+        self.ink
+    }
+
+    /// Text on [`Theme::banner_bg`]: the page `bg`, so the
+    /// pairing is ink-on-bg contrast (>= 7:1, test-guarded)
+    /// in both themes. `on_accent` here was cream-on-cream
+    /// in dark mode (1.17:1, unreadable).
+    pub const fn banner_fg(&self) -> u32 {
+        self.bg
+    }
+
+    pub const fn banner_bg565(&self) -> u16 {
+        Self::rgb565(self.banner_bg())
+    }
+
+    pub const fn banner_fg565(&self) -> u16 {
+        Self::rgb565(self.banner_fg())
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +172,13 @@ mod tests {
             assert!(
                 contrast(theme.on_accent, theme.accent) >= 3.0,
                 "on_accent on accent"
+            );
+            // Notice/failure banners: must stay readable in
+            // both themes (dark cream-on-cream regression).
+            assert!(
+                contrast(theme.banner_fg(), theme.banner_bg()) >= 7.0,
+                "banner fg on banner bg: {}",
+                contrast(theme.banner_fg(), theme.banner_bg())
             );
             // Borders/keys must stay visible against bg and surface.
             assert!(contrast(theme.border, theme.bg) >= 1.3, "border on bg");

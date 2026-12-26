@@ -67,15 +67,26 @@ pub enum TapZone {
     NextPage,
 }
 
-/// 阅读页点按分区：左 1/3 上一页、右 1/3 下一页、中间菜单。
-/// 全高生效（状态栏区域由页面层先拦截，不进这里）。
-pub fn classify_reading_tap(x: u16) -> TapZone {
+/// 阅读页顶栏高度：draw_top_bar 分隔线在 y=29，顶栏区
+/// y<30 纯显示不可点（docs/ui.md）。
+pub const READING_TOP_BAR_H: u16 = 30;
+/// 阅读页页脚区起始 y：页脚分隔线在
+/// READING_FOOTER_BASELINE_PX-14=456，y>=456 是页脚区。
+pub const READING_FOOTER_Y: u16 = reader_core::READING_FOOTER_BASELINE_PX - 14;
+
+/// 阅读页点按分区：左 1/3 上一页、右 1/3 下一页、中间
+/// 菜单；顶栏/页脚 y 区不参与翻页（docs/ui.md），返回
+/// None 忽略本次点按。
+pub fn classify_reading_tap(x: u16, y: u16) -> Option<TapZone> {
+    if !(READING_TOP_BAR_H..READING_FOOTER_Y).contains(&y) {
+        return None;
+    }
     if x < PAGE_PREV_ZONE_W {
-        TapZone::PrevPage
+        Some(TapZone::PrevPage)
     } else if x >= PAGE_NEXT_ZONE_X {
-        TapZone::NextPage
+        Some(TapZone::NextPage)
     } else {
-        TapZone::Menu
+        Some(TapZone::Menu)
     }
 }
 
@@ -124,9 +135,16 @@ pub struct DirectoryRow {
     pub title: String,
 }
 
+/// 三键行统一几何（目录操作行/设置底三键共用）：左右
+/// 边距同为 8px、键宽 96、间距 8——8+96+8+96+8+96+8=320。
+/// 旧几何右键贴边（右缘 320）/右距仅 2px，左右不对称。
+pub fn three_button_rect(index: usize, y: u16) -> Rect {
+    Rect::new(8 + index as u16 * 104, y, 96, BUTTON_H)
+}
+
 /// 列表态操作行按钮：0=跳章输入，1=返回阅读，2=返回书架。
 pub fn directory_action_rect(index: usize) -> Rect {
-    Rect::new(6 + index as u16 * 106, 32, 100, BUTTON_H)
+    three_button_rect(index, 32)
 }
 
 /// 列表态第 `visible` 章节行区域（整宽留 8px 边距）。
@@ -500,9 +518,10 @@ pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
 /// 设置页底部三键：0=深色模式切换，1=已充满重置电量
 /// （电量估计校准，reader-core battery），2=返回书架。
 /// 七行已占满纵向空间，电量校准入口与深色/返回同排
-/// 底部大键（各 100x40px），不挤占设置行。
+/// 底部大键（各 96x40px，几何见 three_button_rect），
+/// 不挤占设置行。
 pub fn settings_bottom_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 106, 358, 100, BUTTON_H)
+    three_button_rect(index, 358)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----

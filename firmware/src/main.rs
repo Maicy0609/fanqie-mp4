@@ -561,10 +561,13 @@ fn reader_main() {
                             last_redraw = Instant::now();
                         }
                         Screen::Reading => {
-                            page_turn = match ui::classify_reading_tap(point.x) {
-                                ui::TapZone::PrevPage => Some(-1),
-                                ui::TapZone::NextPage => Some(1),
-                                ui::TapZone::Menu => {
+                            // 顶栏/页脚 y 区点按忽略（docs/ui.md：
+                            // 顶栏/底栏不参与翻页），不翻页不进目录。
+                            page_turn = match ui::classify_reading_tap(point.x, point.y) {
+                                None => None,
+                                Some(ui::TapZone::PrevPage) => Some(-1),
+                                Some(ui::TapZone::NextPage) => Some(1),
+                                Some(ui::TapZone::Menu) => {
                                     // 中间热区进目录（章节列表/跳章；
                                     // 目录内有返回阅读/返回书架）。
                                     // 无打开的书时目录打不开、回书架。
