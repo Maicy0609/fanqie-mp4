@@ -42,10 +42,10 @@
 //! Buffers starting with a letter no syllable starts with (`i`,
 //! `u`, `v`, …) have no candidates; backspace fixes them.
 
+#[cfg(test)]
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
 
 #[path = "pinyin_data.rs"]
 mod data;
@@ -123,43 +123,97 @@ fn syllable(index: usize) -> &'static str {
 }
 
 fn entry_char(entry: usize) -> char {
-    // Every entry char is 3-byte UTF-8 (generator asserts this).
-    data::ENTRY_CHARS[entry * 3..entry * 3 + 3]
-        .chars()
-        .next()
-        .unwrap_or('□')
+    // Every entry char is 3-byte UTF-8 (generator asserts this, and
+    // the data-table test re-checks it): decode arithmetically
+    // instead of running the UTF-8 iterator per entry.
+    let bytes = data::ENTRY_CHARS.as_bytes();
+    let at = entry * 3;
+    let cp = (u32::from(bytes[at] & 0x0F) << 12)
+        | (u32::from(bytes[at + 1] & 0x3F) << 6)
+        | u32::from(bytes[at + 2] & 0x3F);
+    char::from_u32(cp).unwrap_or('□')
 }
 
 /// Collect candidates from the given `(syllable_index, tier)` pairs,
 /// ranked by tier, then frequency weight, then syllable, then
 /// position inside the syllable; deduplicated by character.
+///
+/// Allocation-lean form of the original BTreeSet version (result
+/// strictly identical, snapshot-tested): capacity reserved up
+/// front, the rank key packed into one `u64` (unique per entry, so
+/// `sort_unstable` gives the same total order as the stable sort),
+/// and dedup through a stack hash table instead of one BTree node
+/// allocation per candidate — a single-letter input ranks up to
+/// ~618 entries on every keystroke.
 fn collect(syllables: &[(usize, u8)]) -> Vec<PinyinCandidate> {
-    let mut ranked: Vec<(u8, Reverse<u8>, usize, usize, PinyinCandidate)> = Vec::new();
+    let total: usize = syllables
+        .iter()
+        .map(|&(index, _)| {
+            usize::from(data::ENTRY_OFFSETS[index + 1]) - usize::from(data::ENTRY_OFFSETS[index])
+        })
+        .sum();
+    let mut ranked: Vec<(u64, PinyinCandidate)> = Vec::with_capacity(total);
     for &(index, tier) in syllables {
         let start = usize::from(data::ENTRY_OFFSETS[index]);
         let end = usize::from(data::ENTRY_OFFSETS[index + 1]);
+        let syl = syllable(index);
         for entry in start..end {
+            // tier | inverted weight | syllable index | position:
+            // lexicographic u64 order == (tier, Reverse(weight),
+            // index, pos) tuple order.
+            let key = (u64::from(tier) << 40)
+                | (u64::from(!data::ENTRY_WEIGHTS[entry]) << 32)
+                | ((index as u64) << 16)
+                | (entry - start) as u64;
             ranked.push((
-                tier,
-                Reverse(data::ENTRY_WEIGHTS[entry]),
-                index,
-                entry - start,
+                key,
                 PinyinCandidate {
                     ch: entry_char(entry),
-                    syllable: syllable(index),
+                    syllable: syl,
                 },
             ));
         }
     }
-    ranked.sort_by_key(|&(tier, weight, index, pos, _)| (tier, weight, index, pos));
-    let mut seen = BTreeSet::new();
-    let mut candidates = Vec::new();
-    for (_, _, _, _, candidate) in ranked {
-        if seen.insert(candidate.ch) {
-            candidates.push(candidate);
-        }
+    ranked.sort_unstable_by_key(|&(key, _)| key);
+    let mut candidates = Vec::with_capacity(ranked.len());
+    // Stack hash set of seen codepoints (+1 so 0 marks empty);
+    // sized for the single-letter worst case at load <= 0.6. Larger
+    // inputs (future data growth) fall back to one heap table.
+    if ranked.len() <= 614 {
+        let mut seen = [0u32; 1024];
+        dedup_ranked(ranked, &mut seen, &mut candidates);
+    } else {
+        let size = (ranked.len() * 2).next_power_of_two();
+        let mut seen = alloc::vec![0u32; size];
+        dedup_ranked(ranked, &mut seen, &mut candidates);
     }
     candidates
+}
+
+/// First occurrence in ranked order wins; `seen` is a power-of-two
+/// open-addressing table of codepoint+1 slots, zero-initialised.
+fn dedup_ranked(
+    ranked: Vec<(u64, PinyinCandidate)>,
+    seen: &mut [u32],
+    candidates: &mut Vec<PinyinCandidate>,
+) {
+    debug_assert!(seen.len().is_power_of_two());
+    let mask = seen.len() - 1;
+    for (_, candidate) in ranked {
+        let stored = candidate.ch as u32 + 1;
+        let mut slot = (stored.wrapping_mul(0x9E37_79B1) >> 16) as usize & mask;
+        loop {
+            if seen[slot] == 0 {
+                seen[slot] = stored;
+                candidates.push(candidate);
+                break;
+            }
+            if seen[slot] == stored {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
 }
 
 /// 音节表已排序（测试断言），前缀匹配用二分定位区间，
@@ -622,6 +676,37 @@ mod tests {
         }
         assert_eq!(lookup_candidates("zh"), lookup_candidates("zh"));
         assert_eq!(lookup_candidates("sjj"), lookup_candidates("sjj"));
+    }
+
+    #[test]
+    fn candidate_order_snapshot_unchanged() {
+        // Snapshot taken from the BTreeSet implementation before the
+        // allocation-lean collect rewrite: count, consume length and
+        // head/tail order must not drift.
+        for (input, count, consume, head, tail) in [
+            ("s", 501, 1, "是上说时所使事三市省手死受属谁山", "泷缲揲葚"),
+            ("z", 580, 1, "在这中着之只最再走做至正自则住作", "沌戆茈枞"),
+            ("h", 341, 1, "和还后好会或很号话回红河湖花黑黄", "鹄鹘桧阚"),
+            ("x", 424, 1, "下向想新小像笑先县心相行西些学写", "浒蹊镡郇"),
+            ("shi", 70, 3, "是时使事市式师石十史实诗世食势似", "酾殖峙嘘"),
+            ("zh", 410, 2, "这中着之只至正住占长站张者找真种", "溱忪沌戆"),
+            ("lv", 24, 2, "率绿旅律驴屡吕铝虑捋氯履滤缕闾侣", "偻略掠锊"),
+            ("nu", 25, 2, "怒奴努弩胬孥驽呶暖诺挪喏糯懦搦傩", "钕恧虐疟"),
+        ] {
+            let lookup = lookup_candidates(input);
+            assert_eq!(lookup.candidates.len(), count, "{input} count");
+            assert_eq!(lookup.consume_len, consume, "{input} consume");
+            let got_head: String = lookup.candidates.iter().take(16).map(|c| c.ch).collect();
+            assert_eq!(got_head, head, "{input} head");
+            let got_tail: String = lookup.candidates[count - 4..]
+                .iter()
+                .map(|c| c.ch)
+                .collect();
+            assert_eq!(got_tail, tail, "{input} tail");
+            // No duplicates anywhere (dedup table correctness).
+            let distinct: BTreeSet<char> = lookup.candidates.iter().map(|c| c.ch).collect();
+            assert_eq!(distinct.len(), count, "{input} dedup");
+        }
     }
 
     #[test]

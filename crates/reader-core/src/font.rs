@@ -110,6 +110,76 @@ impl Glyph<'_> {
     pub fn has_ink(&self) -> bool {
         self.bitmap.iter().any(|&b| b != 0)
     }
+
+    /// Unpack one cell row into `out` as grey levels `0..=max_level()`,
+    /// returning how many were written (`min(px, out.len())`; rows at
+    /// or past `px` unpack as paper). Identity-scale blitting (request
+    /// size == tier size, the reading-page common case) walks rows
+    /// with this instead of per-pixel [`Glyph::pixel`] + bilinear
+    /// float math: one pass over the packed bytes, integer only.
+    /// Values are exactly `pixel(x, y)` per column (tested).
+    pub fn unpack_row(&self, y: u8, out: &mut [u8]) -> usize {
+        let n = usize::from(self.px).min(out.len());
+        if y >= self.px {
+            out[..n].fill(0);
+            return n;
+        }
+        let row = &self.bitmap[usize::from(y) * self.row_bytes()..];
+        let mut x = 0usize;
+        match self.bpp {
+            4 => {
+                for &byte in row {
+                    if x >= n {
+                        break;
+                    }
+                    out[x] = byte >> 4;
+                    x += 1;
+                    if x < n {
+                        out[x] = byte & 0x0F;
+                        x += 1;
+                    }
+                }
+            }
+            2 => {
+                for &byte in row {
+                    for shift in [6, 4, 2, 0] {
+                        if x >= n {
+                            break;
+                        }
+                        out[x] = (byte >> shift) & 0x03;
+                        x += 1;
+                    }
+                    if x >= n {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                // 1bpp (parse guarantees bpp ∈ {1,2,4}).
+                for &byte in row {
+                    for shift in (0..8).rev() {
+                        if x >= n {
+                            break;
+                        }
+                        out[x] = (byte >> shift) & 0x01;
+                        x += 1;
+                    }
+                    if x >= n {
+                        break;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// Alpha `0..=255` for a grey `level`, integer form of the
+    /// renderers' `(level / max_level * 255) as u16`: identical for
+    /// every level at bpp 1/2/4 (max 1/3/15 divide 255 exactly;
+    /// tested against the float formula).
+    pub fn alpha(&self, level: u8) -> u16 {
+        u16::from(level) * 255 / u16::from(self.max_level())
+    }
 }
 
 /// A parsed bitmap font borrowing its blob.
@@ -266,6 +336,32 @@ impl<'a> BitmapFont<'a> {
         }
     }
 
+    /// [`BitmapFont::resolve`] + [`BitmapFont::advance`] in one index
+    /// search: drawing a character needs both, and calling them
+    /// separately binary-searches the 7552-entry index twice per
+    /// character (three times on a miss). Semantics are exactly the
+    /// pair of the two calls, including the quirks: a missing `c`
+    /// counts (layout whitespace exempt), the drawn glyph falls back
+    /// `□` then `?`, but the advance falls back to the box width
+    /// only — full cell width when the box is absent, even if `?`
+    /// is drawn. Tested against the separate calls.
+    pub fn resolve_with_advance(
+        &self,
+        c: char,
+        counter: &mut MissingGlyphCounter,
+    ) -> (Option<Glyph<'a>>, u32) {
+        if let Some(glyph) = self.glyph(c) {
+            return (Some(glyph), u32::from(glyph.advance));
+        }
+        if !matches!(c, '\n' | '\r' | '\t' | ' ') {
+            counter.missing_count += 1;
+        }
+        match self.glyph(MISSING_GLYPH) {
+            Some(box_glyph) => (Some(box_glyph), u32::from(box_glyph.advance)),
+            None => (self.glyph(FALLBACK_GLYPH), u32::from(self.px)),
+        }
+    }
+
     pub fn text_width(&self, text: &str) -> u32 {
         text.chars().map(|c| self.advance(c)).sum()
     }
@@ -279,18 +375,13 @@ impl<'a> BitmapFont<'a> {
     }
 
     /// CRC-32 (IEEE, same as the producer's `binascii.crc32`) over
-    /// index+bitmaps. Bitwise on purpose: no 1KB table in Flash for a
-    /// load-time-only check.
+    /// index+bitmaps. Table-driven: the three TF tiers total
+    /// ~4.92MB and the bitwise form cost an estimated 0.7–1.0s of
+    /// boot time on the ESP32-S3; the 1KB const table in Flash buys
+    /// that back at every boot. Values identical to the bitwise
+    /// form (tested against a bitwise reference + known vector).
     pub fn verify_crc(&self) -> Result<(), FontError> {
-        let mut crc: u32 = 0xFFFF_FFFF;
-        for &byte in &self.data[HEADER_LEN..] {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        let actual = !crc;
+        let actual = crc32_ieee(&self.data[HEADER_LEN..]);
         if actual == self.crc32 {
             Ok(())
         } else {
@@ -301,6 +392,36 @@ impl<'a> BitmapFont<'a> {
         }
     }
 }
+
+/// CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) of `data`,
+/// table-driven. Same value as the producer's `binascii.crc32`.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 #[cfg(test)]
 mod tests {
@@ -432,6 +553,115 @@ mod tests {
         assert!(font.resolve('龘', &mut counter).is_none());
         assert_eq!(counter.missing_count, 1);
         assert_eq!(font.advance('龘'), 16, "no box: full cell width");
+    }
+
+    /// Deterministic pseudo-random bitmap blob (pattern-filled cells)
+    /// so unpack/alpha equivalence is checked on non-trivial data.
+    fn make_pattern_blob(px: u8, bpp: u8, chars: &[(char, u8)]) -> Vec<u8> {
+        let mut blob = make_blob(px, bpp, chars);
+        let bitmap_offset = HEADER_LEN + chars.len() * INDEX_ENTRY_LEN;
+        let mut state = 0x1234_5678u32;
+        for byte in &mut blob[bitmap_offset..] {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        let crc = crc32_ieee(&blob[HEADER_LEN..]);
+        blob[28..32].copy_from_slice(&crc.to_le_bytes());
+        blob
+    }
+
+    #[test]
+    fn unpack_row_and_alpha_match_pixel_and_float() {
+        for px in [16u8, 20, 24] {
+            for bpp in [1u8, 2, 4] {
+                let blob = make_pattern_blob(px, bpp, &[('中', px), ('A', px / 2)]);
+                let font = BitmapFont::parse(&blob).unwrap();
+                assert!(font.verify_crc().is_ok());
+                for ch in ['中', 'A'] {
+                    let glyph = font.glyph(ch).unwrap();
+                    let mut row = [0u8; 64];
+                    for y in 0..px {
+                        assert_eq!(glyph.unpack_row(y, &mut row), usize::from(px));
+                        for x in 0..px {
+                            assert_eq!(
+                                row[usize::from(x)],
+                                glyph.pixel(x, y),
+                                "px={px} bpp={bpp} ({x},{y})"
+                            );
+                        }
+                    }
+                    // Row past the cell unpacks as paper; short `out`
+                    // truncates.
+                    assert_eq!(glyph.unpack_row(px, &mut row), usize::from(px));
+                    assert!(row[..usize::from(px)].iter().all(|&v| v == 0));
+                    let mut short = [0u8; 3];
+                    assert_eq!(glyph.unpack_row(0, &mut short), 3);
+                    assert_eq!(short[2], glyph.pixel(2, 0));
+                    // Integer alpha == float formula for every level.
+                    for level in 0..=glyph.max_level() {
+                        let float_alpha =
+                            (f32::from(level) / f32::from(glyph.max_level()) * 255.0) as u16;
+                        assert_eq!(glyph.alpha(level), float_alpha, "bpp={bpp} level={level}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_with_advance_matches_separate_calls() {
+        // Box present, question-only, and neither: hit / miss /
+        // whitespace paths must match resolve()+advance() exactly,
+        // including counter increments.
+        for chars in [
+            &[('中', 16u8), ('□', 16), ('?', 8), (' ', 4)][..],
+            &[('?', 8u8)][..],
+            &[('中', 16u8)][..],
+        ] {
+            let blob = make_blob(16, 4, chars);
+            let font = BitmapFont::parse(&blob).unwrap();
+            for ch in ['中', '龘', '😀', ' ', '\n', '\t', '□', '?', 'A'] {
+                let mut separate = MissingGlyphCounter::new();
+                let want_glyph = font.resolve(ch, &mut separate).map(|g| g.advance);
+                let want_advance = font.advance(ch);
+                let mut combined = MissingGlyphCounter::new();
+                let (glyph, advance) = font.resolve_with_advance(ch, &mut combined);
+                assert_eq!(
+                    glyph.map(|g| g.advance),
+                    want_glyph,
+                    "chars={chars:?} ch={ch}"
+                );
+                assert_eq!(advance, want_advance, "chars={chars:?} ch={ch}");
+                assert_eq!(combined, separate, "chars={chars:?} ch={ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        fn bitwise(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        // Standard check vector.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
+        let mut state = 0xDEAD_BEEFu32;
+        let mut data = Vec::new();
+        for _ in 0..100_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.push((state >> 24) as u8);
+        }
+        for len in [0usize, 1, 7, 255, 256, 4096, 100_000] {
+            assert_eq!(crc32_ieee(&data[..len]), bitwise(&data[..len]), "len={len}");
+        }
     }
 
     #[test]

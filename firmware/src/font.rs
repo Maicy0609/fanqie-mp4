@@ -146,11 +146,42 @@ impl Fonts {
         let font = self.pick(px);
         let tier = f32::from(font.px());
         let scale = f32::from(px) / tier;
+        // 请求字号 == 档位字号（阅读正文 16/20/24 常态）时恒等
+        // 缩放：整数行解包直拷，逐像素 alpha 与双线性浮点路径
+        // 逐字节一致（reader-core 等价测试 + perf-bench 整页
+        // 帧缓冲断言），省掉每像素 4 次 pixel() + 浮点混合
+        // （16px 整页约 40 万次）。
+        let identity = px == font.px();
+        let mut row = [0u8; 64];
         let mut pen = x as f32;
         for ch in text.chars() {
-            let advance = font.advance(ch) as f32 * scale;
+            // advance+resolve 合并一次二分（空白不计数、只测宽，
+            // 与原行为一致）。
+            let (glyph, advance_units) = if ch.is_whitespace() {
+                (None, font.advance(ch))
+            } else {
+                font.resolve_with_advance(ch, &mut missing)
+            };
+            let advance = advance_units as f32 * scale;
             if !ch.is_whitespace() {
-                match font.resolve(ch, &mut missing) {
+                match glyph {
+                    Some(glyph) if identity => {
+                        let top = (baseline_y as f32 - f32::from(px) * 0.82) as i32;
+                        for dy in 0..px {
+                            glyph.unpack_row(dy, &mut row);
+                            for dx in 0..px {
+                                let alpha = glyph.alpha(row[usize::from(dx)]);
+                                if alpha > 0 {
+                                    fb.blend_pixel(
+                                        pen as i32 + i32::from(dx),
+                                        top + i32::from(dy),
+                                        color,
+                                        alpha,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     Some(glyph) => {
                         let top = baseline_y as f32 - f32::from(px) * 0.82;
                         let dest = i32::from(px);
