@@ -12,6 +12,18 @@
 > 到货卡尺复核清单见下。STL 已在沙箱 OpenSCAD 真导出验证
 > （体积/包围盒见下表）。
 
+## 预览与定版文件
+
+- **3D 预览**：[`case-3d-preview.html`](case-3d-preview.html)（单文件零依赖，
+  浏览器打开，360° 旋转/缩放，前后壳/合盖/爆炸切换）
+- **正面草图**：[`front-sketch.html`](front-sketch.html)（真实比例，
+  尺寸线标注；屏占比 = 48.96×73.44 ÷ 58.7×105.7 ≈ **58%**，
+  显示区 AA 73.44×48.96mm，下巴 18.76mm 为接口区）
+- **定版 STL**：[`stl/case-front.stl`](stl/case-front.stl)、
+  [`stl/case-back.stl`](stl/case-back.stl)（代工直接用，先打一套验证）
+- **预览图**：[`preview/`](preview/)（正面/内腔/爆炸/散热槽/3D 截图）
+- 临时导出在 `out/`（gitignore），定版 STL 在 `stl/` 入库。
+
 ## 尺寸图参数对表（供复核，单位 mm）
 
 坐标换算：尺寸图横放，图右短边 = 外壳顶部 (+Y，MIC/天线端)，
