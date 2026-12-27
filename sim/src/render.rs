@@ -30,7 +30,7 @@
 //! 状态画出来，与固件共用同一套布局/命中。分页、章节数据与数字
 //! 输入仍是占位绘制（TODO(reader-core integration)）。
 
-use crate::fb::{rgb, Color, Framebuffer, HEIGHT, WIDTH};
+use crate::fb::{Color, Framebuffer, HEIGHT, WIDTH};
 use reader_core::keyboard::{
     input_box_rect, input_error_rect, input_hint_rect, input_label_rect, keyboard_area,
     reveal_button_rect, KeyKind, KeyboardPage, ShiftState, TextInput,
@@ -146,8 +146,19 @@ fn draw_bottom_nav(fb: &mut Framebuffer, renderer: &TextRenderer, cells: &[NavCe
         if i > 0 {
             fb.vline(x as i32, top, BOTTOM_NAV_H, fb.theme.border);
         }
+        if cell.active {
+            let iw = 56;
+            fb.fill_rounded_rect(
+                x as i32 + (cell_w as i32 - iw) / 2,
+                top + 6,
+                iw,
+                BOTTOM_NAV_H - 12,
+                reader_core::theme::radius::NAV_INDICATOR,
+                fb.theme.primary_container,
+            );
+        }
         let color = if cell.active {
-            fb.theme.accent
+            fb.theme.on_primary_container
         } else {
             fb.theme.ink
         };
@@ -251,7 +262,14 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
     for (i, (title, author, progress)) in books.iter().take(9).enumerate() {
         let y = TOP_BAR_H + i as i32 * LIST_ROW_H;
         if i == 0 {
-            fb.fill_rect(0, y, WIDTH as i32, LIST_ROW_H, fb.theme.highlight);
+            fb.fill_rounded_rect(
+                8,
+                y,
+                WIDTH as i32 - 16,
+                LIST_ROW_H,
+                reader_core::theme::radius::CARD,
+                fb.theme.highlight,
+            );
         }
         let title = truncate_text(renderer, title, 16.0, 176.0);
         renderer.draw_text(
@@ -276,7 +294,14 @@ pub fn render_shelf(fb: &mut Framebuffer, renderer: &TextRenderer, books: &[(&st
             let tag = "在读";
             let tw = renderer.text_width(tag, 12.0);
             let tag_x = WIDTH as i32 - MARGIN as i32 - 6 - tw as i32 - 16;
-            fb.fill_rect(tag_x, y + 13, tw as i32 + 16, 18, fb.theme.accent);
+            fb.fill_rounded_rect(
+                tag_x,
+                y + 13,
+                tw as i32 + 16,
+                18,
+                reader_core::theme::radius::CHIP,
+                fb.theme.accent,
+            );
             renderer.draw_text(
                 fb,
                 tag,
@@ -445,8 +470,22 @@ pub fn draw_keypad_keys(
                 KeyAction::Confirm => (fb.theme.accent, fb.theme.on_accent, 16.0),
             }
         };
-        fb.fill_rect(key.x, key.y, key.w, key.h, bg);
-        fb.stroke_rect(key.x, key.y, key.w, key.h, fb.theme.border);
+        fb.fill_rounded_rect(
+            key.x,
+            key.y,
+            key.w,
+            key.h,
+            reader_core::theme::radius::KEY,
+            bg,
+        );
+        fb.stroke_rounded_rect(
+            key.x,
+            key.y,
+            key.w,
+            key.h,
+            reader_core::theme::radius::KEY,
+            fb.theme.border,
+        );
         let w = renderer.text_width(key.label, px);
         renderer.draw_text(
             fb,
@@ -487,22 +526,24 @@ pub fn render_catalog_list(
     for (i, (number, title)) in chapters.iter().take(7).enumerate() {
         let y = 92 + i as i32 * (40 + 6);
         let current = *number == current_chapter;
-        fb.fill_rect(
+        fb.fill_rounded_rect(
             8,
             y,
             WIDTH as i32 - 16,
             40,
+            reader_core::theme::radius::CARD,
             if current {
                 fb.theme.highlight
             } else {
                 fb.theme.surface
             },
         );
-        fb.stroke_rect(
+        fb.stroke_rounded_rect(
             8,
             y,
             WIDTH as i32 - 16,
             40,
+            reader_core::theme::radius::CARD,
             if current {
                 fb.theme.accent
             } else {
@@ -515,7 +556,14 @@ pub fn render_catalog_list(
             let tag = "当前";
             let tw = renderer.text_width(tag, 12.0);
             let tag_x = WIDTH as i32 - 18 - tw as i32 - 16;
-            fb.fill_rect(tag_x, y + 13, tw as i32 + 16, 18, fb.theme.accent);
+            fb.fill_rounded_rect(
+                tag_x,
+                y + 13,
+                tw as i32 + 16,
+                18,
+                reader_core::theme::radius::CHIP,
+                fb.theme.accent,
+            );
             renderer.draw_text(
                 fb,
                 tag,
@@ -560,8 +608,22 @@ pub fn render_catalog_jump(
 
     // Jump input box: 跳到第 [128] 章        本地共 256 章
     let input_y = 32;
-    fb.fill_rect(8, input_y, WIDTH as i32 - 16, 40, fb.theme.surface);
-    fb.stroke_rect(8, input_y, WIDTH as i32 - 16, 40, fb.theme.border);
+    fb.fill_rounded_rect(
+        8,
+        input_y,
+        WIDTH as i32 - 16,
+        40,
+        reader_core::theme::radius::CARD,
+        fb.theme.surface,
+    );
+    fb.stroke_rounded_rect(
+        8,
+        input_y,
+        WIDTH as i32 - 16,
+        40,
+        reader_core::theme::radius::CARD,
+        fb.theme.border,
+    );
     let baseline = input_y as f32 + 27.0;
     let mut pen = renderer.draw_text(fb, "跳到第 ", 22.0, baseline, 16.0, fb.theme.ink);
     pen = renderer.draw_text(fb, input, pen, baseline + 2.0, 20.0, fb.theme.accent);
@@ -791,7 +853,6 @@ pub struct AppTile {
     pub sub: &'static str,
     /// Big glyph drawn in the icon block (no image assets on device).
     pub glyph: &'static str,
-    pub color: Color,
     /// False = placeholder slot, tapping opens the 敬请期待 page.
     pub enabled: bool,
 }
@@ -801,28 +862,24 @@ pub const HOME_APPS: [AppTile; 4] = [
         name: "电子书",
         sub: "书架 · 阅读",
         glyph: "书",
-        color: reader_core::theme::LIGHT.accent,
         enabled: true,
     },
     AppTile {
         name: "2048",
         sub: "敬请期待",
         glyph: "2",
-        color: rgb(0x4C, 0x64, 0x55),
         enabled: false,
     },
     AppTile {
         name: "音乐",
         sub: "敬请期待",
         glyph: "乐",
-        color: rgb(0x54, 0x62, 0x7E),
         enabled: false,
     },
     AppTile {
         name: "工具箱",
         sub: "敬请期待",
         glyph: "具",
-        color: rgb(0x7A, 0x5C, 0x3E),
         enabled: false,
     },
 ];
@@ -855,14 +912,44 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
     fb.clear(fb.theme.bg);
     draw_top_bar(fb, renderer, "主屏");
 
-    for (app, (x, y, w, h)) in HOME_APPS.iter().zip(app_tile_rects()) {
-        fb.fill_rect(x, y, w, h, fb.theme.surface);
-        fb.stroke_rect(x, y, w, h, fb.theme.border);
+    for (idx, (app, (x, y, w, h))) in HOME_APPS.iter().zip(app_tile_rects()).enumerate() {
+        fb.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            reader_core::theme::radius::TILE,
+            fb.theme.surface,
+        );
+        fb.stroke_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            reader_core::theme::radius::TILE,
+            fb.theme.border,
+        );
         // Icon block: 44x44 color square with a glyph.
         let icon = 44;
         let ix = x + (w - icon) / 2;
         let iy = y + 10;
-        fb.fill_rect(ix, iy, icon, icon, app.color);
+        let (icon_bg, glyph_color) = match idx {
+            0 => (fb.theme.primary, fb.theme.on_primary),
+            1 => (
+                fb.theme.secondary_container,
+                fb.theme.on_secondary_container,
+            ),
+            2 => (fb.theme.tertiary_container, fb.theme.on_tertiary_container),
+            _ => (fb.theme.surface_variant, fb.theme.on_surface_variant),
+        };
+        fb.fill_rounded_rect(
+            ix,
+            iy,
+            icon,
+            icon,
+            reader_core::theme::radius::CARD,
+            icon_bg,
+        );
         let gw = renderer.text_width(app.glyph, 28.0);
         renderer.draw_text(
             fb,
@@ -870,7 +957,7 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             ix as f32 + (icon as f32 - gw) / 2.0,
             iy as f32 + 34.0,
             28.0,
-            fb.theme.on_accent,
+            glyph_color,
         );
         draw_centered_at(
             fb,
@@ -986,18 +1073,20 @@ fn draw_big_button(
     } else {
         (fb.theme.surface, fb.theme.ink)
     };
-    fb.fill_rect(
+    fb.fill_rounded_rect(
         rect.x as i32,
         rect.y as i32,
         rect.w as i32,
         rect.h as i32,
+        reader_core::theme::radius::CARD,
         bg,
     );
-    fb.stroke_rect(
+    fb.stroke_rounded_rect(
         rect.x as i32,
         rect.y as i32,
         rect.w as i32,
         rect.h as i32,
+        reader_core::theme::radius::CARD,
         if primary {
             fb.theme.accent
         } else {
@@ -1056,22 +1145,24 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
     } else {
         "重新扫描".to_string()
     };
-    fb.fill_rect(
+    fb.fill_rounded_rect(
         scan.x as i32,
         scan.y as i32,
         scan.w as i32,
         scan.h as i32,
+        reader_core::theme::radius::CARD,
         if scanning {
             fb.theme.highlight
         } else {
             fb.theme.accent
         },
     );
-    fb.stroke_rect(
+    fb.stroke_rounded_rect(
         scan.x as i32,
         scan.y as i32,
         scan.w as i32,
         scan.h as i32,
+        reader_core::theme::radius::CARD,
         fb.theme.accent,
     );
     let label_color = if scanning {
@@ -1140,11 +1231,12 @@ pub fn render_wifi_list(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &Wi
             let row = wifi_row_rect(visible);
             let connected = flow.is_connected(&network.ssid);
             if connected {
-                fb.fill_rect(
-                    0,
+                fb.fill_rounded_rect(
+                    8,
                     row.y as i32,
-                    WIDTH as i32,
+                    WIDTH as i32 - 16,
                     row.h as i32,
+                    reader_core::theme::radius::CARD,
                     fb.theme.highlight,
                 );
             }
@@ -1231,18 +1323,20 @@ pub fn render_keyboard_screen(
     // 输入框：显示文本尾部（光标在末尾）；密码模式右侧留
     // 显示/隐藏按钮，文本宽度相应收窄。
     let box_rect = input_box_rect();
-    fb.fill_rect(
+    fb.fill_rounded_rect(
         box_rect.x as i32,
         box_rect.y as i32,
         box_rect.w as i32,
         box_rect.h as i32,
+        reader_core::theme::radius::CARD,
         fb.theme.surface,
     );
-    fb.stroke_rect(
+    fb.stroke_rounded_rect(
         box_rect.x as i32,
         box_rect.y as i32,
         box_rect.w as i32,
         box_rect.h as i32,
+        reader_core::theme::radius::CARD,
         fb.theme.border,
     );
     let text_max_w = if input.masked() {
@@ -1284,18 +1378,20 @@ pub fn render_keyboard_screen(
     }
     if input.masked() {
         let reveal = reveal_button_rect();
-        fb.fill_rect(
+        fb.fill_rounded_rect(
             reveal.x as i32,
             reveal.y as i32,
             reveal.w as i32,
             reveal.h as i32,
+            reader_core::theme::radius::CARD,
             fb.theme.nav_bg,
         );
-        fb.stroke_rect(
+        fb.stroke_rounded_rect(
             reveal.x as i32,
             reveal.y as i32,
             reveal.w as i32,
             reveal.h as i32,
+            reader_core::theme::radius::CARD,
             fb.theme.border,
         );
         let text = if input.reveal() { "隐藏" } else { "显示" };
@@ -1360,18 +1456,20 @@ pub fn render_keyboard_screen(
             KeyKind::ActiveFunction => (fb.theme.highlight, fb.theme.accent, fb.theme.accent),
             KeyKind::Confirm => (fb.theme.accent, fb.theme.on_accent, fb.theme.accent),
         };
-        fb.fill_rect(
+        fb.fill_rounded_rect(
             key.rect.x as i32,
             key.rect.y as i32,
             key.rect.w as i32,
             key.rect.h as i32,
+            reader_core::theme::radius::CARD,
             bg,
         );
-        fb.stroke_rect(
+        fb.stroke_rounded_rect(
             key.rect.x as i32,
             key.rect.y as i32,
             key.rect.w as i32,
             key.rect.h as i32,
+            reader_core::theme::radius::CARD,
             border,
         );
         // 字号按标签长度收：单字符大字，Shift/快捷串小字，
@@ -1499,18 +1597,20 @@ pub fn render_sync(fb: &mut Framebuffer, renderer: &TextRenderer, flow: &SyncFlo
         SyncState::Running { .. } | SyncState::Done(_) => (fb.theme.accent, fb.theme.on_accent),
         SyncState::Failed { .. } => (fb.theme.banner_bg(), fb.theme.banner_fg()),
     };
-    fb.fill_rect(
+    fb.fill_rounded_rect(
         banner.x as i32,
         banner.y as i32,
         banner.w as i32,
         banner.h as i32,
+        reader_core::theme::radius::CARD,
         bg,
     );
-    fb.stroke_rect(
+    fb.stroke_rounded_rect(
         banner.x as i32,
         banner.y as i32,
         banner.w as i32,
         banner.h as i32,
+        reader_core::theme::radius::CARD,
         fb.theme.border,
     );
     // 横幅文案分两行：状态标题大字 + 说明小字，避免长句挤一行。

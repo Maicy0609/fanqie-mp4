@@ -1,66 +1,186 @@
-//! Theme tokens: light （米白） / dark （深色） palettes, single source
-//! of truth for firmware (RGB565) and sim (RGB888) drawing.
+//! Material You (MD3) theme tokens: light / dark palettes generated
+//! from a single seed color, single source of truth for firmware
+//! (RGB565) and sim (RGB888) drawing.
 //!
-//! Every screen must take colors from [`Theme`] — no per-screen
-//! hard-coded colors, or dark mode will leak light patches.
-//! Values are `0x00RRGGBB`; firmware converts via [`Theme::rgb565`]
-//! (or the `*_565` accessors), sim uses them directly.
+//! Seed: tomato red `#D8432F` (HCT H28.1/C76/T50.5), MD3 Vibrant
+//! variant, contrast level 0.0.  Tonal palettes: primary H28.1,
+//! secondary H46.1/C24, tertiary H63.1/C32, neutral H28.1/C10,
+//! neutral-variant H28.1/C12, error H25.0/C84.  Role tones follow
+//! the MD3 baseline mapping (light primary=P40, container=P90,
+//! surface=N98, container-low=N96 ...; dark primary=P80,
+//! container=P30, surface=N6 ...).  Values were generated with the
+//! Apache-2.0 `material-color-utilities` HCT implementation; only
+//! the resulting color numbers are used here, no code was copied.
 //!
-//! Dark palette keeps the warm paper character (warm near-black
-//! background, cream ink, terracotta accent brightened for contrast)
-//! instead of a cold blue-grey, so night reading matches the light
-//! theme's identity. Ink-on-bg and muted-on-bg contrast are covered
-//! by tests below.
+//! Dynamic color is baked in statically: one seed, two schemes.
+//! Tonal layering (surface -> surfaceContainerLow -> Container ->
+//! High -> Highest, primaryContainer for selection) provides the
+//! depth transitions; there is deliberately no animation (power
+//! and refresh area on the panel).
+//!
+//! Note: primary and error are near-identical hues (tomato seed
+//! H28 vs error H25).  Error states must also use text/icon and
+//! `error_container` fills, never color alone.
+//!
+//! Legacy field names (`bg`/`ink`/`accent`/...) are kept as aliases
+//! of the MD3 roles so existing screens keep compiling; new code
+//! should use the MD3 role names.  `surface` (legacy card surface)
+//! maps to `surface_container_low`; the MD3 `surface` role itself
+//! is `md_surface` (== `background` in this scheme).
+
+/// Corner radii (px), MD3 shape scale adapted to 320x480.
+/// Geometry/hit areas are unchanged; radii only cut corners.
+pub mod radius {
+    /// Cards, list-row highlight, banners, input boxes.
+    pub const CARD: i32 = 16;
+    /// Home-screen app tiles (104x104).
+    pub const TILE: i32 = 24;
+    /// Buttons 40px tall: pill.
+    pub const BUTTON: i32 = 20;
+    /// Number/PIN keys 64x44.
+    pub const KEY: i32 = 14;
+    /// English/pinyin keyboard keys (36px tall, narrow).
+    pub const KB_KEY: i32 = 10;
+    /// Chips/tags (pill via clamp to h/2).
+    pub const CHIP: i32 = 999;
+    /// Bottom-nav selected indicator pill.
+    pub const NAV_INDICATOR: i32 = 16;
+}
 
 /// One palette. All fields `0x00RRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
-    /// Page background.
     pub bg: u32,
-    /// Card / row / key surface, one step off `bg`.
     pub surface: u32,
-    /// Primary text.
     pub ink: u32,
-    /// Secondary text (hints, values, placeholders).
     pub muted: u32,
-    /// Borders / separators / key outlines.
     pub border: u32,
-    /// Accent (primary button, selection, emphasis text).
     pub accent: u32,
-    /// Text/icon color on top of `accent` only — never on `ink`
-    /// (dark theme: both are cream, contrast ~1.17:1).
     pub on_accent: u32,
-    /// Highlight wash (connected row, in-shelf row, active key).
     pub highlight: u32,
-    /// Bottom-nav / function-key background.
     pub nav_bg: u32,
+    pub primary: u32,
+    pub on_primary: u32,
+    pub primary_container: u32,
+    pub on_primary_container: u32,
+    pub secondary: u32,
+    pub on_secondary: u32,
+    pub secondary_container: u32,
+    pub on_secondary_container: u32,
+    pub tertiary: u32,
+    pub on_tertiary: u32,
+    pub tertiary_container: u32,
+    pub on_tertiary_container: u32,
+    pub error: u32,
+    pub on_error: u32,
+    pub error_container: u32,
+    pub on_error_container: u32,
+    pub background: u32,
+    pub on_background: u32,
+    pub md_surface: u32,
+    pub on_surface: u32,
+    pub surface_variant: u32,
+    pub on_surface_variant: u32,
+    pub surface_container_lowest: u32,
+    pub surface_container_low: u32,
+    pub surface_container: u32,
+    pub surface_container_high: u32,
+    pub surface_container_highest: u32,
+    pub outline: u32,
+    pub outline_variant: u32,
+    pub inverse_surface: u32,
+    pub inverse_on_surface: u32,
+    pub inverse_primary: u32,
 }
 
-/// Light theme: warm paper #f7f3ea, near-black ink, terracotta
-/// accent (docs/ui.md palette, unchanged from the original UI).
+/// Light scheme (seed #D8432F, Vibrant).
 pub const LIGHT: Theme = Theme {
-    bg: 0xF7F3EA,
-    surface: 0xFFFDF7,
-    ink: 0x1C1A17,
-    muted: 0x8A8374,
-    border: 0xD8CFBA,
-    accent: 0xB54A32,
-    on_accent: 0xFFFDF7,
-    highlight: 0xF1E3D5,
-    nav_bg: 0xEFE8D8,
+    bg: 0xFFF8F6,
+    surface: 0xFFF0EE,
+    ink: 0x271815,
+    muted: 0x58413D,
+    border: 0xDFBFBA,
+    accent: 0xBE0C00,
+    on_accent: 0xFFFFFF,
+    highlight: 0xFFDAD4,
+    nav_bg: 0xFFE9E5,
+    primary: 0xBE0C00,
+    on_primary: 0xFFFFFF,
+    primary_container: 0xFFDAD4,
+    on_primary_container: 0x920700,
+    secondary: 0x80543D,
+    on_secondary: 0xFFFFFF,
+    secondary_container: 0xFFDBCB,
+    on_secondary_container: 0x653D27,
+    tertiary: 0x835423,
+    on_tertiary: 0xFFFFFF,
+    tertiary_container: 0xFFDCBF,
+    on_tertiary_container: 0x673D0D,
+    error: 0xBA1A1A,
+    on_error: 0xFFFFFF,
+    error_container: 0xFFDAD6,
+    on_error_container: 0x93000A,
+    background: 0xFFF8F6,
+    on_background: 0x271815,
+    md_surface: 0xFFF8F6,
+    on_surface: 0x271815,
+    surface_variant: 0xFDDBD5,
+    on_surface_variant: 0x58413D,
+    surface_container_lowest: 0xFFFFFF,
+    surface_container_low: 0xFFF0EE,
+    surface_container: 0xFFE9E5,
+    surface_container_high: 0xFFE2DD,
+    surface_container_highest: 0xF9DCD7,
+    outline: 0x8C716C,
+    outline_variant: 0xDFBFBA,
+    inverse_surface: 0x3D2C29,
+    inverse_on_surface: 0xFFEDEA,
+    inverse_primary: 0xFFB4A7,
 };
 
-/// Dark theme: warm near-black, cream ink, brightened terracotta.
+/// Dark scheme (seed #D8432F, Vibrant).
 pub const DARK: Theme = Theme {
-    bg: 0x171512,
-    surface: 0x26221C,
-    ink: 0xEDE6D6,
-    muted: 0xB0A691,
-    border: 0x554C3D,
-    accent: 0xCD6845,
-    on_accent: 0xFFF7ED,
-    highlight: 0x3D2F23,
-    nav_bg: 0x201D18,
+    bg: 0x1E100D,
+    surface: 0x271815,
+    ink: 0xF9DCD7,
+    muted: 0xDFBFBA,
+    border: 0x58413D,
+    accent: 0xFFB4A7,
+    on_accent: 0x670300,
+    highlight: 0x920700,
+    nav_bg: 0x2B1C19,
+    primary: 0xFFB4A7,
+    on_primary: 0x670300,
+    primary_container: 0x920700,
+    on_primary_container: 0xFFDAD4,
+    secondary: 0xF4BA9D,
+    on_secondary: 0x4B2713,
+    secondary_container: 0x653D27,
+    on_secondary_container: 0xFFDBCB,
+    tertiary: 0xF8BA7F,
+    on_tertiary: 0x4A2800,
+    tertiary_container: 0x673D0D,
+    on_tertiary_container: 0xFFDCBF,
+    error: 0xFFB4AB,
+    on_error: 0x690005,
+    error_container: 0x93000A,
+    on_error_container: 0xFFDAD6,
+    background: 0x1E100D,
+    on_background: 0xF9DCD7,
+    md_surface: 0x1E100D,
+    on_surface: 0xF9DCD7,
+    surface_variant: 0x58413D,
+    on_surface_variant: 0xDFBFBA,
+    surface_container_lowest: 0x180B08,
+    surface_container_low: 0x271815,
+    surface_container: 0x2B1C19,
+    surface_container_high: 0x372623,
+    surface_container_highest: 0x42312D,
+    outline: 0xA78A85,
+    outline_variant: 0x58413D,
+    inverse_surface: 0xF9DCD7,
+    inverse_on_surface: 0x3D2C29,
+    inverse_primary: 0xBE0C00,
 };
 
 impl Theme {
@@ -108,25 +228,113 @@ impl Theme {
     pub const fn nav_bg565(&self) -> u16 {
         Self::rgb565(self.nav_bg)
     }
+    pub const fn primary565(&self) -> u16 {
+        Self::rgb565(self.primary)
+    }
+    pub const fn on_primary565(&self) -> u16 {
+        Self::rgb565(self.on_primary)
+    }
+    pub const fn primary_container565(&self) -> u16 {
+        Self::rgb565(self.primary_container)
+    }
+    pub const fn on_primary_container565(&self) -> u16 {
+        Self::rgb565(self.on_primary_container)
+    }
+    pub const fn secondary565(&self) -> u16 {
+        Self::rgb565(self.secondary)
+    }
+    pub const fn on_secondary565(&self) -> u16 {
+        Self::rgb565(self.on_secondary)
+    }
+    pub const fn secondary_container565(&self) -> u16 {
+        Self::rgb565(self.secondary_container)
+    }
+    pub const fn on_secondary_container565(&self) -> u16 {
+        Self::rgb565(self.on_secondary_container)
+    }
+    pub const fn tertiary565(&self) -> u16 {
+        Self::rgb565(self.tertiary)
+    }
+    pub const fn on_tertiary565(&self) -> u16 {
+        Self::rgb565(self.on_tertiary)
+    }
+    pub const fn tertiary_container565(&self) -> u16 {
+        Self::rgb565(self.tertiary_container)
+    }
+    pub const fn on_tertiary_container565(&self) -> u16 {
+        Self::rgb565(self.on_tertiary_container)
+    }
+    pub const fn error565(&self) -> u16 {
+        Self::rgb565(self.error)
+    }
+    pub const fn on_error565(&self) -> u16 {
+        Self::rgb565(self.on_error)
+    }
+    pub const fn error_container565(&self) -> u16 {
+        Self::rgb565(self.error_container)
+    }
+    pub const fn on_error_container565(&self) -> u16 {
+        Self::rgb565(self.on_error_container)
+    }
+    pub const fn background565(&self) -> u16 {
+        Self::rgb565(self.background)
+    }
+    pub const fn on_background565(&self) -> u16 {
+        Self::rgb565(self.on_background)
+    }
+    pub const fn md_surface565(&self) -> u16 {
+        Self::rgb565(self.md_surface)
+    }
+    pub const fn on_surface565(&self) -> u16 {
+        Self::rgb565(self.on_surface)
+    }
+    pub const fn surface_variant565(&self) -> u16 {
+        Self::rgb565(self.surface_variant)
+    }
+    pub const fn on_surface_variant565(&self) -> u16 {
+        Self::rgb565(self.on_surface_variant)
+    }
+    pub const fn surface_container_lowest565(&self) -> u16 {
+        Self::rgb565(self.surface_container_lowest)
+    }
+    pub const fn surface_container_low565(&self) -> u16 {
+        Self::rgb565(self.surface_container_low)
+    }
+    pub const fn surface_container565(&self) -> u16 {
+        Self::rgb565(self.surface_container)
+    }
+    pub const fn surface_container_high565(&self) -> u16 {
+        Self::rgb565(self.surface_container_high)
+    }
+    pub const fn surface_container_highest565(&self) -> u16 {
+        Self::rgb565(self.surface_container_highest)
+    }
+    pub const fn outline565(&self) -> u16 {
+        Self::rgb565(self.outline)
+    }
+    pub const fn outline_variant565(&self) -> u16 {
+        Self::rgb565(self.outline_variant)
+    }
+    pub const fn inverse_surface565(&self) -> u16 {
+        Self::rgb565(self.inverse_surface)
+    }
+    pub const fn inverse_on_surface565(&self) -> u16 {
+        Self::rgb565(self.inverse_on_surface)
+    }
+    pub const fn inverse_primary565(&self) -> u16 {
+        Self::rgb565(self.inverse_primary)
+    }
 
-    /// Notice/failure banner background: the page inverted
-    /// (`ink` wash). Pair with [`Theme::banner_fg`] only.
+    /// Notice/failure banner: MD3 inverse surface pairing.
     pub const fn banner_bg(&self) -> u32 {
-        self.ink
+        self.inverse_surface
     }
-
-    /// Text on [`Theme::banner_bg`]: the page `bg`, so the
-    /// pairing is ink-on-bg contrast (>= 7:1, test-guarded)
-    /// in both themes. `on_accent` here was cream-on-cream
-    /// in dark mode (1.17:1, unreadable).
     pub const fn banner_fg(&self) -> u32 {
-        self.bg
+        self.inverse_on_surface
     }
-
     pub const fn banner_bg565(&self) -> u16 {
         Self::rgb565(self.banner_bg())
     }
-
     pub const fn banner_fg565(&self) -> u16 {
         Self::rgb565(self.banner_fg())
     }
@@ -136,7 +344,6 @@ impl Theme {
 mod tests {
     use super::*;
 
-    /// Relative luminance (sRGB, WCAG formula), host-test only.
     fn luminance(color: u32) -> f64 {
         fn channel(v: u32) -> f64 {
             let v = v as f64 / 255.0;
@@ -164,26 +371,41 @@ mod tests {
     }
 
     #[test]
-    fn both_themes_have_readable_text_contrast() {
-        for theme in [LIGHT, DARK] {
-            assert!(contrast(theme.ink, theme.bg) >= 7.0, "ink on bg");
-            assert!(contrast(theme.ink, theme.surface) >= 7.0, "ink on surface");
-            assert!(contrast(theme.muted, theme.bg) >= 3.2, "muted on bg");
-            assert!(
-                contrast(theme.on_accent, theme.accent) >= 3.0,
-                "on_accent on accent"
-            );
-            // Notice/failure banners: must stay readable in
-            // both themes (dark cream-on-cream regression).
-            assert!(
-                contrast(theme.banner_fg(), theme.banner_bg()) >= 7.0,
-                "banner fg on banner bg: {}",
-                contrast(theme.banner_fg(), theme.banner_bg())
-            );
-            // Borders/keys must stay visible against bg and surface.
-            assert!(contrast(theme.border, theme.bg) >= 1.3, "border on bg");
-            assert!(contrast(theme.surface, theme.bg) >= 1.05, "surface vs bg");
+    fn md3_role_pairings_meet_wcag_aa() {
+        for t in [LIGHT, DARK] {
+            // Text pairings: AA 4.5 minimum (generated scheme
+            // measures >= 5.49 on all of these).
+            assert!(contrast(t.on_primary, t.primary) >= 4.5);
+            assert!(contrast(t.on_primary_container, t.primary_container) >= 4.5);
+            assert!(contrast(t.on_secondary_container, t.secondary_container) >= 4.5);
+            assert!(contrast(t.on_tertiary_container, t.tertiary_container) >= 4.5);
+            assert!(contrast(t.on_error_container, t.error_container) >= 4.5);
+            assert!(contrast(t.on_surface, t.md_surface) >= 7.0);
+            assert!(contrast(t.on_surface_variant, t.surface_variant) >= 4.5);
+            assert!(contrast(t.on_surface, t.surface_container_highest) >= 7.0);
+            assert!(contrast(t.banner_fg(), t.banner_bg()) >= 7.0);
+            // Legacy aliases stay readable where screens use them.
+            assert!(contrast(t.ink, t.bg) >= 7.0);
+            assert!(contrast(t.muted, t.bg) >= 4.5);
+            assert!(contrast(t.border, t.bg) >= 1.3);
+            assert!(contrast(t.surface, t.bg) >= 1.03);
         }
+    }
+
+    #[test]
+    fn tonal_layers_are_ordered() {
+        // Light: containers get darker as elevation rises.
+        assert!(luminance(LIGHT.surface_container_lowest) > luminance(LIGHT.surface_container_low));
+        assert!(luminance(LIGHT.surface_container_low) > luminance(LIGHT.surface_container));
+        assert!(luminance(LIGHT.surface_container) > luminance(LIGHT.surface_container_high));
+        assert!(
+            luminance(LIGHT.surface_container_high) > luminance(LIGHT.surface_container_highest)
+        );
+        // Dark: containers get lighter as elevation rises.
+        assert!(luminance(DARK.surface_container_lowest) < luminance(DARK.surface_container_low));
+        assert!(luminance(DARK.surface_container_low) < luminance(DARK.surface_container));
+        assert!(luminance(DARK.surface_container) < luminance(DARK.surface_container_high));
+        assert!(luminance(DARK.surface_container_high) < luminance(DARK.surface_container_highest));
     }
 
     #[test]
@@ -200,5 +422,6 @@ mod tests {
         assert_eq!(Theme::rgb565(0x000000), 0x0000);
         assert_eq!(Theme::rgb565(0xFF0000), 0xF800);
         assert_eq!(LIGHT.bg565(), Theme::rgb565(LIGHT.bg));
+        assert_eq!(LIGHT.primary565(), Theme::rgb565(0xBE0C00));
     }
 }

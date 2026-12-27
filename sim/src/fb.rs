@@ -8,10 +8,6 @@ pub const HEIGHT: usize = 480;
 
 pub type Color = u32;
 
-pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    ((r as u32) << 16) | ((g as u32) << 8) | b as u32
-}
-
 /// Palette tokens live in reader-core theme (light/dark single
 /// source of truth, shared with firmware). These aliases are the
 /// light values for tests/defaults; drawing code must use
@@ -67,6 +63,38 @@ impl Framebuffer {
         for yy in y..y + h {
             for xx in x..x + w {
                 self.blend(xx, yy, color, 1.0);
+            }
+        }
+    }
+
+    /// Rounded fill (Material You); coverage shared with firmware
+    /// via reader_core::shape so corners match pixel-for-pixel.
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let a = reader_core::shape::rounded_fill_alpha(xx, yy, w, h, radius);
+                if a > 0 {
+                    self.blend(x + xx, y + yy, color, f32::from(a) / 255.0);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: Color,
+    ) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let a = reader_core::shape::rounded_stroke_alpha(xx, yy, w, h, radius);
+                if a > 0 {
+                    self.blend(x + xx, y + yy, color, f32::from(a) / 255.0);
+                }
             }
         }
     }

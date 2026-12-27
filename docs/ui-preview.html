@@ -21,7 +21,7 @@
     - 阅读翻页热区：左 106px 上一页 / 中 108px 菜单 / 右 106px 下一页
       （左右各约屏宽 1/3，仅正文区，顶栏/底栏不参与翻页）
     - 阅读正文 16px、行高 19px、边距 8px => 约 19 字 x 21 行
-    - 屏幕 320x480、米白底 #f7f3ea、顶栏状态 30px；电子书内底栏导航 48px
+    - 屏幕 320x480、Material You 浅色 surface #fff8f6（种子番茄红 #D8432F）、顶栏状态 30px；电子书内底栏导航 48px
       （主屏/书架/目录/阅读/设置），锁屏与主屏无底栏
     - 锁屏：四位数 PIN，复用 only-number 键盘几何（同目录屏，y=260 起）；
       默认无密码自动跳过，设置后启用；输错抖动+清空，错 3 次起冷却锁定
@@ -41,31 +41,31 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: #e9e2d2; color: #1c1a17; padding: 28px 20px 40px;
+    background: #f0d4cf; color: #271815; padding: 28px 20px 40px;
   }
   header { max-width: 1420px; margin: 0 auto 22px; }
   h1 { font-size: 22px; margin-bottom: 8px; }
-  header p { font-size: 14px; line-height: 1.7; color: #4c463c; max-width: 980px; }
+  header p { font-size: 14px; line-height: 1.7; color: #58413d; max-width: 980px; }
   .spec {
     display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px;
   }
   .spec span {
-    background: #f7f3ea; border: 1px solid #d8cfba; border-radius: 999px;
+    background: #fff8f6; border: 1px solid #dfbfba; border-radius: 999px;
     padding: 6px 14px; font-size: 13px;
   }
-  .spec b { color: #b54a32; }
+  .spec b { color: #be0c00; }
   main {
     display: flex; flex-wrap: wrap; gap: 28px; justify-content: center;
     max-width: 1420px; margin: 0 auto;
   }
   figure { width: 320px; }
-  figcaption { font-size: 13px; line-height: 1.65; color: #4c463c; margin-top: 10px; }
-  figcaption b { color: #1c1a17; }
+  figcaption { font-size: 13px; line-height: 1.65; color: #58413d; margin-top: 10px; }
+  figcaption b { color: #271815; }
 
   /* ===== 屏幕本体：320x480，米白底 ===== */
   .screen {
-    width: 320px; height: 480px; background: #f7f3ea; color: #1c1a17;
-    border: 1px solid #c9bfa5; border-radius: 8px; overflow: hidden;
+    width: 320px; height: 480px; background: #fff8f6; color: #271815;
+    border: 1px solid #dfbfba; border-radius: 16px; overflow: hidden;
     display: flex; flex-direction: column; position: relative;
     box-shadow: 0 6px 22px rgba(60, 50, 30, .22);
   }
@@ -73,25 +73,25 @@
   .topbar {
     height: 30px; flex: 0 0 30px; display: flex; align-items: center;
     justify-content: space-between; padding: 0 8px;
-    border-bottom: 1px solid #ddd5c2; font-size: 13px;
+    border-bottom: 1px solid #dfbfba; font-size: 13px;
   }
   .topbar .title { font-weight: 600; white-space: nowrap; overflow: hidden; }
-  .topbar .status { color: #8a8374; font-size: 12px; white-space: nowrap; }
+  .topbar .status { color: #58413d; font-size: 12px; white-space: nowrap; }
   /* 底栏导航 48px：每项都是 >=48px 高的可点区域 */
   .bottomnav {
     height: 48px; flex: 0 0 48px; display: flex;
-    border-top: 1px solid #ddd5c2; background: #efe8d8;
+    border-top: 1px solid #dfbfba; background: #ffe9e5;
   }
   .bottomnav a {
     flex: 1; display: flex; align-items: center; justify-content: center;
-    font-size: 15px; color: #4c463c; text-decoration: none;
-    border-left: 1px solid #ddd5c2;
+    font-size: 15px; color: #58413d; text-decoration: none;
+    border-left: 1px solid #dfbfba;
   }
   .bottomnav a:first-child { border-left: none; }
-  .bottomnav a.active { color: #b54a32; font-weight: 700; }
+  .bottomnav a.active { color: #be0c00; font-weight: 700; }
   .bottomnav .progress {
     flex: 2; display: flex; align-items: center; justify-content: center;
-    font-size: 12px; color: #8a8374; border-left: 1px solid #ddd5c2;
+    font-size: 12px; color: #58413d; border-left: 1px solid #dfbfba;
     white-space: nowrap;
   }
   .body { flex: 1; position: relative; overflow: hidden; }
@@ -99,27 +99,27 @@
   /* ===== 书架：列表行高 56px ===== */
   .book-row {
     height: 56px; display: flex; align-items: center; gap: 10px;
-    padding: 0 12px; border-bottom: 1px solid #e6ddc9;
+    padding: 0 12px; border-bottom: 1px solid #dfbfba;
   }
   .cover {
-    width: 34px; height: 44px; flex: 0 0 34px; border-radius: 3px;
-    background: #b54a32; color: #f7f3ea; font-size: 11px; line-height: 1.25;
+    width: 34px; height: 44px; flex: 0 0 34px; border-radius: 8px;
+    background: #be0c00; color: #fff8f6; font-size: 11px; line-height: 1.25;
     display: flex; align-items: center; justify-content: center;
     text-align: center; padding: 2px;
   }
-  .cover.c2 { background: #4c6455; } .cover.c3 { background: #54627e; }
-  .cover.c4 { background: #7a5c3e; } .cover.c5 { background: #6b4e71; }
-  .cover.c6 { background: #8a6d2f; } .cover.c7 { background: #71564a; }
+  .cover.c2 { background: #80543d; } .cover.c3 { background: #835423; }
+  .cover.c4 { background: #8c716c; } .cover.c5 { background: #653d27; }
+  .cover.c6 { background: #673d0d; } .cover.c7 { background: #58413d; }
   .book-meta { flex: 1; min-width: 0; }
   .book-meta .name {
     font-size: 16px; font-weight: 600; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis;
   }
   .book-meta .sub {
-    font-size: 12px; color: #8a8374; margin-top: 3px; white-space: nowrap;
+    font-size: 12px; color: #58413d; margin-top: 3px; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis;
   }
-  .book-row .pct { font-size: 13px; color: #b54a32; font-weight: 600; }
+  .book-row .pct { font-size: 13px; color: #be0c00; font-weight: 600; }
 
   /* ===== 阅读：16px / 行高 19px / 边距 8px => 19 字 x 21 行 ===== */
   .reading-text {
@@ -139,32 +139,32 @@
   }
   .hot-prev { justify-content: flex-start; padding-left: 3px; }
   .hot-next { justify-content: flex-end; padding-right: 3px; }
-  .hot-prev { left: 0; width: 106px; color: #54627e;
+  .hot-prev { left: 0; width: 106px; color: #835423;
     background: rgba(84, 98, 126, .10); border-right: 1px dashed rgba(84,98,126,.55); }
-  .hot-menu { left: 106px; width: 108px; color: #8a8374; }
-  .hot-next { right: 0; width: 106px; color: #b54a32;
+  .hot-menu { left: 106px; width: 108px; color: #58413d; }
+  .hot-next { right: 0; width: 106px; color: #be0c00;
     background: rgba(181, 74, 50, .10); border-left: 1px dashed rgba(181,74,50,.55); }
-  .progress-line { height: 3px; background: #ddd5c2; }
-  .progress-line i { display: block; height: 3px; width: 42%; background: #b54a32; }
+  .progress-line { height: 3px; background: #dfbfba; }
+  .progress-line i { display: block; height: 3px; width: 42%; background: #be0c00; }
 
   /* ===== 目录/跳章：输入框 48 + 章节行 56x3 + 数字键盘 56x52 ===== */
   .jump-input {
     height: 48px; margin: 4px 8px 0; padding: 0 14px;
-    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fff0ee; border: 1px solid #dfbfba; border-radius: 16px;
     display: flex; align-items: center; gap: 8px; font-size: 15px;
   }
-  .jump-input .num { font-size: 24px; font-weight: 700; color: #b54a32; }
-  .jump-input .total { color: #8a8374; font-size: 13px; margin-left: auto; }
+  .jump-input .num { font-size: 24px; font-weight: 700; color: #be0c00; }
+  .jump-input .total { color: #58413d; font-size: 13px; margin-left: auto; }
   .chapter-list { margin-top: 4px; }
   .chapter-row {
     height: 56px; display: flex; align-items: center; gap: 10px;
-    padding: 0 14px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+    padding: 0 14px; border-bottom: 1px solid #dfbfba; font-size: 16px;
   }
-  .chapter-row .no { color: #8a8374; font-size: 13px; width: 52px; flex: 0 0 52px; }
+  .chapter-row .no { color: #58413d; font-size: 13px; width: 52px; flex: 0 0 52px; }
   .chapter-row .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chapter-row.current { background: rgba(181, 74, 50, .10); font-weight: 600; }
   .chapter-row .tag {
-    font-size: 11px; color: #fffdf7; background: #b54a32;
+    font-size: 11px; color: #fff0ee; background: #be0c00;
     border-radius: 999px; padding: 2px 8px;
   }
   /* 数字键盘：5 列 x 3 行，每键 56x52px，间距 6px，左右边距 12px
@@ -175,42 +175,42 @@
     grid-template-columns: repeat(5, 56px); gap: 6px;
   }
   .key {
-    height: 52px; border: 1px solid #d8cfba; border-radius: 8px;
-    background: #fffdf7; font-size: 20px; font-weight: 600;
+    height: 52px; border: 1px solid #dfbfba; border-radius: 16px;
+    background: #fff0ee; font-size: 20px; font-weight: 600;
     display: flex; align-items: center; justify-content: center;
   }
-  .key.fn { font-size: 16px; background: #efe8d8; color: #4c463c; }
+  .key.fn { font-size: 16px; background: #ffe9e5; color: #58413d; }
   .key.span2 { grid-column: span 2; }
-  .key.confirm { background: #b54a32; border-color: #b54a32; color: #fffdf7; }
+  .key.confirm { background: #be0c00; border-color: #be0c00; color: #fff0ee; }
 
   /* ===== 设置：大按钮列表，行高 56px，行内按钮 56x48px ===== */
   .setting-row {
     height: 56px; display: flex; align-items: center; gap: 10px;
-    padding: 0 12px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+    padding: 0 12px; border-bottom: 1px solid #dfbfba; font-size: 16px;
   }
   .setting-row .label { flex: 1; }
-  .setting-row .value { color: #8a8374; font-size: 14px; }
+  .setting-row .value { color: #58413d; font-size: 14px; }
   .step-btn {
-    width: 56px; height: 48px; flex: 0 0 56px; border-radius: 8px;
-    border: 1px solid #d8cfba; background: #fffdf7; font-size: 20px;
+    width: 56px; height: 48px; flex: 0 0 56px; border-radius: 16px;
+    border: 1px solid #dfbfba; background: #fff0ee; font-size: 20px;
     display: flex; align-items: center; justify-content: center;
   }
   .wide-btn {
-    height: 48px; padding: 0 18px; border-radius: 8px;
-    border: 1px solid #d8cfba; background: #fffdf7; font-size: 15px;
+    height: 48px; padding: 0 18px; border-radius: 16px;
+    border: 1px solid #dfbfba; background: #fff0ee; font-size: 15px;
     display: flex; align-items: center; justify-content: center;
   }
 
   /* ===== 锁屏：时钟 + PIN 圆点 + 标准电话键盘 3 列x4 行（每键 88x50px，间距 8px） ===== */
   .lock-clock { text-align: center; font-size: 52px; font-weight: 700; margin-top: 20px; line-height: 1.15; }
-  .lock-date { text-align: center; font-size: 15px; color: #8a8374; margin-top: 4px; }
+  .lock-date { text-align: center; font-size: 15px; color: #58413d; margin-top: 4px; }
   .lock-prompt { text-align: center; font-size: 16px; margin-top: 14px; }
   .pin-dots { display: flex; justify-content: center; gap: 18px; margin-top: 12px; }
   .pin-dot {
     width: 18px; height: 18px; border-radius: 50%;
-    border: 2px solid #d8cfba; background: transparent;
+    border: 2px solid #dfbfba; background: transparent;
   }
-  .pin-dot.filled { background: #b54a32; border-color: #b54a32; }
+  .pin-dot.filled { background: #be0c00; border-color: #be0c00; }
   /* 输错示意：圆点抖动（实机为一次动画，这里循环演示）+ 清空 + 红字提示 */
   @keyframes pin-shake {
     0%, 12%, 100% { transform: translateX(0); }
@@ -218,15 +218,15 @@
     4%, 8% { transform: translateX(6px); }
   }
   .pin-dots.shake { animation: pin-shake 3s ease-in-out infinite; }
-  .lock-hint { position: absolute; top: 172px; left: 0; right: 0; text-align: center; font-size: 15px; color: #b54a32; }
+  .lock-hint { position: absolute; top: 172px; left: 0; right: 0; text-align: center; font-size: 15px; color: #be0c00; }
   .lock-keypad { position: absolute; top: 198px; left: 0; right: 0; }
   .lock-keypad .keypad { margin: 0 20px; grid-template-columns: repeat(3, 88px); gap: 8px; }
   .lock-keypad .key { height: 50px; }
   /* 冷却期：键盘置灰禁用 */
-  .key.disabled { background: #efe8d8; color: #8a8374; border-color: #d8cfba; }
+  .key.disabled { background: #ffe9e5; color: #58413d; border-color: #dfbfba; }
   .lock-bottom-hint {
     position: absolute; bottom: 14px; left: 0; right: 0;
-    text-align: center; font-size: 13px; color: #8a8374;
+    text-align: center; font-size: 13px; color: #58413d;
   }
 
   /* ===== 主屏：2x2 应用方格，每格 136x136px，边距/间距 16px ===== */
@@ -235,118 +235,118 @@
     gap: 16px; margin: 42px 16px 0;
   }
   .app-tile {
-    height: 136px; background: #fffdf7; border: 1px solid #d8cfba;
-    border-radius: 12px; display: flex; flex-direction: column;
+    height: 136px; background: #fff0ee; border: 1px solid #dfbfba;
+    border-radius: 24px; display: flex; flex-direction: column;
     align-items: center; padding-top: 16px;
   }
   .app-icon {
-    width: 56px; height: 56px; border-radius: 10px; background: #b54a32;
-    color: #fffdf7; font-size: 32px; display: flex;
+    width: 56px; height: 56px; border-radius: 16px; background: #be0c00;
+    color: #fff0ee; font-size: 32px; display: flex;
     align-items: center; justify-content: center;
   }
-  .app-icon.i2 { background: #4c6455; } .app-icon.i3 { background: #54627e; }
-  .app-icon.i4 { background: #7a5c3e; }
+  .app-icon.i2 { background: #80543d; } .app-icon.i3 { background: #835423; }
+  .app-icon.i4 { background: #8c716c; }
   .app-name { font-size: 20px; font-weight: 600; margin-top: 10px; }
-  .app-sub { font-size: 13px; color: #8a8374; margin-top: 4px; }
-  .app-sub.soon { color: #b54a32; }
-  .home-hint { text-align: center; font-size: 13px; color: #8a8374; margin-top: 28px; }
+  .app-sub { font-size: 13px; color: #58413d; margin-top: 4px; }
+  .app-sub.soon { color: #be0c00; }
+  .home-hint { text-align: center; font-size: 13px; color: #58413d; margin-top: 28px; }
 
 
   /* ===== Wi-Fi 列表：扫描按钮 56 + 行高 56 + 底部按钮 56 ===== */
   .wifi-scan {
-    height: 56px; margin: 8px 8px 0; border-radius: 8px;
-    background: #b54a32; color: #fffdf7; font-size: 17px; font-weight: 600;
+    height: 56px; margin: 8px 8px 0; border-radius: 16px;
+    background: #be0c00; color: #fff0ee; font-size: 17px; font-weight: 600;
     display: flex; align-items: center; justify-content: center;
   }
   .wifi-row {
     height: 56px; display: flex; align-items: center; gap: 8px;
-    padding: 0 14px; border-bottom: 1px solid #e6ddc9; font-size: 16px;
+    padding: 0 14px; border-bottom: 1px solid #dfbfba; font-size: 16px;
   }
   .wifi-row .ssid { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .wifi-row .tag { font-size: 12px; color: #b54a32; }
-  .wifi-row .sec { font-size: 12px; color: #8a8374; }
+  .wifi-row .tag { font-size: 12px; color: #be0c00; }
+  .wifi-row .sec { font-size: 12px; color: #58413d; }
   .wifi-bars { display: flex; align-items: flex-end; gap: 2px; }
-  .wifi-bars i { width: 5px; background: #ddd5c2; display: block; }
-  .wifi-bars i.on { background: #1c1a17; }
+  .wifi-bars i { width: 5px; background: #dfbfba; display: block; }
+  .wifi-bars i.on { background: #271815; }
   .wifi-bottom { display: flex; gap: 8px; margin: 8px 8px 0; }
   .wifi-bottom .btn {
-    flex: 1; height: 56px; border: 1px solid #d8cfba; border-radius: 8px;
-    background: #fffdf7; font-size: 16px;
+    flex: 1; height: 56px; border: 1px solid #dfbfba; border-radius: 16px;
+    background: #fff0ee; font-size: 16px;
     display: flex; align-items: center; justify-content: center;
   }
-  .wifi-hint { text-align: center; font-size: 12px; color: #8a8374; margin-top: 10px; }
+  .wifi-hint { text-align: center; font-size: 12px; color: #58413d; margin-top: 10px; }
 
   /* ===== 英文键盘：五排键高 52px、字母键宽 29px、水平间隙 2px =====
      几何与 reader-core keyboard::layout_keyboard 一致（半键位比例） */
   .kb-label { margin: 8px 8px 0; font-size: 15px; height: 24px; }
   .kb-input {
     height: 56px; margin: 0 8px; padding: 0 6px 0 14px;
-    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fff0ee; border: 1px solid #dfbfba; border-radius: 16px;
     display: flex; align-items: center; font-size: 19px;
   }
   .kb-input .dots { flex: 1; letter-spacing: 2px; }
-  .kb-input .cursor { color: #b54a32; font-weight: 700; }
+  .kb-input .cursor { color: #be0c00; font-weight: 700; }
   .kb-reveal {
-    width: 72px; height: 48px; flex: 0 0 72px; border-radius: 8px;
-    border: 1px solid #d8cfba; background: #efe8d8; font-size: 15px;
+    width: 72px; height: 48px; flex: 0 0 72px; border-radius: 16px;
+    border: 1px solid #dfbfba; background: #ffe9e5; font-size: 15px;
     display: flex; align-items: center; justify-content: center;
   }
   .kb-hint {
-    margin: 6px 8px 0; height: 22px; font-size: 13px; color: #8a8374;
+    margin: 6px 8px 0; height: 22px; font-size: 13px; color: #58413d;
     display: flex; justify-content: space-between;
   }
-  .kb-error { margin: 0 8px; height: 22px; font-size: 14px; color: #b54a32; }
+  .kb-error { margin: 0 8px; height: 22px; font-size: 14px; color: #be0c00; }
   .kb-wrap { margin: 20px 6px 0; display: flex; flex-direction: column; gap: 4px; }
   .kb-row { display: flex; gap: 2px; }
   .kb-key {
-    height: 52px; border: 1px solid #d8cfba; border-radius: 6px;
-    background: #fffdf7; font-size: 20px;
+    height: 52px; border: 1px solid #dfbfba; border-radius: 10px;
+    background: #fff0ee; font-size: 20px;
     display: flex; align-items: center; justify-content: center;
     min-width: 0; overflow: hidden; white-space: nowrap;
   }
-  .kb-key.fn { background: #efe8d8; font-size: 16px; }
+  .kb-key.fn { background: #ffe9e5; font-size: 16px; }
   .kb-key.fn.small { font-size: 13px; }
-  .kb-key.confirm { background: #b54a32; border-color: #b54a32; color: #fffdf7; font-size: 16px; }
+  .kb-key.confirm { background: #be0c00; border-color: #be0c00; color: #fff0ee; font-size: 16px; }
 
   /* ===== Wi-Fi 连接状态：大字状态 + 纵向大按钮 56px ===== */
   .wifi-status-head { text-align: center; font-size: 30px; font-weight: 700; margin-top: 64px; }
-  .wifi-status-head.fail { color: #b54a32; }
+  .wifi-status-head.fail { color: #be0c00; }
   .wifi-status-ssid { text-align: center; font-size: 18px; margin-top: 14px; }
-  .wifi-status-detail { text-align: center; font-size: 14px; color: #8a8374; margin-top: 12px; }
+  .wifi-status-detail { text-align: center; font-size: 14px; color: #58413d; margin-top: 12px; }
   .wifi-status-btns { margin: 56px 8px 0; display: flex; flex-direction: column; gap: 8px; }
   .wifi-status-btns .btn {
-    height: 56px; border: 1px solid #d8cfba; border-radius: 8px;
-    background: #fffdf7; font-size: 16px;
+    height: 56px; border: 1px solid #dfbfba; border-radius: 16px;
+    background: #fff0ee; font-size: 16px;
     display: flex; align-items: center; justify-content: center;
   }
-  .wifi-status-btns .btn.primary { background: #b54a32; border-color: #b54a32; color: #fffdf7; }
+  .wifi-status-btns .btn.primary { background: #be0c00; border-color: #be0c00; color: #fff0ee; }
 
   /* ===== 状态流转说明 ===== */
   section.flow {
-    max-width: 1420px; margin: 36px auto 0; background: #f7f3ea;
-    border: 1px solid #d8cfba; border-radius: 12px; padding: 22px 26px;
+    max-width: 1420px; margin: 36px auto 0; background: #fff8f6;
+    border: 1px solid #dfbfba; border-radius: 24px; padding: 22px 26px;
   }
   section.flow h2 { font-size: 18px; margin-bottom: 14px; }
   .flow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 18px; }
   .flow-box {
-    background: #fffdf7; border: 1px solid #d8cfba; border-radius: 8px;
+    background: #fff0ee; border: 1px solid #dfbfba; border-radius: 16px;
     padding: 10px 16px; font-size: 15px; font-weight: 600; text-align: center;
   }
-  .flow-box small { display: block; font-weight: 400; font-size: 12px; color: #8a8374; margin-top: 2px; }
-  .flow-arrow { color: #b54a32; font-weight: 700; font-size: 16px; }
+  .flow-box small { display: block; font-weight: 400; font-size: 12px; color: #58413d; margin-top: 2px; }
+  .flow-arrow { color: #be0c00; font-weight: 700; font-size: 16px; }
   section.flow table { border-collapse: collapse; width: 100%; font-size: 14px; }
   section.flow th, section.flow td {
-    border-bottom: 1px solid #e6ddc9; padding: 8px 10px;
+    border-bottom: 1px solid #dfbfba; padding: 8px 10px;
     text-align: left; vertical-align: top; line-height: 1.6;
   }
-  section.flow th { color: #4c463c; white-space: nowrap; }
+  section.flow th { color: #58413d; white-space: nowrap; }
   section.flow td:first-child { white-space: nowrap; font-weight: 600; }
 </style>
 </head>
 <body>
 <header>
   <h1>fanqie-mp4 UI 旧稿（历史对照，尺寸口径已作废）</h1>
-  <p style="background:#b54a32;color:#fff;padding:12px 16px;border-radius:8px;font-weight:bold">
+  <p style="background:#be0c00;color:#fff;padding:12px 16px;border-radius:8px;font-weight:bold">
   ⚠️ 旧稿声明：本页是 2026-12-26 尺寸口径改版前的旧稿。页内所有尺寸
   （可点区、列表行高、底栏、键盘键高、主屏方块、阅读字数行数等）均已作废，
   不要照本页实现。现行口径：可点区域高 40~46px、列表行高 40px（双行书架行
@@ -355,7 +355,7 @@
   现行对照看 sim 离屏 PNG。本页只保留作历史对照。</p>
   <p>六屏预览（锁屏 / 主屏 / 书架 / 阅读 / 目录跳章 / 设置，锁屏另附冷却态
   变体图），每屏严格 320×480、米白底
-  <code>#f7f3ea</code>。浏览器折行仅示意，真实中文排版（避头尾等）
+  <code>#fff8f6</code>。浏览器折行仅示意，真实中文排版（避头尾等）
   以 reader-core 为准。占位书名与正文均为原创填充文本。</p>
   <div class="spec">
     <span>现行：可点区域高 <b>40~46px</b></span>

@@ -78,7 +78,7 @@ extern "C" fn te_isr(_arg: *mut core::ffi::c_void) {
     TE_EDGE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
-// 配色统一走 reader_core::Theme token（浅米白/深色），
+// 配色统一走 reader_core::Theme token（Material You 浅/深），
 // Display.theme 持有当前主题，各屏禁止硬编码颜色。
 
 /// 板级初始化命令表 —— **TODO 占位，当前为空**（两板同）。
@@ -203,6 +203,31 @@ impl FrameBuffer {
         }
     }
 
+    /// 圆角填充（Material You 大圆角；覆盖率/抗锯齿与 sim
+    /// 共用 reader_core::shape，几何不变、只切角）。
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u16) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let a = reader_core::shape::rounded_fill_alpha(xx, yy, w, h, radius);
+                if a > 0 {
+                    self.blend_pixel(x + xx, y + yy, color, a);
+                }
+            }
+        }
+    }
+
+    /// 圆角 1px 描边（贴圆角边界内侧，抗锯齿同上）。
+    pub fn stroke_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u16) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let a = reader_core::shape::rounded_stroke_alpha(xx, yy, w, h, radius);
+                if a > 0 {
+                    self.blend_pixel(x + xx, y + yy, color, a);
+                }
+            }
+        }
+    }
+
     /// 填充矩形（自绘 UI 的基础原语）。
     pub fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, rgb565: u16) {
         let x_end = (x + w).min(board::LCD_WIDTH);
@@ -266,7 +291,7 @@ pub struct Display {
     pub framebuffer: FrameBuffer,
     /// 字库（TF 三档 + 内置兜底，见 font 模块）。
     pub fonts: crate::font::Fonts,
-    /// 当前主题（浅米白/深色，token 在 reader-core theme）。
+    /// 当前主题（Material You 浅/深，token 在 reader-core theme）。
     /// main 启动时按 settings.dark_mode 设置，设置页切换时更新。
     pub theme: reader_core::Theme,
     /// 电量估计百分比（None=未校准，顶栏显示占位）。
@@ -941,18 +966,20 @@ impl Display {
         if session.notice().is_none() {
             if let Some(tier) = degraded_tier {
                 let banner = reader_core::Rect::new(8, 404, board::LCD_WIDTH - 16, 44);
-                self.framebuffer.fill_rect(
-                    banner.x,
-                    banner.y,
-                    banner.w,
-                    banner.h,
-                    self.theme.banner_bg565(),
-                );
-                self.framebuffer.stroke_rect(
+                self.framebuffer.fill_rounded_rect(
                     i32::from(banner.x),
                     i32::from(banner.y),
                     i32::from(banner.w),
                     i32::from(banner.h),
+                    reader_core::theme::radius::CARD,
+                    self.theme.banner_bg565(),
+                );
+                self.framebuffer.stroke_rounded_rect(
+                    i32::from(banner.x),
+                    i32::from(banner.y),
+                    i32::from(banner.w),
+                    i32::from(banner.h),
+                    reader_core::theme::radius::CARD,
                     self.theme.accent565(),
                 );
                 self.draw_centered(
@@ -971,18 +998,20 @@ impl Display {
         }
         if let Some(notice) = session.notice() {
             let banner = reader_core::Rect::new(8, 404, board::LCD_WIDTH - 16, 44);
-            self.framebuffer.fill_rect(
-                banner.x,
-                banner.y,
-                banner.w,
-                banner.h,
-                self.theme.banner_bg565(),
-            );
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(banner.x),
                 i32::from(banner.y),
                 i32::from(banner.w),
                 i32::from(banner.h),
+                reader_core::theme::radius::CARD,
+                self.theme.banner_bg565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(banner.x),
+                i32::from(banner.y),
+                i32::from(banner.w),
+                i32::from(banner.h),
+                reader_core::theme::radius::CARD,
                 self.theme.accent565(),
             );
             let lines = self.wrap_text(notice, 14, i32::from(banner.w) - 24);
@@ -1128,13 +1157,20 @@ impl Display {
                     _ => (self.theme.nav_bg565(), self.theme.ink565()),
                 }
             };
-            self.framebuffer
-                .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(key.rect.x),
                 i32::from(key.rect.y),
                 i32::from(key.rect.w),
                 i32::from(key.rect.h),
+                reader_core::theme::radius::KEY,
+                bg,
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(key.rect.x),
+                i32::from(key.rect.y),
+                i32::from(key.rect.w),
+                i32::from(key.rect.h),
+                reader_core::theme::radius::KEY,
                 self.theme.border565(),
             );
             let px: u8 = if matches!(key.key, reader_core::Key::Digit(_)) {
@@ -1172,13 +1208,20 @@ impl Display {
         for cell in cells {
             let app = reader_core::app_entry(cell.app);
             let rect = cell.rect;
-            self.framebuffer
-                .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(rect.x),
                 i32::from(rect.y),
                 i32::from(rect.w),
                 i32::from(rect.h),
+                reader_core::theme::radius::TILE,
+                self.theme.surface565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(rect.x),
+                i32::from(rect.y),
+                i32::from(rect.w),
+                i32::from(rect.h),
+                reader_core::theme::radius::TILE,
                 self.theme.border565(),
             );
             let (icon_bg, glyph, glyph_color) = match app.icon {
@@ -1198,7 +1241,14 @@ impl Display {
             let icon = 44u16;
             let ix = rect.x + (rect.w - icon) / 2;
             let iy = rect.y + 10;
-            self.framebuffer.fill_rect(ix, iy, icon, icon, icon_bg);
+            self.framebuffer.fill_rounded_rect(
+                i32::from(ix),
+                i32::from(iy),
+                i32::from(icon),
+                i32::from(icon),
+                reader_core::theme::radius::CARD,
+                icon_bg,
+            );
             let gw = self.fonts.text_width(glyph, 28);
             self.fonts.draw_text(
                 &mut self.framebuffer,
@@ -1300,13 +1350,20 @@ impl Display {
         self.draw_top_bar("设置");
         for (index, row) in crate::ui::SETTINGS_ROWS.iter().enumerate() {
             let (x, y, w, h) = crate::ui::settings_row_rect(index);
-            self.framebuffer
-                .fill_rect(x, y, w, h, self.theme.surface565());
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(x),
                 i32::from(y),
                 i32::from(w),
                 i32::from(h),
+                reader_core::theme::radius::CARD,
+                self.theme.surface565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(x),
+                i32::from(y),
+                i32::from(w),
+                i32::from(h),
+                reader_core::theme::radius::CARD,
                 self.theme.border565(),
             );
             if *row == crate::ui::SettingsRow::FontSize {
@@ -1367,18 +1424,20 @@ impl Display {
         // 一眼可见；下一次设置点按由 main 先清掉。
         if let Some(notice) = notice {
             let banner = crate::ui::settings_notice_rect();
-            self.framebuffer.fill_rect(
-                banner.x,
-                banner.y,
-                banner.w,
-                banner.h,
-                self.theme.banner_bg565(),
-            );
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(banner.x),
                 i32::from(banner.y),
                 i32::from(banner.w),
                 i32::from(banner.h),
+                reader_core::theme::radius::CARD,
+                self.theme.banner_bg565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(banner.x),
+                i32::from(banner.y),
+                i32::from(banner.w),
+                i32::from(banner.h),
+                reader_core::theme::radius::CARD,
                 self.theme.accent565(),
             );
             let lines = self.wrap_text(notice, 14, i32::from(banner.w) - 28);
@@ -1438,17 +1497,27 @@ impl Display {
             let rect = crate::ui::font_size_segment_rect(index);
             let selected = *tier == font_size;
             let (bg, fg) = if selected {
-                (self.theme.accent565(), self.theme.on_accent565())
+                (
+                    self.theme.primary_container565(),
+                    self.theme.on_primary_container565(),
+                )
             } else {
                 (self.theme.surface565(), self.theme.ink565())
             };
-            self.framebuffer
-                .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(rect.x),
                 i32::from(rect.y),
                 i32::from(rect.w),
                 i32::from(rect.h),
+                reader_core::theme::radius::CARD,
+                bg,
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(rect.x),
+                i32::from(rect.y),
+                i32::from(rect.w),
+                i32::from(rect.h),
+                reader_core::theme::radius::CARD,
                 if selected {
                     self.theme.accent565()
                 } else {
@@ -1508,11 +1577,12 @@ impl Display {
         } else {
             "重新扫描".to_string()
         };
-        self.framebuffer.fill_rect(
-            scan.x,
-            scan.y,
-            scan.w,
-            scan.h,
+        self.framebuffer.fill_rounded_rect(
+            i32::from(scan.x),
+            i32::from(scan.y),
+            i32::from(scan.w),
+            i32::from(scan.h),
+            reader_core::theme::radius::BUTTON,
             if scanning {
                 self.theme.highlight565()
             } else {
@@ -1554,11 +1624,12 @@ impl Display {
                 let row = wifi_row_rect(visible);
                 let connected = flow.is_connected(&network.ssid);
                 if connected {
-                    self.framebuffer.fill_rect(
-                        0,
-                        row.y,
-                        board::LCD_WIDTH,
-                        row.h,
+                    self.framebuffer.fill_rounded_rect(
+                        8,
+                        i32::from(row.y),
+                        i32::from(board::LCD_WIDTH) - 16,
+                        i32::from(row.h),
+                        reader_core::theme::radius::CARD,
                         self.theme.highlight565(),
                     );
                 }
@@ -1710,18 +1781,20 @@ impl Display {
         );
 
         let box_rect = input_box_rect();
-        self.framebuffer.fill_rect(
-            box_rect.x,
-            box_rect.y,
-            box_rect.w,
-            box_rect.h,
-            self.theme.surface565(),
-        );
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
             i32::from(box_rect.w),
             i32::from(box_rect.h),
+            reader_core::theme::radius::CARD,
+            self.theme.surface565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(box_rect.x),
+            i32::from(box_rect.y),
+            i32::from(box_rect.w),
+            i32::from(box_rect.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         let text_max_w = if input.masked() {
@@ -1761,18 +1834,20 @@ impl Display {
         }
         if input.masked() {
             let reveal = reveal_button_rect();
-            self.framebuffer.fill_rect(
-                reveal.x,
-                reveal.y,
-                reveal.w,
-                reveal.h,
-                self.theme.nav_bg565(),
-            );
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(reveal.x),
                 i32::from(reveal.y),
                 i32::from(reveal.w),
                 i32::from(reveal.h),
+                reader_core::theme::radius::BUTTON,
+                self.theme.nav_bg565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(reveal.x),
+                i32::from(reveal.y),
+                i32::from(reveal.w),
+                i32::from(reveal.h),
+                reader_core::theme::radius::BUTTON,
                 self.theme.border565(),
             );
             let text = if input.reveal() { "隐藏" } else { "显示" };
@@ -1849,13 +1924,20 @@ impl Display {
                     self.theme.accent565(),
                 ),
             };
-            self.framebuffer
-                .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(key.rect.x),
                 i32::from(key.rect.y),
                 i32::from(key.rect.w),
                 i32::from(key.rect.h),
+                reader_core::theme::radius::KB_KEY,
+                bg,
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(key.rect.x),
+                i32::from(key.rect.y),
+                i32::from(key.rect.w),
+                i32::from(key.rect.h),
+                reader_core::theme::radius::KB_KEY,
                 border,
             );
             let label_chars = key.label.chars().count();
@@ -1922,13 +2004,20 @@ impl Display {
                 SyncState::Failed { .. } => (self.theme.banner_bg565(), self.theme.banner_fg565()),
             }
         };
-        self.framebuffer
-            .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(banner.x),
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
+            reader_core::theme::radius::CARD,
+            bg,
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         let (headline, detail) = match notice {
@@ -2015,13 +2104,20 @@ impl Display {
                 break;
             };
             let row = crate::ui::library_row_rect(visible);
-            self.framebuffer
-                .fill_rect(row.x, row.y, row.w, row.h, self.theme.surface565());
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(row.x),
                 i32::from(row.y),
                 i32::from(row.w),
                 i32::from(row.h),
+                reader_core::theme::radius::CARD,
+                self.theme.surface565(),
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(row.x),
+                i32::from(row.y),
+                i32::from(row.w),
+                i32::from(row.h),
+                reader_core::theme::radius::CARD,
                 self.theme.border565(),
             );
             // 缺书名回退标注过的 book_id（账号书架补齐前/
@@ -2121,22 +2217,24 @@ impl Display {
                 for (visible, row) in rows.iter().enumerate() {
                     let rect = crate::ui::directory_row_rect(visible);
                     let current = row.chapter_index == session.chapter_index();
-                    self.framebuffer.fill_rect(
-                        rect.x,
-                        rect.y,
-                        rect.w,
-                        rect.h,
+                    self.framebuffer.fill_rounded_rect(
+                        i32::from(rect.x),
+                        i32::from(rect.y),
+                        i32::from(rect.w),
+                        i32::from(rect.h),
+                        reader_core::theme::radius::CARD,
                         if current {
                             self.theme.highlight565()
                         } else {
                             self.theme.surface565()
                         },
                     );
-                    self.framebuffer.stroke_rect(
+                    self.framebuffer.stroke_rounded_rect(
                         i32::from(rect.x),
                         i32::from(rect.y),
                         i32::from(rect.w),
                         i32::from(rect.h),
+                        reader_core::theme::radius::CARD,
                         if current {
                             self.theme.accent565()
                         } else {
@@ -2159,11 +2257,12 @@ impl Display {
                         let tag = "当前";
                         let tag_w = self.fonts.text_width(tag, 12) + 16;
                         let tag_x = i32::from(rect.right()) - 10 - tag_w;
-                        self.framebuffer.fill_rect(
-                            tag_x as u16,
-                            rect.y + 11,
-                            tag_w as u16,
+                        self.framebuffer.fill_rounded_rect(
+                            tag_x,
+                            i32::from(rect.y) + 11,
+                            tag_w,
                             18,
+                            reader_core::theme::radius::CHIP,
                             self.theme.accent565(),
                         );
                         self.fonts.draw_text(
@@ -2181,18 +2280,20 @@ impl Display {
             }
             crate::ui::DirectoryMode::Jump => {
                 let input = crate::ui::directory_input_rect();
-                self.framebuffer.fill_rect(
-                    input.x,
-                    input.y,
-                    input.w,
-                    input.h,
-                    self.theme.surface565(),
-                );
-                self.framebuffer.stroke_rect(
+                self.framebuffer.fill_rounded_rect(
                     i32::from(input.x),
                     i32::from(input.y),
                     i32::from(input.w),
                     i32::from(input.h),
+                    reader_core::theme::radius::CARD,
+                    self.theme.surface565(),
+                );
+                self.framebuffer.stroke_rounded_rect(
+                    i32::from(input.x),
+                    i32::from(input.y),
+                    i32::from(input.w),
+                    i32::from(input.h),
+                    reader_core::theme::radius::CARD,
                     self.theme.border565(),
                 );
                 let baseline = i32::from(input.y) + 27;
@@ -2272,13 +2373,20 @@ impl Display {
                     } else {
                         (self.theme.nav_bg565(), self.theme.ink565())
                     };
-                    self.framebuffer
-                        .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-                    self.framebuffer.stroke_rect(
+                    self.framebuffer.fill_rounded_rect(
                         i32::from(rect.x),
                         i32::from(rect.y),
                         i32::from(rect.w),
                         i32::from(rect.h),
+                        reader_core::theme::radius::CARD,
+                        bg,
+                    );
+                    self.framebuffer.stroke_rounded_rect(
+                        i32::from(rect.x),
+                        i32::from(rect.y),
+                        i32::from(rect.w),
+                        i32::from(rect.h),
+                        reader_core::theme::radius::CARD,
                         if primary {
                             self.theme.accent565()
                         } else {
@@ -2349,22 +2457,24 @@ impl Display {
             };
             let row = crate::ui::library_row_rect(visible);
             let in_shelf = shelf.iter().any(|b| b.book_id == hit.book_id);
-            self.framebuffer.fill_rect(
-                row.x,
-                row.y,
-                row.w,
-                row.h,
+            self.framebuffer.fill_rounded_rect(
+                i32::from(row.x),
+                i32::from(row.y),
+                i32::from(row.w),
+                i32::from(row.h),
+                reader_core::theme::radius::CARD,
                 if in_shelf {
                     self.theme.highlight565()
                 } else {
                     self.theme.surface565()
                 },
             );
-            self.framebuffer.stroke_rect(
+            self.framebuffer.stroke_rounded_rect(
                 i32::from(row.x),
                 i32::from(row.y),
                 i32::from(row.w),
                 i32::from(row.h),
+                reader_core::theme::radius::CARD,
                 self.theme.border565(),
             );
             let title = hit.display_title();
@@ -2423,13 +2533,20 @@ impl Display {
         } else {
             (self.theme.accent565(), self.theme.on_accent565())
         };
-        self.framebuffer
-            .fill_rect(banner.x, banner.y, banner.w, banner.h, bg);
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(banner.x),
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
+            reader_core::theme::radius::CARD,
+            bg,
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
@@ -2470,11 +2587,12 @@ impl Display {
         if downloading {
             // 索引批末写：下载全程常驻勿断电横条（按钮
             // 区下方，不遮进度横幅）；完成/失败后消失。
-            self.framebuffer.fill_rect(
+            self.framebuffer.fill_rounded_rect(
                 8,
                 296,
-                crate::board::LCD_WIDTH - 16,
+                i32::from(crate::board::LCD_WIDTH) - 16,
                 30,
+                reader_core::theme::radius::BUTTON,
                 self.theme.accent565(),
             );
             self.draw_centered("下载中，请勿断电或关机", 317, 16, self.theme.on_accent565());
@@ -2501,18 +2619,20 @@ impl Display {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("本地已读完");
         let banner = crate::ui::update_banner_rect();
-        self.framebuffer.fill_rect(
-            banner.x,
-            banner.y,
-            banner.w,
-            banner.h,
-            self.theme.accent565(),
-        );
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(banner.x),
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
+            reader_core::theme::radius::CARD,
+            self.theme.accent565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         self.draw_centered(
@@ -2569,18 +2689,20 @@ impl Display {
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("请稍候");
         let banner = crate::ui::update_banner_rect();
-        self.framebuffer.fill_rect(
-            banner.x,
-            banner.y,
-            banner.w,
-            banner.h,
-            self.theme.accent565(),
-        );
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(banner.x),
             i32::from(banner.y),
             i32::from(banner.w),
             i32::from(banner.h),
+            reader_core::theme::radius::CARD,
+            self.theme.accent565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(banner.x),
+            i32::from(banner.y),
+            i32::from(banner.w),
+            i32::from(banner.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         let headline = self.truncate(headline, 24, i32::from(banner.w) - 24);
@@ -2637,18 +2759,20 @@ impl Display {
         self.draw_top_bar("搜索小说");
         // 关键词框：已上屏文本 + 拼音缓冲（强调色尾随显示）。
         let box_rect = crate::ui::search_box_rect();
-        self.framebuffer.fill_rect(
-            box_rect.x,
-            box_rect.y,
-            box_rect.w,
-            box_rect.h,
-            self.theme.surface565(),
-        );
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(box_rect.x),
             i32::from(box_rect.y),
             i32::from(box_rect.w),
             i32::from(box_rect.h),
+            reader_core::theme::radius::CARD,
+            self.theme.surface565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(box_rect.x),
+            i32::from(box_rect.y),
+            i32::from(box_rect.w),
+            i32::from(box_rect.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         let baseline = i32::from(box_rect.y) + 29;
@@ -2703,13 +2827,20 @@ impl Display {
 
         // 候选栏：上页 / 候选大键 / 下页；无缓冲时显示用法。
         let bar = crate::ui::search_candidate_bar_rect();
-        self.framebuffer
-            .fill_rect(bar.x, bar.y, bar.w, bar.h, self.theme.nav_bg565());
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(bar.x),
             i32::from(bar.y),
             i32::from(bar.w),
             i32::from(bar.h),
+            reader_core::theme::radius::CARD,
+            self.theme.nav_bg565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(bar.x),
+            i32::from(bar.y),
+            i32::from(bar.w),
+            i32::from(bar.h),
+            reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
         if ime.is_empty() {
@@ -2724,13 +2855,20 @@ impl Display {
                 } else {
                     ime.has_next_page()
                 };
-                self.framebuffer
-                    .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
-                self.framebuffer.stroke_rect(
+                self.framebuffer.fill_rounded_rect(
                     i32::from(rect.x),
                     i32::from(rect.y),
                     i32::from(rect.w),
                     i32::from(rect.h),
+                    reader_core::theme::radius::CARD,
+                    self.theme.surface565(),
+                );
+                self.framebuffer.stroke_rounded_rect(
+                    i32::from(rect.x),
+                    i32::from(rect.y),
+                    i32::from(rect.w),
+                    i32::from(rect.h),
+                    reader_core::theme::radius::CARD,
                     self.theme.border565(),
                 );
                 let color = if enabled {
@@ -2759,13 +2897,20 @@ impl Display {
             }
             for (index, candidate) in ime.candidates().iter().enumerate() {
                 let rect = crate::ui::search_candidate_rect(index);
-                self.framebuffer
-                    .fill_rect(rect.x, rect.y, rect.w, rect.h, self.theme.surface565());
-                self.framebuffer.stroke_rect(
+                self.framebuffer.fill_rounded_rect(
                     i32::from(rect.x),
                     i32::from(rect.y),
                     i32::from(rect.w),
                     i32::from(rect.h),
+                    reader_core::theme::radius::CARD,
+                    self.theme.surface565(),
+                );
+                self.framebuffer.stroke_rounded_rect(
+                    i32::from(rect.x),
+                    i32::from(rect.y),
+                    i32::from(rect.w),
+                    i32::from(rect.h),
+                    reader_core::theme::radius::CARD,
                     self.theme.border565(),
                 );
                 let s = candidate.ch.to_string();
@@ -2811,13 +2956,20 @@ impl Display {
             } else {
                 &key.label
             };
-            self.framebuffer
-                .fill_rect(key.rect.x, key.rect.y, key.rect.w, key.rect.h, bg);
-            self.framebuffer.stroke_rect(
+            self.framebuffer.fill_rounded_rect(
                 i32::from(key.rect.x),
                 i32::from(key.rect.y),
                 i32::from(key.rect.w),
                 i32::from(key.rect.h),
+                reader_core::theme::radius::KB_KEY,
+                bg,
+            );
+            self.framebuffer.stroke_rounded_rect(
+                i32::from(key.rect.x),
+                i32::from(key.rect.y),
+                i32::from(key.rect.w),
+                i32::from(key.rect.h),
+                reader_core::theme::radius::KB_KEY,
                 border,
             );
             let label_chars = label.chars().count();
@@ -2912,15 +3064,22 @@ impl Display {
         let (bg, fg) = if primary {
             (self.theme.accent565(), self.theme.on_accent565())
         } else {
-            (self.theme.surface565(), self.theme.ink565())
+            (self.theme.surface_container_high565(), self.theme.ink565())
         };
-        self.framebuffer
-            .fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-        self.framebuffer.stroke_rect(
+        self.framebuffer.fill_rounded_rect(
             i32::from(rect.x),
             i32::from(rect.y),
             i32::from(rect.w),
             i32::from(rect.h),
+            reader_core::theme::radius::CARD,
+            bg,
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(rect.x),
+            i32::from(rect.y),
+            i32::from(rect.w),
+            i32::from(rect.h),
+            reader_core::theme::radius::CARD,
             if primary {
                 self.theme.accent565()
             } else {

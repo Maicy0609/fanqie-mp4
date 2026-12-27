@@ -93,6 +93,7 @@ pub mod pinyin;
 pub mod reading;
 pub mod redraw;
 pub mod settings;
+pub mod shape;
 pub mod shelf;
 pub mod state;
 pub mod theme;

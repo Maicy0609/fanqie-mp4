@@ -15,7 +15,7 @@ Maicy 2026-12-26：机器才约 9cm 长，屏可视区约 73.4×49mm
 
 | 项 | 指标 | 说明 |
 |---|---|---|
-| 屏幕 | 320×480 | 浅色米白底 `#f7f3ea` / 深色暖黑底 `#171512`，见下「主题」 |
+| 屏幕 | 320×480 | Material You 浅色 `#fff8f6` / 深色 `#1e100d`，见下「主题」 |
 | 顶栏状态 | 高 30px | 左书名/屏名，右电量估计（「电量估 N%」，未校准占位）；纯显示不可点；六屏都有 |
 | 底栏导航 | 高 44px（`BOTTOM_BAR_H`/`BOTTOM_NAV_H`，底栏是可点区高 40~46px 区间内的取值，不是另立口径） | 仅电子书内：主屏/书架/目录/阅读/设置五格（每格 64px 宽）；阅读屏「阅读」格换页码进度显示；锁屏/主屏无底栏 |
 | 主屏应用方块 | 104×104px | 2×2 网格居中，间距 12px（50+104+12+104+50=320）；下限 96×96 |
@@ -26,16 +26,53 @@ Maicy 2026-12-26：机器才约 9cm 长，屏可视区约 73.4×49mm
 | Wi-Fi 列表行 | 高 40px | 整行可点，见下「Wi-Fi 连接流程」 |
 | 按钮间距 | ≥6px | 相邻可点区域之间留空隙防误触（英文键盘水平间距除外，见上） |
 
-## 主题（深色模式）
+## 主题（Material You / 深色模式）
 
-配色 token 单一出处 `crates/reader-core/src/theme.rs`（`LIGHT`/`DARK`
-两套 `Theme`：bg/surface/ink/muted/border/accent/on_accent/highlight/
-nav_bg），固件转 RGB565、sim 用 RGB888，各屏统一取色、禁止硬编码
-颜色。设置页「深色模式」行整行点按切换，持久化
-`settings.dark_mode`（NVS packed bit 40），默认浅色、重启保留，
-切换后立即整屏重绘。深色保持暖色调（暖黑底 `#171512`、奶油字
-`#ede6d6`、陶土强调 `#cd6845`），ink/bg 对比 ≥7、muted/bg ≥3.2
-（reader-core 测试守门）。
+2026-12-27 Maicy 定：Material You（MD3）配色 + 全 UI 圆角、
+不用动画、深浅色阶过渡。种子色番茄红 `#D8432F`（HCT
+H28.1/C76/T50.5），MD3 Vibrant variant、contrast 0.0 生成
+浅/深两套静态 scheme（动态取色概念落到静态主题；色值由
+Apache-2.0 的 material-color-utilities HCT 实现生成，只取
+数值不抄代码）。tonal palette：primary H28.1、secondary
+H46.1/C24、tertiary H63.1/C32、neutral H28.1/C10、
+neutral-variant H28.1/C12、error H25.0/C84；角色 tone 按
+MD3 基线（浅 primary=P40 `#be0c00`、primaryContainer=P90
+`#ffdad4`、surface=N98 `#fff8f6`、surfaceContainerLow=N96
+`#fff0ee`、Container=N94 `#ffe9e5`、High=N92 `#ffe2dd`、
+Highest=N90 `#f9dcd7`、onSurface=N10 `#271815`、
+onSurfaceVariant=NV30 `#58413d`、outline=NV50 `#8c716c`、
+outlineVariant=NV80 `#dfbfba`、inverseSurface=N20
+`#3d2c29`；深 primary=P80 `#ffb4a7`、primaryContainer=P30
+`#920700`、surface=N6 `#1e100d`、ContainerLow=N10
+`#271815`、Container=N12 `#2b1c19`、High=N17 `#372623`、
+Highest=N22 `#42312d`、onSurface=N90 `#f9dcd7`、
+onSurfaceVariant=NV80 `#dfbfba`、inverseSurface=N90）。
+完整角色表在 `crates/reader-core/src/theme.rs`，文字配对
+对比度 ≥5.49（WCAG AA，reader-core 测试守门）。
+
+配色 token 单一出处 `theme.rs`（MD3 角色名 primary/
+onPrimary/primaryContainer/secondary/tertiary/error/surface/
+surfaceVariant/surfaceContainer*/outline/inverse* 等，旧名
+bg/ink/accent 等为别名），固件转 RGB565、sim 用 RGB888，
+各屏禁止硬编码颜色。深浅过渡靠 tonal 层次：页面 surface →
+卡片 surfaceContainerLow → 次级按钮/底栏 surfaceContainer →
+选中态 primaryContainer/onPrimaryContainer → 主按钮 primary/
+onPrimary → 横幅 inverseSurface/inverseOnSurface；按压/选中
+只用静态深浅区分，不做动画（省电、刷新面积小）。
+注意 primary 与 error 色相接近（番茄种子 H28 vs error
+H25），错误状态必须靠文字+errorContainer 底色区分，
+不能只靠颜色。
+
+圆角（MD3 shape，几何/命中不变、只切角）：卡片/行/横幅/
+输入框 16px、主屏磁贴 24px、40px 按钮 pill（20px）、
+数字/PIN 键 14px、英文/拼音键 10px、标签 chip pill、
+底栏选中指示 primaryContainer pill。覆盖率与 1px 抗锯齿
+单一出处 `crates/reader-core/src/shape.rs`，固件与 sim
+同构渲染。分隔线/进度条/光标/信号格保持直角。
+
+设置页「深色模式」行整行点按切换，持久化
+`settings.dark_mode`（NVS packed bit 40），默认浅色、重启
+保留，切换后立即整屏重绘。
 
 ## 六屏与状态流转
 
