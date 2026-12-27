@@ -79,7 +79,7 @@ python3 firmware/tools/qemu_smoke.py
 flash 镜像挂 mtd、UART0 与 monitor 走 unix socket、图形走
 SDL dummy 驱动——该预编译包只有 none/sdl 两种 display 后端，
 没有 VNC），等串口出现 `ready:`（默认无 PIN 开机直达主屏），
-用 monitor `screendump` 截 PPM，再串口注入 `t 84 164`
+用 monitor `screendump` 截 PPM，再串口注入 `t 84 166`
 （主屏点「电子书」进书架）、`t 160 150`（点书架第一本书
 进阅读页）、`n`（翻页）、`n`（章末翻页进下一章）、
 `m`（进目录列表）、`t 268 64`（目录「返回书架」）、

@@ -33,7 +33,7 @@
 pub mod radius {
     /// Cards, list-row highlight, banners, input boxes.
     pub const CARD: i32 = 16;
-    /// Home-screen app tiles (104x104).
+    /// Home-screen app tiles (140x140).
     pub const TILE: i32 = 24;
     /// Buttons 40px tall: pill.
     pub const BUTTON: i32 = 20;

@@ -1238,9 +1238,9 @@ impl Display {
                     (self.theme.nav_bg565(), "具", self.theme.muted565())
                 }
             };
-            let icon = 44u16;
+            let icon = 56u16;
             let ix = rect.x + (rect.w - icon) / 2;
-            let iy = rect.y + 10;
+            let iy = rect.y + 18;
             self.framebuffer.fill_rounded_rect(
                 i32::from(ix),
                 i32::from(iy),
@@ -1249,22 +1249,22 @@ impl Display {
                 reader_core::theme::radius::CARD,
                 icon_bg,
             );
-            let gw = self.fonts.text_width(glyph, 28);
+            let gw = self.fonts.text_width(glyph, 36);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 glyph,
                 i32::from(ix) + (i32::from(icon) - gw) / 2,
-                i32::from(iy) + 34,
-                28,
+                i32::from(iy) + 42,
+                36,
                 glyph_color,
             );
-            let name_w = self.fonts.text_width(app.name, 18);
+            let name_w = self.fonts.text_width(app.name, 20);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 app.name,
                 i32::from(rect.x) + (i32::from(rect.w) - name_w) / 2,
-                i32::from(rect.y) + 76,
-                18,
+                i32::from(rect.y) + 106,
+                20,
                 self.theme.ink565(),
             );
             let (sub, sub_color) = if app.placeholder {
@@ -1272,17 +1272,17 @@ impl Display {
             } else {
                 ("书架 · 阅读", self.theme.muted565())
             };
-            let sub_w = self.fonts.text_width(sub, 13);
+            let sub_w = self.fonts.text_width(sub, 14);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 sub,
                 i32::from(rect.x) + (i32::from(rect.w) - sub_w) / 2,
-                i32::from(rect.y) + 96,
-                13,
+                i32::from(rect.y) + 128,
+                14,
                 sub_color,
             );
         }
-        self.draw_centered("点按方块打开应用", 352, 13, self.theme.muted565());
+        self.draw_centered("点按方块打开应用", 416, 13, self.theme.muted565());
     }
 
     /// 占位应用页：「敬请期待」大字 + 返回主屏大按钮

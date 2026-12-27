@@ -17,7 +17,7 @@
 //!     (1 2 3 / 4 5 6 / 7 8 9 / func 0 backspace, 0 centered);
 //!     catalog jump geometry comes from reader-core layout_keypad,
 //!     lock PIN mirrors firmware ui constants;
-//!   * home app tiles are 104x104px with 12px gaps;
+//!   * home app tiles are 140x140px, 14px margins, 12px gaps;
 //!   * reading page-turn hot zones are the left/right thirds of the
 //!     body area (106px each), middle third opens the menu.
 //!
@@ -833,8 +833,8 @@ pub fn render_lock(
 
 // ---- Home screen (app grid) -------------------------------------------
 //
-// 2x2 grid of tiles, 104x104px each, 12px gaps, centred
-// (50 + 104 + 12 + 104 + 50 = 320). First tile
+// 2x2 grid of tiles, 140x140px each, 14px side margins, 12px gaps
+// (14 + 140 + 12 + 140 + 14 = 320; grid y 96..388). First tile
 // is 电子书; the rest are placeholders (2048 etc. reserved) that route
 // to a 敬请期待 page. Tiles come from a static app registry concept:
 // {id, name, glyph, color, enabled} — adding an app means adding a
@@ -842,10 +842,10 @@ pub fn render_lock(
 // The registry/state machine proper belongs to firmware/reader-core
 // later; the sim draws placeholder tiles and exposes hit geometry.
 
-pub const TILE_SIZE: i32 = 104;
+pub const TILE_SIZE: i32 = 140;
 pub const TILE_GAP: i32 = 12;
-pub const TILE_GRID_X: i32 = 50;
-pub const TILE_GRID_Y: i32 = 104;
+pub const TILE_GRID_X: i32 = 14;
+pub const TILE_GRID_Y: i32 = 96;
 
 /// One home-screen app tile (placeholder registry entry).
 pub struct AppTile {
@@ -871,13 +871,13 @@ pub const HOME_APPS: [AppTile; 4] = [
         enabled: false,
     },
     AppTile {
-        name: "音乐",
+        name: "小游戏",
         sub: "敬请期待",
-        glyph: "乐",
+        glyph: "游",
         enabled: false,
     },
     AppTile {
-        name: "工具箱",
+        name: "小工具",
         sub: "敬请期待",
         glyph: "具",
         enabled: false,
@@ -911,6 +911,8 @@ pub fn app_at(x: i32, y: i32) -> Option<usize> {
 pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
     fb.clear(fb.theme.bg);
     draw_top_bar(fb, renderer, "主屏");
+    // Title band above the grid (mirrors firmware render_home).
+    draw_centered(fb, renderer, "番茄阅读器", 64.0, 22.0, fb.theme.ink);
 
     for (idx, (app, (x, y, w, h))) in HOME_APPS.iter().zip(app_tile_rects()).enumerate() {
         fb.fill_rounded_rect(
@@ -929,10 +931,10 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             reader_core::theme::radius::TILE,
             fb.theme.border,
         );
-        // Icon block: 44x44 color square with a glyph.
-        let icon = 44;
+        // Icon block: 56x56 color square with a glyph.
+        let icon = 56;
         let ix = x + (w - icon) / 2;
-        let iy = y + 10;
+        let iy = y + 18;
         let (icon_bg, glyph_color) = match idx {
             0 => (fb.theme.primary, fb.theme.on_primary),
             1 => (
@@ -950,13 +952,13 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             reader_core::theme::radius::CARD,
             icon_bg,
         );
-        let gw = renderer.text_width(app.glyph, 28.0);
+        let gw = renderer.text_width(app.glyph, 36.0);
         renderer.draw_text(
             fb,
             app.glyph,
             ix as f32 + (icon as f32 - gw) / 2.0,
-            iy as f32 + 34.0,
-            28.0,
+            iy as f32 + 42.0,
+            36.0,
             glyph_color,
         );
         draw_centered_at(
@@ -964,8 +966,8 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             renderer,
             app.name,
             (x, w),
-            y as f32 + 76.0,
-            18.0,
+            y as f32 + 106.0,
+            20.0,
             fb.theme.ink,
         );
         let sub_color = if app.enabled {
@@ -978,8 +980,8 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
             renderer,
             app.sub,
             (x, w),
-            y as f32 + 96.0,
-            13.0,
+            y as f32 + 128.0,
+            14.0,
             sub_color,
         );
     }
@@ -988,7 +990,7 @@ pub fn render_home(fb: &mut Framebuffer, renderer: &TextRenderer) {
         fb,
         renderer,
         "点按方块打开应用",
-        352.0,
+        416.0,
         13.0,
         fb.theme.muted,
     );
@@ -1960,7 +1962,7 @@ mod tests {
 
     #[test]
     fn home_tiles_fit_small_ui() {
-        // Spec: every tile 104x104 (≈15.9mm), 12px gaps.
+        // Spec: every tile 140x140 (≈21.4mm), 14px margins, 12px gaps.
         const { assert!(TILE_SIZE >= 96) };
         const { assert!(TILE_GAP >= 12) };
         for (x, y, w, h) in app_tile_rects() {

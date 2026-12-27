@@ -44,8 +44,8 @@ use crate::settings::WakeTarget;
 pub const SCREEN_W_PX: u16 = 320;
 /// Panel height in pixels.
 pub const SCREEN_H_PX: u16 = 480;
-/// Minimum home-grid cell edge (104px ≈15.9mm on the 73.4mm-tall
-/// visible area; Maicy 2026-12-26 small-UI sizing).
+/// Minimum home-grid cell edge (the default cell is 140px
+/// ≈21.4mm on the 73.4mm-tall visible area; floor kept at 96).
 pub const MIN_APP_CELL_PX: u16 = 96;
 /// Default gap between home-grid cells.
 pub const DEFAULT_GRID_GAP_PX: u16 = 12;
@@ -134,12 +134,13 @@ pub struct AppCell {
     pub rect: Rect,
 }
 
-/// The default home-grid area on the 320×480 panel: centred
-/// 220×220px at (50, 104), title band above, hint below. With the
-/// default 12px gap each cell is 104×104 (≈15.9mm) — above
+/// The default home-grid area on the 320×480 panel: 292×292px at
+/// (14, 96) — 14px side margins, title band above (y<96), hint
+/// below (grid bottom 388). With the default 12px gap each cell is
+/// 140×140 (≈21.4mm; 14+140+12+140+14=320) — above
 /// [`MIN_APP_CELL_PX`].
 pub fn home_grid_area() -> Rect {
-    Rect::new(50, 104, 220, 220)
+    Rect::new(14, 96, 292, 292)
 }
 
 /// Lay out [`APPS`] as a 2-column grid inside `area` with `gap_px`
@@ -464,8 +465,11 @@ mod tests {
             assert!(cell.rect.right() <= SCREEN_W_PX);
             assert!(cell.rect.bottom() <= SCREEN_H_PX);
         }
-        // 220px area, 12px gap → 104px cells exactly.
-        assert_eq!((cells[0].rect.w, cells[0].rect.h), (104, 104));
+        // 292px area at (14, 96), 12px gap → 140px cells exactly;
+        // grid spans y 96..388, leaving the hint band below.
+        assert_eq!((cells[0].rect.w, cells[0].rect.h), (140, 140));
+        assert_eq!((cells[0].rect.x, cells[0].rect.y), (14, 96));
+        assert_eq!(cells[3].rect.bottom(), 388);
         // Row-major order matches the registry; gaps are real.
         assert_eq!(cells[0].app, AppId::Ebook);
         assert_eq!(cells[1].app, AppId::Game2048);

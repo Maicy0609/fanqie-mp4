@@ -335,8 +335,8 @@ pub fn pin_key_at(middle_label: &'static str, x: u16, y: u16) -> Option<reader_c
 
 // ---- 主屏应用网格 / 占位页 / PIN 管理页 ----
 //
-// 网格几何与注册表在 reader-core nav（home_grid_area 50,104 起、
-// 104×104 格、间距 12），绘制与命中共用 layout_app_grid，
+// 网格几何与注册表在 reader-core nav（home_grid_area 14,96 起、
+// 140×140 格、边距 14、间距 12），绘制与命中共用 layout_app_grid，
 // 这里只做一层转发，免得 main/display 各算一遍。
 
 /// 主屏点按命中哪个 app（格间间距返回 None）。

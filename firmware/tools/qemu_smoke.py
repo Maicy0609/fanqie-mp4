@@ -81,8 +81,8 @@ print("READY" if ok else "NO-READY", "qemu alive:", proc.poll() is None)
 drain(2)
 screendump(os.path.join(SHOT_DIR, "qemu-shot1-home.ppm"))
 
-# 主屏点「电子书」格 (84,164) -> 书架
-ser.sendall(b"t 84 164\n"); drain(3)
+# 主屏点「电子书」格中心 (84,166)（140×140 磁贴）-> 书架
+ser.sendall(b"t 84 166\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot2-shelf.ppm"))
 # 点书架第一行 (160,150)（mock 山外山）-> 阅读页第 1 章第 1 页
 ser.sendall(b"t 160 150\n"); drain(3)
