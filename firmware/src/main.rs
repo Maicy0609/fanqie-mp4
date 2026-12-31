@@ -44,6 +44,8 @@ mod font;
 mod power;
 #[cfg(feature = "qemu")]
 mod qemu;
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+mod rgb_led;
 #[allow(dead_code)]
 mod settings;
 #[cfg_attr(feature = "qemu", allow(dead_code))]
@@ -188,6 +190,12 @@ fn reader_main() {
         board::LCD_WIDTH,
         board::LCD_HEIGHT
     );
+    // RGB LED 默认关断（Maicy 真机反馈太亮）：尽早发全零帧。
+    #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    match rgb_led::turn_off() {
+        Ok(()) => log::info!("rgb led: GPIO{} off (zero frame sent)", board::RGB_LED),
+        Err(e) => log::warn!("rgb led: turn off failed: {e:?}"),
+    }
     if !SLEEP_ENABLED {
         log::warn!("sleep disabled in skeleton build (INT wakeup not yet verified)");
     }
@@ -900,10 +908,26 @@ fn reader_main() {
                 }
                 Ok(None) => {
                     if edge {
-                        log::debug!("INT edge but no touch point (pulse tail?)");
+                        log::info!(
+                            "touch: INT edge but no point (int_edges={})",
+                            t.int_edge_count()
+                        );
                     }
                 }
-                Err(e) => log::warn!("touch poll failed: {e:?}"),
+                Err(e) => {
+                    // 限频：轮询每圈都跑，故障时别刷爆串口。
+                    static mut LAST_WARN: Option<Instant> = None;
+                    let now = Instant::now();
+                    let due = unsafe {
+                        LAST_WARN
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(5))
+                            .unwrap_or(true)
+                    };
+                    if due {
+                        unsafe { LAST_WARN = Some(now) };
+                        log::warn!("touch poll failed: {e:?} (rate-limited)");
+                    }
+                }
             }
         }
 

@@ -57,7 +57,9 @@
 - reset_gpio_num=-1（LCD RST 与 EN 同网【已证】），
   panel_reset 只发软件复位 0x01；刷机后屏黑先整机断电重上。
 - bits_per_pixel=16、rgb_ele_order=RGB；颜色异常先查
-  RGB565 字节序（大端【已证·实机】）与 INVON 是否在
+  RGB565 字节序：本板要**大端**【已证·2026-12-31 真机
+  实拍，小端直发主题变蓝/紫、文字彩边】，固件在 flush
+  推送边界 swap_bytes、帧缓冲保持小端 canonical；再查 INVON 是否在
   init 表里，再查 MADCTL。
 
 ### init 表来源与现状【已填表，待真机点屏验证】
@@ -79,8 +81,11 @@
   最终模式待实测）。
 - 身份前置已满足：2026-12-31 23:06 CST Maicy 真机
   I2C 扫描 PASS（0x18+0x28+0x55，pins 文档 §9）。
-  下一步真机点屏验证颜色/方向/INVON/字节序/TE，
-  验证前不算落地。
+  2026-12-31 真机点屏成功（方向/INVON 正确），色彩字节序
+  已修（见上）；触摸曾因 TE 探测装 GPIO ISR 服务后未通知
+  esp-idf-hal、touch enable_interrupt 吃 INVALID_STATE 而
+  初始化失败，已修并加 INT 重开与诊断日志，待真机复测。
+  RGB LED(GPIO40) 默认发全零帧关断（Maicy 反馈太亮）。
 
 ## 3. 局部刷新约束
 

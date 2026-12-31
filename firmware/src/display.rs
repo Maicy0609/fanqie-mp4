@@ -229,9 +229,10 @@ impl FrameBuffer {
         self.as_mut_slice().fill(rgb565);
     }
 
-    /// 写单个像素。TODO(上板验证): RGB565 字节序——若实测颜色
-    /// 整体错位（红蓝互换/高低字节反），在这里统一 swap_bytes，
-    /// 不要在各绘制函数里散改。
+    /// 写单个像素，帧缓冲内恒为小端 canonical RGB565。
+    /// ST77922 真机要大端，swap 只在 flush 推送边界做
+    /// （flush_strips/flush_rect），不要在这里改——blend_pixel
+    /// 读回混色与 dirty diff 都依赖 canonical 值。
     pub fn set_pixel(&mut self, x: u16, y: u16, rgb565: u16) {
         if x < board::LCD_WIDTH && y < board::LCD_HEIGHT {
             let idx = y as usize * board::LCD_WIDTH as usize + x as usize;
@@ -728,8 +729,13 @@ impl Display {
                 return;
             }
             // ISR service 可能已被 touch 的 PinDriver 装过，
-            // 重复安装返回 INVALID_STATE，忽略。
+            // 重复安装返回 INVALID_STATE，忽略。关键：装好后
+            // 必须通知 esp-idf-hal（set_isr_service_flag_unchecked），
+            // 否则 touch 的 enable_interrupt 会再装一次、吃
+            // INVALID_STATE 导致整个触摸初始化失败（2026-12-31
+            // 真机点击无反应病因）。
             let _ = sys::gpio_install_isr_service(0);
+            esp_idf_svc::hal::gpio::set_isr_service_flag_unchecked();
             if check(sys::gpio_isr_handler_add(
                 board::LCD_TE,
                 Some(te_isr),
@@ -824,21 +830,36 @@ impl Display {
     /// 整帧条带推送（新板整帧路径，与旧板同条带口径）。
     #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
     fn flush_strips(&mut self) -> Result<()> {
+        // ST77922 本板要 RGB565 大端字节序（2026-12-31 真机
+        // 实拍：小端直发时番茄红主题变蓝/紫、文字彩边，
+        // 与逐像素 swap_bytes 的预测色逐项吻合）。帧缓冲
+        // 保持小端 canonical（blend/dirty diff 不受影响），
+        // 只在推送边界拷进 scratch 并 swap。
         let width = board::LCD_WIDTH as i32;
         let height = board::LCD_HEIGHT as i32;
-        let strip = STRIP_ROWS as i32;
-        let base = self.framebuffer.ptr as *const u8;
-        let row_bytes = board::LCD_WIDTH as usize * 2;
-        let mut y = 0;
-        while y < height {
-            let y_end = (y + strip).min(height);
-            let p = unsafe { base.add(y as usize * row_bytes) } as *const core::ffi::c_void;
+        let strip = STRIP_ROWS as usize;
+        let w = board::LCD_WIDTH as usize;
+        let mut y = 0usize;
+        while y < height as usize {
+            let rows = strip.min(height as usize - y);
+            self.scratch.clear();
+            self.scratch.reserve(w * rows);
+            self.scratch.extend(
+                self.framebuffer.as_slice()[y * w..(y + rows) * w]
+                    .iter()
+                    .map(|px| px.swap_bytes()),
+            );
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
-                    self.panel, 0, y, width, y_end, p,
+                    self.panel,
+                    0,
+                    y as i32,
+                    width,
+                    (y + rows) as i32,
+                    self.scratch.as_ptr() as *const core::ffi::c_void,
                 ))?;
             }
-            y = y_end;
+            y += rows;
         }
         Ok(())
     }
@@ -857,8 +878,12 @@ impl Display {
             self.scratch.reserve(rect_w * rows);
             for row in 0..rows {
                 let start = (y as usize + row) * w + rect.x as usize;
-                self.scratch
-                    .extend_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
+                // 同 flush_strips：推送边界 swap 成大端。
+                self.scratch.extend(
+                    self.framebuffer.as_slice()[start..start + rect_w]
+                        .iter()
+                        .map(|px| px.swap_bytes()),
+                );
             }
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(

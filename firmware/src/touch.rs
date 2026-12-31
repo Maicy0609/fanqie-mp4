@@ -167,6 +167,8 @@ impl<'d> Touch<'d> {
                 // RST 悬空时触摸时好时坏，必须主动驱动
                 // （低约 20ms→高→等 200~300ms，实机口径）。
                 if board::TOUCH_RST >= 0 {
+                    // 先写电平再切输出，避免方向切换瞬间的毛刺。
+                    check(sys::gpio_set_level(board::TOUCH_RST, 0))?;
                     check(sys::gpio_set_direction(
                         board::TOUCH_RST,
                         sys::gpio_mode_t_GPIO_MODE_OUTPUT,
@@ -232,6 +234,20 @@ impl<'d> Touch<'d> {
         let now = INT_EDGE_COUNT.load(Ordering::Relaxed);
         let pending = now != self.last_seen_edges;
         self.last_seen_edges = now;
+        if pending {
+            // esp-idf-hal 每次中断后自动禁用 ISR，必须在
+            // 非 ISR 上下文重新 enable，否则只有第一下有
+            // 边沿计数（其 gpio.rs 文档明说）。
+            if let Some(pin) = self._int_pin.as_mut() {
+                if let Err(e) = pin.enable_interrupt() {
+                    log::warn!("touch: INT re-enable failed: {e:?}");
+                }
+            }
+            log::info!(
+                "touch: INT edge count={now} level={}",
+                if self.int_is_high() { "high" } else { "low" }
+            );
+        }
         pending
     }
 
@@ -268,7 +284,9 @@ impl<'d> Touch<'d> {
             // 状态寄存器 bit3=有坐标；无坐标不读报告块。
             let mut info = [0u8; 1];
             read_reg(self.dev, 0x0010, &mut info)?;
-            if info[0] & 0x08 == 0 {
+            // INT 拉低是独立证据：info bit3 没置位但 INT 低时
+            // 仍读报告块，不让状态位单点故障吞掉触摸。
+            if info[0] & 0x08 == 0 && self.int_is_high() {
                 return Ok(None);
             }
             // 报告块必须整块一次读完（部分读留旧点）：
@@ -294,8 +312,7 @@ impl<'d> Touch<'d> {
 
     /// INT 当前电平是否为高（入睡前检查：低电平会立即唤醒，
     /// 方案书 §5.3 分支 A 第 3 条）。
-    // 睡眠默认关闭（main SLEEP_ENABLED=false），暂无调用方。
-    #[allow(dead_code)]
+    // 轮询兜底与入睡前检查共用。
     pub fn int_is_high(&self) -> bool {
         unsafe { sys::gpio_get_level(board::TOUCH_INT) == 1 }
     }
