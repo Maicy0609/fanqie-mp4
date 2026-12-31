@@ -99,6 +99,7 @@ screendump("accept-shot1-boot.ppm")
 
 cmd("help", 2)
 cmd("status", 2)
+cmd("i2cscan", 2)  # QEMU 无 I2C 模型，应回 stub 说明不崩
 # 注入点按：模拟 INT 边沿应逐个累加 1..4
 cmd("n", 1.5); cmd("p", 1.5); cmd("m", 1.5); cmd("t 100 200", 2)
 screendump("accept-shot2-taps.ppm")
@@ -121,6 +122,7 @@ for marker in [
     "boot: reset_reason=",
     "boot: boot_count=",
     "accept commands",
+    "accept i2cscan: QEMU stub",
     "accept ready:",
     "accept tap simulated: x=280 y=240",
     "int_edges=4 (simulated)",

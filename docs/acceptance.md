@@ -6,14 +6,77 @@
 > [hardware.md](hardware.md) 与
 > [board-jc4832w535-pins.md](board-jc4832w535-pins.md)
 > （下称核验报告）。旧板验收口径已弃用。
-> **当前状态：主板/电芯已购、转接线待购，以下全部未测**。
+> **当前状态：主板已到手（2026-12-31 实拍核验丝印一致，
+> 见核验报告 §8）、电池未到，以下全部未测**。电池没到
+> 不影响第 0 项：USB 供电即可扫 I2C 定身份。
 > 测完逐项勾选并记录实测值，续航/尺寸等估算以实测修正。
 >
-> 验收固件（`--features acceptance`）的引脚与命令是旧板口径，
-> 须等固件移植路按新板引脚更新后才能用；更新前本清单以
+> 验收固件开机自动跑 I2C 扫描定身份（第 0 项，操作见
+> 下节），菜单 `i2cscan` 可重扫。其余电流/睡眠/ADC
+> 等命令仍是旧板口径（ADC 通道未适配新板），相关项以
 > 万用表/电流表/卡尺/温度实测为准，固件日志只作辅助。
 > QEMU 里跑通的只是菜单与计数逻辑，数值全是 stub，
 > **不能当硬件证据**（见 [qemu.md](qemu.md)）。
+
+## 第 0 项操作：I2C 扫描定身份（先做这个）
+
+一根 USB 线就能完成：验收固件开机自动扫描，日志从
+USB-Serial-JTAG 副控制台输出（只输出、不能发命令），
+不用接 UART、不等电池。
+
+1. 编译（本机 PowerShell，`git pull` 在脚本内）：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File E:\m\tools\build-local.ps1 -Acceptance -BoardJc4832
+   ```
+
+   两个开关都要带：不带 `-BoardJc4832` 引脚是旧板的
+   （SDA4/SCL8），扫描结论无意义；不带 `-Acceptance`
+   是阅读器固件、不会扫。产物路径与普通版相同、互相
+   覆盖，刷之前确认最近一次编译带了这两个开关。
+
+2. 板子用数据线插电脑 USB-A 口（A-to-C 线，电池座
+   什么都不接）。设备管理器记下 COM 号（如 `COM5`），
+   每次插拔可能变、现看。
+
+3. 刷写 + 看日志（在 `E:\m\firmware` 目录，
+   `partitions.csv` 在此；`COM5` 换现看的号）：
+
+   ```powershell
+   cd E:\m\firmware
+   espflash flash --monitor --chip esp32s3 --flash-size 16mb --partition-table partitions.csv --port COM5 --baud 460800 E:\m\firmware\t\xtensa-esp32s3-espidf\release\fanqie-mp4-firmware
+   ```
+
+   连不上就手动进下载模式：按住 BOOT → 按放 RESET →
+   松开 BOOT，再跑上面命令。`--partition-table` 必须
+   带，不带会用默认表、重启循环（见 flashing.md §4）。
+   `Ctrl+C` 退出监视。
+
+4. 看输出：刷完自动重启，日志里找 `I2CSCAN` 行。
+   先核对扫描头是 `SDA=GPIO38 SCL=GPIO39 RST=GPIO48`
+   （不是就是 feature 没带对，停下重编），再看结论：
+
+   ```
+   I2CSCAN found 0x18 <- ES8311 codec (expected)
+   I2CSCAN found 0x55 <- ST77922 touch (expected)
+   I2CSCAN done: 0x18,0x55(PASS-ES3C35P-like) timeouts=0
+   I2CSCAN VERDICT PASS: ...
+   ```
+
+   | 结论行 | 含义 | 下一步 |
+   |---|---|---|
+   | `VERDICT PASS`（0x55+0x18） | ES3C35P 同款身份确认 | 继续本清单第 1 项起 |
+   | `VERDICT FAIL: 0x3B` | Guition AXS15231B 系板 | 引脚表与直连方案作废，停下重新核验 |
+   | `VERDICT PARTIAL` | 只扫到一个 | 记下缺哪个，查 RST 时序/ codec 供电 |
+   | `VERDICT FAIL: nothing` | 全无应答 | 查 feature、USB 供电、线是否数据线 |
+
+   监视开晚了没看到扫描行也没关系：每 10s 心跳行带
+   `i2c=0x18,0x55(PASS-ES3C35P-like)` 结论。屏幕黑是
+   预期的（ST77922 厂家 init 表未提取），以串口为准，
+   不要误判刷坏。想重扫：按 RESET 重启自动再扫；
+   或 UART0（UART 座 TXD/RXD/GND 接 USB-TTL，交叉
+   接、**5V 脚不接**，115200）发一行 `i2cscan`。
+   扫完把 `I2CSCAN done:` 整行填进表 A。
 
 ## 安全总则（先读，全程适用）
 

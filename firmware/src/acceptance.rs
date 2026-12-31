@@ -24,6 +24,24 @@
 //!
 //! ## 自动跑（上电即开始，不需要先发命令）
 //!
+//! - **I2C 扫描定身份**（验收第 0 项）：触摸初始化之前先
+//!   独占总线扫一遍——触摸 RST 脉冲（新板 GPIO48 低
+//!   20ms→高→等 300ms）→ I2C0（SDA/SCL 取 board 常量，
+//!   新板 38/39）遍历 0x08..=0x77 probe（IDF
+//!   `i2c_master_probe` 内部固定 100kHz）→ 打印应答地址
+//!   与 0x55/0x18/0x3B 判定结论 → 删总线再初始化触摸，
+//!   不与触摸驱动抢引脚/端口。结论进心跳行（`i2c=...`），
+//!   串口监视开晚了也能看到。菜单 `i2cscan` 可重扫
+//!   （先放掉触摸、扫完恢复）。判定口径见
+//!   docs/acceptance.md 第 0 项：0x55+0x18 = ES3C35P
+//!   同款成立；0x3B = Guition 系，引脚表作废。
+//!   注意构建必须带 `board-jc4832` feature 引脚才是
+//!   38/39/48，不带扫的是旧板 4/8、结论无意义——
+//!   扫描日志头会打印板名与引脚，核对后再信结论。
+//!   USB-Serial-JTAG 是副控制台（只输出），开机自动扫
+//!   就是为了一根 USB 线看日志定身份；菜单命令输入仍
+//!   走 UART0（GPIO43/44）。
+//!
 //! - 启动横幅：复位原因（esp_reset_reason）、唤醒原因、开机
 //!   计数、上次运行时长——IP5306 长时间供电是否断电，靠心跳
 //!   不中断 + 下次开机 boot_count/复位原因对照判定（验收第
@@ -91,6 +109,34 @@ const BL_CYCLE_STEP: Duration = Duration::from_secs(3);
 /// 上次运行时长落盘间隔：断电判定精度与 NVS 磨损的折中。
 const UPTIME_PERSIST_EVERY: Duration = Duration::from_secs(300);
 
+/// I2C 扫描结果（开机自动扫 + 菜单重扫共用）。
+struct ScanResult {
+    /// 应答地址（升序）。
+    found: Vec<u8>,
+    /// 判定结论短语（心跳/屏幕显示用）。
+    verdict: &'static str,
+}
+
+impl ScanResult {
+    fn summary(&self) -> String {
+        if self.found.is_empty() {
+            format!("none({})", self.verdict)
+        } else {
+            let addrs: Vec<String> = self.found.iter().map(|a| format!("{a:#04x}")).collect();
+            format!("{}({})", addrs.join(","), self.verdict)
+        }
+    }
+}
+
+/// 触摸槽位类型：真机持有 Touch（new_i2c_only 无引脚
+/// 借用，'static 可用），QEMU 无触摸用 unit 占位，让
+/// 命令处理签名两边同形。i2cscan 重扫时先把槽位置空
+/// 放掉总线，扫完再恢复，避免两条总线抢同一组引脚。
+#[cfg(feature = "qemu")]
+type TouchSlot = ();
+#[cfg(not(feature = "qemu"))]
+type TouchSlot = Option<crate::touch::Touch<'static>>;
+
 struct State {
     start: Instant,
     boot_count: u32,
@@ -106,6 +152,7 @@ struct State {
     last_tap: Option<(u16, u16)>,
     last_cmd: String,
     adc_last: Option<i32>,
+    i2c_scan: Option<ScanResult>,
 }
 
 impl State {
@@ -184,14 +231,24 @@ pub fn run() -> ! {
             None
         }
     };
+    // I2C 扫描定身份必须在触摸初始化之前独占总线跑：
+    // 触摸驱动建好总线后再扫会两条总线抢同一组引脚；
+    // 且身份不对时触摸初始化本身会失败，扫描不能依赖它。
     #[cfg(not(feature = "qemu"))]
-    let mut touch = match crate::touch::Touch::new_i2c_only() {
+    let boot_scan = Some(i2c_scan());
+    #[cfg(feature = "qemu")]
+    let boot_scan: Option<ScanResult> = None;
+
+    #[cfg(not(feature = "qemu"))]
+    let mut touch: TouchSlot = match crate::touch::Touch::new_i2c_only() {
         Ok(t) => Some(t),
         Err(e) => {
             log::error!("accept: touch I2C init failed: {e:?} (INT counting continues)");
             None
         }
     };
+    #[cfg(feature = "qemu")]
+    let mut touch: TouchSlot = ();
 
     let mut display = match crate::display::Display::new(crate::font::Fonts::load()) {
         Ok(d) => Some(d),
@@ -248,6 +305,7 @@ pub fn run() -> ! {
         last_tap: None,
         last_cmd: String::new(),
         adc_last: None,
+        i2c_scan: boot_scan,
     };
     log_status(&st, backlight.as_ref(), "ready");
     render(&mut display, &st, backlight.as_ref());
@@ -264,7 +322,14 @@ pub fn run() -> ! {
     loop {
         // --- 串口命令 ---
         while let Ok(line) = cmd_rx.try_recv() {
-            handle_command(line.trim(), &mut st, &mut display, &mut backlight, &adc);
+            handle_command(
+                line.trim(),
+                &mut st,
+                &mut display,
+                &mut backlight,
+                &adc,
+                &mut touch,
+            );
             // 心跳不因发命令而推迟：长时间不断电验证要的是
             // 固定周期证据链，命令频繁时也不能把心跳饿死。
             render(&mut display, &st, backlight.as_ref());
@@ -365,7 +430,7 @@ pub fn run() -> ! {
 
 fn log_status(st: &State, backlight: Option<&Bl>, tag: &str) {
     log::info!(
-        "accept {tag}: uptime_s={} boot_count={} reset={} mode={} bl={}% int_edges={} sim_taps={} adc_raw={}",
+        "accept {tag}: uptime_s={} boot_count={} reset={} mode={} bl={}% int_edges={} sim_taps={} adc_raw={} i2c={}",
         st.uptime_s(),
         st.boot_count,
         st.reset_name,
@@ -375,6 +440,10 @@ fn log_status(st: &State, backlight: Option<&Bl>, tag: &str) {
         st.sim_taps,
         st.adc_last
             .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into()),
+        st.i2c_scan
+            .as_ref()
+            .map(|s| s.summary())
             .unwrap_or_else(|| "-".into())
     );
 }
@@ -423,6 +492,7 @@ fn print_help() {
     log::info!("  hb <secs>            heartbeat interval (default 10)");
     log::info!("  adc on|off|<secs>    GPIO5 ADC raw print (default every 2s)");
     log::info!("  int                  INT edge count + level;  int reset = clear");
+    log::info!("  i2cscan              rescan I2C bus (identity: 0x55 touch + 0x18 ES8311)");
     log::info!("  bl <0-100>           backlight percent;  bl cycle / bl stop");
     log::info!("  state read|off       reading state (bl 5%, screen on) / screen+bl off");
     log::info!(
@@ -442,6 +512,7 @@ fn handle_command(
     display: &mut Option<crate::display::Display>,
     backlight: &mut Option<Bl>,
     _adc: &Option<Adc>,
+    touch: &mut TouchSlot,
 ) {
     if line.is_empty() {
         return;
@@ -497,6 +568,27 @@ fn handle_command(
                     st.sim_taps,
                     st.uptime_s()
                 );
+            }
+        }
+        "i2cscan" | "scan" => {
+            #[cfg(feature = "qemu")]
+            {
+                let _ = touch;
+                log::info!("accept i2cscan: QEMU stub, no I2C bus model - NOT identity evidence");
+            }
+            #[cfg(not(feature = "qemu"))]
+            {
+                // 先放掉触摸驱动的总线再扫，扫完恢复；
+                // 两条总线同引脚并存会互相打架（见模块头）。
+                *touch = None;
+                st.i2c_scan = Some(i2c_scan());
+                *touch = match crate::touch::Touch::new_i2c_only() {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        log::error!("accept: touch re-init after i2cscan failed: {e:?}");
+                        None
+                    }
+                };
             }
         }
         "bl" => match parts.next() {
@@ -773,12 +865,128 @@ fn render(display: &mut Option<crate::display::Display>, st: &State, backlight: 
             28,
         );
     }
+    if let Some(scan) = &st.i2c_scan {
+        line(
+            d,
+            &format!("I2C {}", scan.summary()),
+            16,
+            theme.accent565(),
+            28,
+        );
+    }
     line(d, "串口 help 看菜单", 16, theme.muted565(), 28);
     if !st.last_cmd.is_empty() {
         line(d, &format!("> {}", st.last_cmd), 16, theme.muted565(), 28);
     }
     if let Err(e) = d.flush_full_frame() {
         log::warn!("accept: flush failed: {e:?}");
+    }
+}
+
+/// 判定结论（纯逻辑，口径 docs/acceptance.md 第 0 项）。
+fn scan_verdict(found: &[u8]) -> &'static str {
+    let has = |a: u8| found.contains(&a);
+    if has(0x3B) {
+        "FAIL-Guition-0x3B"
+    } else if has(0x55) && has(0x18) {
+        "PASS-ES3C35P-like"
+    } else if has(0x55) {
+        "touch-ok-ES8311-missing"
+    } else if has(0x18) {
+        "ES8311-ok-touch-missing"
+    } else {
+        "FAIL-none-found"
+    }
+}
+
+/// I2C 扫描定身份。调用方保证此刻触摸驱动未持有总线
+/// （开机在触摸初始化之前、菜单重扫先放掉触摸）。
+/// RST 脉冲后建 I2C0 总线逐地址 probe，扫完删总线
+/// 把引脚/端口还回去。probe 速率 IDF 内部固定
+/// 100kHz（i2c_master_probe 实现），NACK 返回
+/// ESP_ERR_NOT_FOUND 是正常「无此器件」，不打错误日志。
+#[cfg(not(feature = "qemu"))]
+fn i2c_scan() -> ScanResult {
+    log::info!(
+        "I2CSCAN start: board={} SDA=GPIO{} SCL=GPIO{} RST=GPIO{} (expect SDA38/SCL39/RST48 with board-jc4832)",
+        board::BOARD_NAME,
+        board::TOUCH_SDA,
+        board::TOUCH_SCL,
+        board::TOUCH_RST
+    );
+    unsafe {
+        // 触摸 RST 脉冲：不脉冲时 ST77922 触摸可能不
+        // 应答（悬空时好时坏，touch 模块头）。旧板无
+        // 独立 RST 脚（-1）跳过。
+        if board::TOUCH_RST >= 0 {
+            let _ = sys::gpio_set_direction(board::TOUCH_RST, sys::gpio_mode_t_GPIO_MODE_OUTPUT);
+            let _ = sys::gpio_set_level(board::TOUCH_RST, 0);
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = sys::gpio_set_level(board::TOUCH_RST, 1);
+            std::thread::sleep(Duration::from_millis(300));
+            log::info!("I2CSCAN touch RST pulse done (low 20ms, wait 300ms)");
+        }
+
+        let mut bus_config: sys::i2c_master_bus_config_t = core::mem::zeroed();
+        bus_config.i2c_port = 0; // I2C0，显式钉端口不靠自动选
+        bus_config.sda_io_num = board::TOUCH_SDA;
+        bus_config.scl_io_num = board::TOUCH_SCL;
+        bus_config.__bindgen_anon_1.clk_source = sys::soc_periph_i2c_clk_src_t_I2C_CLK_SRC_DEFAULT;
+        bus_config.glitch_ignore_cnt = 7;
+        bus_config.flags.set_enable_internal_pullup(1);
+
+        let mut bus: sys::i2c_master_bus_handle_t = core::ptr::null_mut();
+        if let Err(e) = check(sys::i2c_new_master_bus(&bus_config, &mut bus)) {
+            log::error!("I2CSCAN FAIL: bus init failed: {e:?} (touch driver still holding bus?)");
+            return ScanResult {
+                found: Vec::new(),
+                verdict: "FAIL-bus-init",
+            };
+        }
+
+        let mut found = Vec::new();
+        let mut timeouts = 0u32;
+        for addr in 0x08u16..=0x77 {
+            // 50ms/地址：NACK 立即返回，总线卡死时
+            // 112 个地址最坏约 6s，不会无限挂。
+            match sys::i2c_master_probe(bus, addr, 50) {
+                sys::ESP_OK => {
+                    let tag = match addr {
+                        0x55 => " <- ST77922 touch (expected)",
+                        0x18 => " <- ES8311 codec (expected)",
+                        0x3B => " <- AXS15231B touch (Guition board!)",
+                        _ => "",
+                    };
+                    log::info!("I2CSCAN found {addr:#04x}{tag}");
+                    found.push(addr as u8);
+                }
+                sys::ESP_ERR_NOT_FOUND => {}
+                err => {
+                    timeouts += 1;
+                    log::warn!("I2CSCAN probe {addr:#04x} error {err} (timeout/bus stuck?)");
+                }
+            }
+        }
+        let _ = sys::i2c_del_master_bus(bus);
+
+        let verdict = scan_verdict(&found);
+        let result = ScanResult { found, verdict };
+        log::info!("I2CSCAN done: {} timeouts={timeouts}", result.summary());
+        match verdict {
+            "PASS-ES3C35P-like" => log::info!(
+                "I2CSCAN VERDICT PASS: 0x55+0x18 present, ES3C35P-like board identity confirmed"
+            ),
+            "FAIL-Guition-0x3B" => log::error!(
+                "I2CSCAN VERDICT FAIL: 0x3B present, Guition AXS15231B board - pin table and direct-battery plan VOID, stop and re-verify"
+            ),
+            "FAIL-none-found" => log::error!(
+                "I2CSCAN VERDICT FAIL: nothing answered - check board-jc4832 feature built, USB power, pull-ups"
+            ),
+            _ => log::warn!(
+                "I2CSCAN VERDICT PARTIAL: {verdict} - one expected device missing, check RST timing / codec power"
+            ),
+        }
+        result
     }
 }
 
