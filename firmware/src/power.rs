@@ -120,7 +120,53 @@ pub fn configure_pm() -> Result<()> {
     unsafe {
         check(sys::esp_pm_configure(
             &config as *const _ as *const core::ffi::c_void,
-        ))
+        ))?;
+        // 渲染加速锁：DFS 下无 lock 时 CPU 停在 min 80MHz，
+        // 整屏渲染+flush 全程半速（2026-12-31 真机点按延迟
+        // 几百毫秒主因之一）。锁在 configure 时建好，
+        // CpuBoost 只 acquire/release。
+        let mut handle: sys::esp_pm_lock_handle_t = core::ptr::null_mut();
+        if sys::esp_pm_lock_create(
+            sys::esp_pm_lock_type_t_ESP_PM_CPU_FREQ_MAX,
+            0,
+            c"render".as_ptr(),
+            &mut handle,
+        ) == sys::ESP_OK
+        {
+            CPU_LOCK.store(handle as usize, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            log::warn!("power: CPU freq lock create failed, render stays at DFS min");
+        }
+    }
+    Ok(())
+}
+
+static CPU_LOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// RAII：持有期间 CPU 钉在 max 160MHz（渲染/flush 用），
+/// drop 释放回 DFS。锁没建成（QEMU/PM 关）时为空操作。
+pub struct CpuBoost;
+
+impl CpuBoost {
+    pub fn acquire() -> Self {
+        let handle = CPU_LOCK.load(core::sync::atomic::Ordering::Relaxed);
+        if handle != 0 {
+            unsafe {
+                let _ = sys::esp_pm_lock_acquire(handle as sys::esp_pm_lock_handle_t);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for CpuBoost {
+    fn drop(&mut self) {
+        let handle = CPU_LOCK.load(core::sync::atomic::Ordering::Relaxed);
+        if handle != 0 {
+            unsafe {
+                let _ = sys::esp_pm_lock_release(handle as sys::esp_pm_lock_handle_t);
+            }
+        }
     }
 }
 

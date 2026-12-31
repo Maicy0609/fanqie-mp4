@@ -528,13 +528,8 @@ fn reader_main() {
             let edge = t.int_edge_pending();
             match t.poll() {
                 Ok(Some(point)) => {
-                    log::info!(
-                        "touch x={} y={} strength={} (int_edges={}) screen={screen:?}",
-                        point.x,
-                        point.y,
-                        point.strength,
-                        t.int_edge_count()
-                    );
+                    let tap_start = Instant::now();
+                    let tap_screen = screen;
                     idle.note_activity(now_secs);
                     match screen {
                         Screen::Lock => {
@@ -896,6 +891,12 @@ fn reader_main() {
                             last_redraw = Instant::now();
                         }
                     }
+                    log::info!(
+                        "touch x={} y={} screen={tap_screen:?} handled+rendered in {}ms",
+                        point.x,
+                        point.y,
+                        tap_start.elapsed().as_millis()
+                    );
                     // 等手指抬起再处理下一次，避免一次按压连翻多页。
                     // TODO: 正式版做手势识别（点按/滑动）替代这里的阻塞等待。
                     // QEMU 注入是离散点按队列、没有「按住」状态：渲染
@@ -903,7 +904,7 @@ fn reader_main() {
                     // （PIN 输入丢位实测），故 qemu 下跳过、逐个处理。
                     #[cfg(not(feature = "qemu"))]
                     while matches!(t.poll(), Ok(Some(_))) {
-                        std::thread::sleep(Duration::from_millis(30));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
                 Ok(None) => {
@@ -1036,7 +1037,15 @@ fn reader_main() {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(20));
+        // INT 驱动早醒：20ms 节拍切 5ms 片，INT 边沿到达
+        // 立刻进下一圈读触摸（按下响应不再等满节拍）；
+        // 无边沿时节拍不变，轮询兜底照常。
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(5));
+            if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
+                break;
+            }
+        }
     }
 }
 
@@ -1354,6 +1363,9 @@ fn render_screen(
     let Some(display) = display.as_mut() else {
         return;
     };
+    // 渲染+flush 期间钉 CPU 160MHz（DFS 无 lock 时停在
+    // 80MHz，整屏渲染半速是点按延迟主因之一）。
+    let _boost = power::CpuBoost::acquire();
     // 主题真相源在 settings：每次渲染前同步，设置页切换
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);

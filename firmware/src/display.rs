@@ -295,11 +295,61 @@ impl FrameBuffer {
     /// 圆角填充（Material You 大圆角；覆盖率/抗锯齿与 sim
     /// 共用 reader_core::shape，几何不变、只切角）。
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u16) {
-        for yy in 0..h {
-            for xx in 0..w {
-                let a = reader_core::shape::rounded_fill_alpha(xx, yy, w, h, radius);
-                if a > 0 {
-                    self.blend_pixel(x + xx, y + yy, color, a);
+        // 快路径（像素结果与逐像素 alpha 严格等价，shape
+        // 公式可证）：十字区（中带整宽 + 上下带中列）alpha
+        // 恒 255，走 fill_rect 行填充；只有四角 r×r 方块
+        // 逐像素算覆盖率。逐像素 blend 全域是真机点按延迟
+        // 主因之一（140px 磁贴×4 + 描边再扫一遍）。
+        let r = radius.clamp(0, w.min(h) / 2);
+        if x < 0 || y < 0 {
+            for yy in 0..h {
+                for xx in 0..w {
+                    let a = reader_core::shape::rounded_fill_alpha(xx, yy, w, h, radius);
+                    if a > 0 {
+                        self.blend_pixel(x + xx, y + yy, color, a);
+                    }
+                }
+            }
+            return;
+        }
+        if r <= 0 {
+            if w > 0 && h > 0 {
+                self.fill_rect(x.max(0) as u16, y.max(0) as u16, w as u16, h as u16, color);
+            }
+            return;
+        }
+        let (xu, yu) = (x.max(0) as u16, y.max(0) as u16);
+        // 中带整宽。
+        self.fill_rect(
+            xu,
+            (y + r).max(0) as u16,
+            w as u16,
+            (h - 2 * r) as u16,
+            color,
+        );
+        // 上下带中列。
+        self.fill_rect(
+            (x + r).max(0) as u16,
+            yu,
+            (w - 2 * r) as u16,
+            r as u16,
+            color,
+        );
+        self.fill_rect(
+            (x + r).max(0) as u16,
+            (y + h - r).max(0) as u16,
+            (w - 2 * r) as u16,
+            r as u16,
+            color,
+        );
+        // 四角逐像素 AA。
+        for &(cx, cy) in &[(0, 0), (w - r, 0), (0, h - r), (w - r, h - r)] {
+            for yy in cy..cy + r {
+                for xx in cx..cx + r {
+                    let a = reader_core::shape::rounded_fill_alpha(xx, yy, w, h, radius);
+                    if a > 0 {
+                        self.blend_pixel(x + xx, y + yy, color, a);
+                    }
                 }
             }
         }
@@ -307,11 +357,59 @@ impl FrameBuffer {
 
     /// 圆角 1px 描边（贴圆角边界内侧，抗锯齿同上）。
     pub fn stroke_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u16) {
-        for yy in 0..h {
-            for xx in 0..w {
-                let a = reader_core::shape::rounded_stroke_alpha(xx, yy, w, h, radius);
-                if a > 0 {
-                    self.blend_pixel(x + xx, y + yy, color, a);
+        // 快路径（等价）：描边 alpha 非零只在边界 1px 带——
+        // 中带只有左右各 1 列、上下带只有首末行中列，其余
+        // 只有四角 r×r 逐像素。原来全域逐像素扫 alpha，
+        // 99% 是 0 也照算。
+        let r = radius.clamp(0, w.min(h) / 2);
+        if r <= 0 || w <= 0 || h <= 0 || x < 0 || y < 0 {
+            for yy in 0..h {
+                for xx in 0..w {
+                    let a = reader_core::shape::rounded_stroke_alpha(xx, yy, w, h, radius);
+                    if a > 0 {
+                        self.blend_pixel(x + xx, y + yy, color, a);
+                    }
+                }
+            }
+            return;
+        }
+        // 中带左右列（alpha 恒 255，shape 公式可证）。
+        self.fill_rect(
+            x.max(0) as u16,
+            (y + r).max(0) as u16,
+            1,
+            (h - 2 * r) as u16,
+            color,
+        );
+        self.fill_rect(
+            (x + w - 1).max(0) as u16,
+            (y + r).max(0) as u16,
+            1,
+            (h - 2 * r) as u16,
+            color,
+        );
+        // 首末行中列。
+        self.fill_rect(
+            (x + r).max(0) as u16,
+            y.max(0) as u16,
+            (w - 2 * r) as u16,
+            1,
+            color,
+        );
+        self.fill_rect(
+            (x + r).max(0) as u16,
+            (y + h - 1).max(0) as u16,
+            (w - 2 * r) as u16,
+            1,
+            color,
+        );
+        for &(cx, cy) in &[(0, 0), (w - r, 0), (0, h - r), (w - r, h - r)] {
+            for yy in cy..cy + r {
+                for xx in cx..cx + r {
+                    let a = reader_core::shape::rounded_stroke_alpha(xx, yy, w, h, radius);
+                    if a > 0 {
+                        self.blend_pixel(x + xx, y + yy, color, a);
+                    }
                 }
             }
         }
@@ -332,6 +430,22 @@ impl FrameBuffer {
             let row = yy as usize * width;
             fb[row + x0..row + x1].fill(rgb565);
         }
+    }
+}
+
+/// RGB565 小端→大端原地 swap：u32 双像素并行字节交换，
+/// 替代逐像素 iterator map（整帧 153600 像素）。
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+fn swap_bytes_in_place(buf: &mut [u16]) {
+    let mut chunks = buf.chunks_exact_mut(2);
+    for pair in &mut chunks {
+        let v = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
+        let swapped = ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF);
+        pair[0] = swapped as u16;
+        pair[1] = (swapped >> 16) as u16;
+    }
+    for px in chunks.into_remainder() {
+        *px = px.swap_bytes();
     }
 }
 
@@ -843,12 +957,10 @@ impl Display {
         while y < height as usize {
             let rows = strip.min(height as usize - y);
             self.scratch.clear();
-            self.scratch.reserve(w * rows);
-            self.scratch.extend(
-                self.framebuffer.as_slice()[y * w..(y + rows) * w]
-                    .iter()
-                    .map(|px| px.swap_bytes()),
-            );
+            self.scratch.resize(w * rows, 0);
+            self.scratch
+                .copy_from_slice(&self.framebuffer.as_slice()[y * w..(y + rows) * w]);
+            swap_bytes_in_place(&mut self.scratch);
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
@@ -875,16 +987,14 @@ impl Display {
         while y < rect.y_end() {
             let rows = (rect.y_end() - y).min(STRIP_ROWS) as usize;
             self.scratch.clear();
-            self.scratch.reserve(rect_w * rows);
+            self.scratch.resize(rect_w * rows, 0);
             for row in 0..rows {
                 let start = (y as usize + row) * w + rect.x as usize;
                 // 同 flush_strips：推送边界 swap 成大端。
-                self.scratch.extend(
-                    self.framebuffer.as_slice()[start..start + rect_w]
-                        .iter()
-                        .map(|px| px.swap_bytes()),
-                );
+                self.scratch[row * rect_w..(row + 1) * rect_w]
+                    .copy_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
             }
+            swap_bytes_in_place(&mut self.scratch);
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
                     self.panel,

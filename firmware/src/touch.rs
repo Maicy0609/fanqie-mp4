@@ -243,7 +243,7 @@ impl<'d> Touch<'d> {
                     log::warn!("touch: INT re-enable failed: {e:?}");
                 }
             }
-            log::info!(
+            log::debug!(
                 "touch: INT edge count={now} level={}",
                 if self.int_is_high() { "high" } else { "low" }
             );
