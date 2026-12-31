@@ -1,14 +1,16 @@
-//! 字库接入：TF 卡完整三档为主、Flash 内置 16px 最小字库兜底
-//! （docs/font-subset.md「TF 卡为主、Flash 兜底」）。
+//! 字库接入：Flash 内置完整三档 4bpp 为主、TF 卡同档可覆盖
+//! （2027-01-01 真机反馈：无 TF 时旧 16px/1bpp 兜底放大到
+//! 20~36px 双线性必糊，故三档 4bpp 全内置，约 4.92MB，
+//! app 分区 8MB 装得下；TF 仍可放更新字库覆盖同档）。
 //!
 //! - TF：`/sdcard/font/font{16,20,24}.bin`（4bpp 灰度，GB2312
 //!   一级+二级+标点+ASCII+全角，共 7552 字），开机时整文件读入
 //!   PSRAM（`CONFIG_SPIRAM_USE_MALLOC` + 16KB 阈值，大块分配走
 //!   PSRAM），解析 + CRC 校验通过才用；文件缺失/损坏只打日志，
 //!   降级到兜底字库，不阻塞开机（无卡也要能看界面）。
-//! - 兜底：`firmware/assets/font16-1bpp.bin`（同字集 16px/1bpp，
-//!   约 325KB）`include_bytes!` 进 app 分区。无 TF 时界面文字
-//!   全部靠它，缺字画 □ 并计数（`missing`），不静默吞字。
+//! - 内置：`assets/font/font{16,20,24}.bin`（同字集 4bpp 灰度）
+//!   `include_bytes!` 进 app 分区。无 TF 时界面与阅读三档全是
+//!   真灰度字形，缺字画 □ 并计数（`missing`），不静默吞字。
 //! - 字形数据由 `sim/tools/font_subset.py` 从 Noto Sans CJK SC
 //!   （SIL OFL 1.1）栅格化，许可证文本在 `assets/font/` 与
 //!   `firmware/assets/` 的 `LICENSE-OFL.txt`，随字库一起分发。
@@ -24,9 +26,13 @@ use reader_core::{BitmapFont, MissingGlyphCounter};
 
 use crate::display::FrameBuffer;
 
-/// 内置兜底字库（16px/1bpp/7552 字）。编译期嵌入，解析失败是
+/// 内置三档字库（4bpp/7552 字）。编译期嵌入，解析失败是
 /// 构建期资产错误，开机日志会报（见 `Fonts::load`）。
-static FALLBACK_FONT16: &[u8] = include_bytes!("../assets/font16-1bpp.bin");
+static BUILTIN_FONTS: &[(u8, &[u8])] = &[
+    (16, include_bytes!("../../assets/font/font16.bin")),
+    (20, include_bytes!("../../assets/font/font20.bin")),
+    (24, include_bytes!("../../assets/font/font24.bin")),
+];
 
 /// TF 字库目录：把仓库 `assets/font/` 拷到卡上 `font/` 即可。
 const TF_FONT_DIR: &str = "/sdcard/font";
@@ -37,8 +43,8 @@ pub struct Fonts {
     /// BitmapFont 只解析一次缓存——此前 pick() 每次测宽/画字都
     /// 重跑 parse 的 7552 条索引有序校验，一帧几十次纯浪费。
     tf_tiers: Vec<(u8, BitmapFont<'static>)>,
-    /// 内置兜底字库解析缓存（同理只解析一次）。
-    fallback: BitmapFont<'static>,
+    /// 内置三档解析缓存（同理只解析一次），按 px 升序。
+    builtin: Vec<(u8, BitmapFont<'static>)>,
     /// 缺字计数（画 □ 的次数），日志/设置页上报用。
     pub missing: MissingGlyphCounter,
 }
@@ -47,18 +53,24 @@ impl Fonts {
     /// 加载字库：先验兜底，再逐档尝试 TF。TF 未挂载时读文件
     /// 自然失败，统一降级兜底，不需要调用方传挂载状态。
     pub fn load() -> Self {
-        match BitmapFont::parse(FALLBACK_FONT16) {
-            Ok(font) => log::info!(
-                "font: built-in fallback {}px/{}bpp, {} glyphs ({} bytes)",
-                font.px(),
-                font.bpp(),
-                font.glyph_count(),
-                FALLBACK_FONT16.len()
-            ),
-            Err(e) => log::error!("font: built-in fallback blob invalid: {e:?}"),
+        let mut builtin = Vec::new();
+        for &(px, blob) in BUILTIN_FONTS {
+            match BitmapFont::parse(blob) {
+                Ok(font) if font.px() == px => {
+                    log::info!(
+                        "font: built-in {}px/{}bpp, {} glyphs ({} bytes)",
+                        font.px(),
+                        font.bpp(),
+                        font.glyph_count(),
+                        blob.len()
+                    );
+                    builtin.push((px, font));
+                }
+                Ok(font) => log::error!("font: built-in {px}px blob px mismatch ({})", font.px()),
+                Err(e) => log::error!("font: built-in {px}px blob invalid: {e:?}"),
+            }
         }
-        let fallback =
-            BitmapFont::parse(FALLBACK_FONT16).expect("built-in fallback font validated at load");
+        assert!(!builtin.is_empty(), "built-in font blobs validated at load");
         let mut tf_tiers = Vec::new();
         for px in [16u8, 20, 24] {
             let path = format!("{TF_FONT_DIR}/font{px}.bin");
@@ -89,12 +101,12 @@ impl Fonts {
                     ),
                     Err(e) => log::warn!("font: TF {path} parse failed: {e:?}, ignoring"),
                 },
-                Err(e) => log::info!("font: TF {path} not loaded ({e}), using fallback"),
+                Err(e) => log::info!("font: TF {path} not loaded ({e}), using built-in"),
             }
         }
         Self {
             tf_tiers,
-            fallback,
+            builtin,
             missing: MissingGlyphCounter::new(),
         }
     }
@@ -104,23 +116,30 @@ impl Fonts {
         self.tf_tiers.len()
     }
 
-    /// 某档 TF 字库是否已成功加载（解析+CRC 通过）。
-    /// 阅读字号降级判定用：20/24 档无此档字库即回退
-    /// 16px 显示（见模块头）。
+    /// 某档字库是否可用（内置三档恒可用，TF 同档覆盖）。
+    /// 阅读字号降级判定用：三档内置后 20/24 不再降级；
+    /// 保留原名避免调用方大改，语义为「该档有真字形」。
     pub fn has_tf_tier(&self, px: u16) -> bool {
         self.tf_tiers
             .iter()
+            .chain(self.builtin.iter())
             .any(|(tier_px, _)| u16::from(*tier_px) == px)
     }
 
-    /// 选档：不小于请求字号的最小 TF 档；没有则最大 TF 档；
-    /// TF 全无则内置 16px 兜底。
+    /// 选档：TF 同档优先覆盖；否则内置档。取不小于请求字号的
+    /// 最小档（缩小采样比放大锐），请求超过 24 时用 24 档放大
+    /// ——源已是 4bpp 灰度，36px 图标字不再是 1bpp 糊放大。
     fn pick(&self, px: u8) -> BitmapFont<'static> {
+        let tier_px = [16u8, 20, 24]
+            .into_iter()
+            .find(|&tier| tier >= px)
+            .unwrap_or(24);
         self.tf_tiers
             .iter()
-            .find(|(tier_px, _)| *tier_px >= px)
-            .or_else(|| self.tf_tiers.last())
-            .map_or(self.fallback, |(_, font)| *font)
+            .chain(self.builtin.iter())
+            .find(|(tier, _)| *tier == tier_px)
+            .map(|(_, font)| *font)
+            .unwrap_or_else(|| self.builtin.last().expect("builtin non-empty").1)
     }
 
     /// 文本在请求字号下的像素宽（缺字按 □ 宽计，与绘制一致）。
@@ -153,7 +172,8 @@ impl Fonts {
         // （16px 整页约 40 万次）。
         let identity = px == font.px();
         let mut row = [0u8; 64];
-        let mut pen = x as f32;
+        // pen 取整：小数 pen 截断会让相邻字落点抖动、笔画粗细不均。
+        let mut pen = x;
         for ch in text.chars() {
             // advance+resolve 合并一次二分（空白不计数、只测宽，
             // 与原行为一致）。
@@ -162,7 +182,7 @@ impl Fonts {
             } else {
                 font.resolve_with_advance(ch, &mut missing)
             };
-            let advance = advance_units as f32 * scale;
+            let advance = (advance_units as f32 * scale).round() as i32;
             if !ch.is_whitespace() {
                 match glyph {
                     Some(glyph) if identity => {
@@ -173,7 +193,7 @@ impl Fonts {
                                 let alpha = glyph.alpha(row[usize::from(dx)]);
                                 if alpha > 0 {
                                     fb.blend_pixel(
-                                        pen as i32 + i32::from(dx),
+                                        pen + i32::from(dx),
                                         top + i32::from(dy),
                                         color,
                                         alpha,
@@ -193,7 +213,7 @@ impl Fonts {
                                 let level = bilinear(&glyph, sx, sy) / max_level;
                                 if level > 0.0 {
                                     fb.blend_pixel(
-                                        pen as i32 + dx,
+                                        pen + dx,
                                         top as i32 + dy,
                                         color,
                                         (level.clamp(0.0, 1.0) * 255.0) as u16,
@@ -205,16 +225,16 @@ impl Fonts {
                     None => {
                         // 连 □ 都没有（兜底字库损坏时）：画空心框，
                         // 绝不静默留白。
-                        let w = (advance as i32 - 2).max(2);
+                        let w = (advance - 2).max(2);
                         let h = (i32::from(px) - 2).max(2);
-                        fb.stroke_rect(pen as i32 + 1, baseline_y - h, w, h + 1, color);
+                        fb.stroke_rect(pen + 1, baseline_y - h, w, h + 1, color);
                     }
                 }
             }
             pen += advance;
         }
         self.missing.missing_count += missing.missing_count;
-        pen.round() as i32
+        pen
     }
 }
 
