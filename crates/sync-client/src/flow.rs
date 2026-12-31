@@ -84,14 +84,14 @@ pub const MAX_CHAPTERS_PER_UPDATE: usize = 100;
 /// 同步状态横幅区域（大横幅一眼可见状态，docs/ui.md 口径：
 /// 关键状态放大、不堆小字）。
 pub fn sync_status_banner_rect() -> Rect {
-    Rect::new(8, 34, 304, 80)
+    Rect::new(12, 44, 296, 88)
 }
 
 /// 同步屏纵向大按钮：第 `index` 个（0 开始同步、1 服务器
 /// 地址、2 同步 Token、3 返回），高 40px、间距 8px，
 /// 与 Wi-Fi 连接状态屏同一几何口径。
 pub fn sync_button_rect(index: usize) -> Rect {
-    Rect::new(8, 126 + index as u16 * 48, 304, 40)
+    Rect::new(12, 140 + index as u16 * 60, 296, 48)
 }
 
 /// 返回按钮（第 3 个）区域，命中判定用。

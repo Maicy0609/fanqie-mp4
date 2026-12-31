@@ -1505,7 +1505,32 @@ impl Display {
                 sub_color,
             );
         }
-        self.draw_centered("点按方块打开应用", 416, 13, self.theme.muted565());
+        self.draw_button(crate::ui::home_power_rect(), "电源 · 休眠 / 关机", false);
+    }
+
+    /// 电源菜单：熄屏休眠 / 关机 / 返回。板子无电源键，
+    /// USB 供电拔线即断电，屏上明示。
+    pub fn render_power(&mut self) {
+        self.redraw_gate.invalidate();
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("电源");
+        self.draw_centered("休眠还是关机？", 104, 24, self.theme.ink565());
+        self.draw_centered(
+            "熄屏休眠：关背光断 Wi-Fi，点屏幕唤醒",
+            140,
+            14,
+            self.theme.muted565(),
+        );
+        self.draw_centered(
+            "关机：深睡，按 RESET 或拔插 USB 开机",
+            164,
+            14,
+            self.theme.muted565(),
+        );
+        for (index, label) in ["熄屏休眠", "关机", "返回主屏"].iter().enumerate() {
+            self.draw_button(crate::ui::power_button_rect(index), label, index == 0);
+        }
+        self.draw_centered("USB 供电时拔线即断电", 448, 13, self.theme.muted565());
     }
 
     /// 占位应用页：「敬请期待」大字 + 返回主屏大按钮
@@ -1614,17 +1639,17 @@ impl Display {
                 &mut self.framebuffer,
                 row.title(),
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 18,
-                15,
+                i32::from(y) + 20,
+                16,
                 self.theme.ink565(),
             );
-            let value = self.truncate(&value, 12, text_max_w);
+            let value = self.truncate(&value, 13, text_max_w);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &value,
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 34,
-                12,
+                i32::from(y) + 38,
+                13,
                 self.theme.muted565(),
             );
         }
@@ -1693,8 +1718,8 @@ impl Display {
             &mut self.framebuffer,
             "阅读字号",
             i32::from(x) + 14,
-            i32::from(y) + 18,
-            15,
+            i32::from(y) + 20,
+            16,
             self.theme.ink565(),
         );
         let status = if font_degraded {
@@ -1708,7 +1733,7 @@ impl Display {
             &mut self.framebuffer,
             status,
             i32::from(x) + 14,
-            i32::from(y) + 34,
+            i32::from(y) + 38,
             11,
             if font_degraded {
                 self.theme.accent565()
@@ -1753,8 +1778,8 @@ impl Display {
                 &mut self.framebuffer,
                 &label,
                 i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-                i32::from(rect.y) + 26,
-                15,
+                i32::from(rect.y) + 29,
+                16,
                 fg,
             );
         }
@@ -2025,7 +2050,7 @@ impl Display {
         } else {
             i32::from(box_rect.w) - 28
         };
-        let baseline = i32::from(box_rect.y) + 29;
+        let baseline = i32::from(box_rect.y) + 34;
         if input.is_empty() {
             self.fonts.draw_text(
                 &mut self.framebuffer,
@@ -2317,10 +2342,10 @@ impl Display {
             None => format!("共 {} 本 · 第 {}/{} 页", books.len(), page + 1, pages),
         };
         let hint = self.truncate(&hint, 13, 288);
-        self.draw_centered(&hint, 86, 13, self.theme.muted565());
+        self.draw_centered(&hint, 162, 14, self.theme.muted565());
         if books.is_empty() {
-            self.draw_centered("书架是空的", 220, 20, self.theme.ink565());
-            self.draw_centered("点「搜索」找书加入书架", 254, 14, self.theme.muted565());
+            self.draw_centered("书架是空的", 252, 22, self.theme.ink565());
+            self.draw_centered("点「搜索」找书加入书架", 288, 15, self.theme.muted565());
         }
         for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
             let Some(book) = books.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
@@ -2346,13 +2371,13 @@ impl Display {
             // 缺书名回退标注过的 book_id（账号书架补齐前/
             // 补齐失败时仍能认出是哪本，不画空白行）。
             let title = book.display_title();
-            let title = self.truncate(&title, 16, i32::from(row.w) - 28);
+            let title = self.truncate(&title, 18, i32::from(row.w) - 32);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &title,
                 i32::from(row.x) + 14,
-                i32::from(row.y) + 22,
-                16,
+                i32::from(row.y) + 26,
+                18,
                 self.theme.ink565(),
             );
             let remote = book
@@ -2365,13 +2390,13 @@ impl Display {
                 book.local_latest_chapter,
                 remote
             );
-            let detail = self.truncate(&detail, 13, i32::from(row.w) - 28);
+            let detail = self.truncate(&detail, 14, i32::from(row.w) - 32);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &detail,
                 i32::from(row.x) + 14,
-                i32::from(row.y) + 38,
-                13,
+                i32::from(row.y) + 47,
+                14,
                 self.theme.muted565(),
             );
         }
@@ -2472,8 +2497,8 @@ impl Display {
                         &mut self.framebuffer,
                         &title,
                         i32::from(rect.x) + 14,
-                        i32::from(rect.y) + 27,
-                        16,
+                        i32::from(rect.y) + 31,
+                        17,
                         self.theme.ink565(),
                     );
                     if current {
@@ -2482,7 +2507,7 @@ impl Display {
                         let tag_x = i32::from(rect.right()) - 10 - tag_w;
                         self.framebuffer.fill_rounded_rect(
                             tag_x,
-                            i32::from(rect.y) + 11,
+                            i32::from(rect.y) + 14,
                             tag_w,
                             18,
                             reader_core::theme::radius::CHIP,
@@ -2492,7 +2517,7 @@ impl Display {
                             &mut self.framebuffer,
                             tag,
                             tag_x + 8,
-                            i32::from(rect.y) + 24,
+                            i32::from(rect.y) + 27,
                             12,
                             self.theme.on_accent565(),
                         );
@@ -2519,7 +2544,7 @@ impl Display {
                     reader_core::theme::radius::CARD,
                     self.theme.border565(),
                 );
-                let baseline = i32::from(input.y) + 27;
+                let baseline = i32::from(input.y) + 31;
                 let mut pen = self.fonts.draw_text(
                     &mut self.framebuffer,
                     "跳到第 ",
@@ -2579,8 +2604,8 @@ impl Display {
                 } else {
                     self.theme.muted565()
                 };
-                self.draw_centered(&hint, 92, 13, hint_color);
-                let layout = reader_core::layout_keypad(crate::ui::directory_keypad_area(), 6);
+                self.draw_centered(&hint, 108, 14, hint_color);
+                let layout = reader_core::layout_keypad(crate::ui::directory_keypad_area(), 8);
                 for key_rect in layout.iter() {
                     let (label, primary) = match key_rect.key {
                         reader_core::Key::Digit(d) => (d.to_string(), false),
@@ -2664,7 +2689,7 @@ impl Display {
             ),
         };
         let hint = self.truncate(&hint, 13, 288);
-        self.draw_centered(&hint, 86, 13, self.theme.muted565());
+        self.draw_centered(&hint, 112, 14, self.theme.muted565());
         if hits.is_empty() {
             self.draw_centered("没有找到小说", 220, 20, self.theme.ink565());
             self.draw_centered(
@@ -2701,13 +2726,13 @@ impl Display {
                 self.theme.border565(),
             );
             let title = hit.display_title();
-            let title = self.truncate(&title, 16, i32::from(row.w) - 28);
+            let title = self.truncate(&title, 18, i32::from(row.w) - 32);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &title,
                 i32::from(row.x) + 14,
-                i32::from(row.y) + 22,
-                16,
+                i32::from(row.y) + 26,
+                18,
                 self.theme.ink565(),
             );
             let words = hit
@@ -2725,13 +2750,13 @@ impl Display {
                 chapters,
                 if in_shelf { " · 已在书架" } else { "" }
             );
-            let detail = self.truncate(&detail, 13, i32::from(row.w) - 28);
+            let detail = self.truncate(&detail, 14, i32::from(row.w) - 32);
             self.fonts.draw_text(
                 &mut self.framebuffer,
                 &detail,
                 i32::from(row.x) + 14,
-                i32::from(row.y) + 38,
-                13,
+                i32::from(row.y) + 47,
+                14,
                 self.theme.muted565(),
             );
         }
@@ -2998,7 +3023,7 @@ impl Display {
             reader_core::theme::radius::CARD,
             self.theme.border565(),
         );
-        let baseline = i32::from(box_rect.y) + 29;
+        let baseline = i32::from(box_rect.y) + 34;
         if input.is_empty() && ime.is_empty() {
             self.fonts.draw_text(
                 &mut self.framebuffer,
@@ -3069,7 +3094,7 @@ impl Display {
         if ime.is_empty() {
             let hint = error.unwrap_or("打拼音点字上屏 · 英文点右上「英文上屏」");
             let hint = self.truncate(hint, 14, i32::from(bar.w) - 24);
-            self.draw_centered(&hint, i32::from(bar.y) + 25, 14, self.theme.muted565());
+            self.draw_centered(&hint, i32::from(bar.y) + 29, 14, self.theme.muted565());
         } else {
             for (index, label) in ["上页", "下页"].iter().enumerate() {
                 let rect = crate::ui::search_candidate_page_rect(index);
@@ -3105,7 +3130,7 @@ impl Display {
                     &mut self.framebuffer,
                     label,
                     i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-                    i32::from(rect.y) + 25,
+                    i32::from(rect.y) + 29,
                     15,
                     color,
                 );
@@ -3113,7 +3138,7 @@ impl Display {
             if ime.candidates().is_empty() {
                 self.draw_centered(
                     "无候选，退格修改拼音",
-                    i32::from(bar.y) + 25,
+                    i32::from(bar.y) + 29,
                     14,
                     self.theme.accent565(),
                 );
@@ -3142,7 +3167,7 @@ impl Display {
                     &mut self.framebuffer,
                     &s,
                     i32::from(rect.x) + (i32::from(rect.w) - tw) / 2,
-                    i32::from(rect.y) + 29,
+                    i32::from(rect.y) + 32,
                     24,
                     self.theme.ink565(),
                 );
@@ -3246,8 +3271,14 @@ impl Display {
     }
 
     fn draw_top_bar(&mut self, title: &str) {
-        self.fonts
-            .draw_text(&mut self.framebuffer, title, 8, 20, 13, self.theme.ink565());
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            title,
+            14,
+            24,
+            15,
+            self.theme.ink565(),
+        );
         // 电量是估计值（无电量计，reader-core battery）：
         // 标注「估」不冒充实测；未校准显示占位；低电
         // （<=20%）accent 色提醒充电。
@@ -3258,17 +3289,17 @@ impl Display {
             Some(p) => (format!("电量估 {p}%"), self.theme.muted565()),
             None => ("电量 --%".to_string(), self.theme.muted565()),
         };
-        let w = self.fonts.text_width(&status, 12);
+        let w = self.fonts.text_width(&status, 13);
         self.fonts.draw_text(
             &mut self.framebuffer,
             &status,
-            i32::from(board::LCD_WIDTH) - 8 - w,
-            20,
-            12,
+            i32::from(board::LCD_WIDTH) - 14 - w,
+            24,
+            13,
             color,
         );
         self.framebuffer
-            .fill_rect(0, 29, board::LCD_WIDTH, 1, self.theme.border565());
+            .fill_rect(0, 35, board::LCD_WIDTH, 1, self.theme.border565());
     }
 
     fn draw_centered(&mut self, text: &str, baseline: i32, px: u8, color: u16) {
@@ -3311,12 +3342,12 @@ impl Display {
         );
         // 标签放不下就降字号（96px 三键里的六字标签
         // 16px 正好满宽会贴边裁字），不许溢出键外。
-        let px = if self.fonts.text_width(label, 16) <= i32::from(rect.w) - 8 {
-            16
-        } else if self.fonts.text_width(label, 14) <= i32::from(rect.w) - 8 {
-            14
+        let px = if self.fonts.text_width(label, 17) <= i32::from(rect.w) - 10 {
+            17
+        } else if self.fonts.text_width(label, 15) <= i32::from(rect.w) - 10 {
+            15
         } else {
-            12
+            13
         };
         let tw = self.fonts.text_width(label, px);
         self.fonts.draw_text(

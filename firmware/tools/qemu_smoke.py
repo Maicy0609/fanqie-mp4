@@ -84,8 +84,8 @@ screendump(os.path.join(SHOT_DIR, "qemu-shot1-home.ppm"))
 # 主屏点「电子书」格中心 (84,166)（140×140 磁贴）-> 书架
 ser.sendall(b"t 84 166\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot2-shelf.ppm"))
-# 点书架第一行 (160,150)（mock 山外山）-> 阅读页第 1 章第 1 页
-ser.sendall(b"t 160 150\n"); drain(3)
+# 点书架第一行 (160,198)（mock 山外山）-> 阅读页第 1 章第 1 页
+ser.sendall(b"t 160 198\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot3-reading.ppm"))
 # n 翻页 -> 本章第 2 页；再 n 章末翻页 -> 下一章第 1 页
 ser.sendall(b"n\n"); drain(3)
@@ -93,11 +93,18 @@ screendump(os.path.join(SHOT_DIR, "qemu-shot4-nextpage.ppm"))
 ser.sendall(b"n\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot5-nextchapter.ppm"))
 # 中间热区 m -> 目录列表；点「返回书架」(268,64) -> 书架；
-# 点「设置」键 (239,64)（书架六键：搜索/更新/目录/阅读/设置/主屏）-> 设置页
+# 点「设置」键 (160,122)（书架两行三大键第二行中）-> 设置页
 ser.sendall(b"m\n"); drain(3)
 ser.sendall(b"t 268 64\n"); drain(3)
-ser.sendall(b"t 239 64\n"); drain(3)
+ser.sendall(b"t 160 122\n"); drain(3)
 screendump(os.path.join(SHOT_DIR, "qemu-shot6-settings.ppm"))
+# 设置底栏「返回书架」(262,448) -> 书架；「主屏」(262,122) -> 主屏；
+# 主屏「电源」(160,428) -> 电源菜单截图；「返回主屏」(160,344) 回主屏
+ser.sendall(b"t 262 448\n"); drain(3)
+ser.sendall(b"t 262 122\n"); drain(3)
+ser.sendall(b"t 160 428\n"); drain(3)
+screendump(os.path.join(SHOT_DIR, "qemu-shot7-power.ppm"))
+ser.sendall(b"t 160 344\n"); drain(3)
 ser.sendall(b"help\n"); drain(2)
 
 open("/tmp/qemu-serial.log", "wb").write(log)

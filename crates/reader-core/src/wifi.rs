@@ -43,42 +43,42 @@ pub const MAX_SSID_BYTES: usize = 32;
 /// 扫描结果最多保留条数：再多一屏翻不完，信号最弱的直接丢。
 pub const MAX_SCAN_RESULTS: usize = 20;
 /// Wi-Fi 列表行高（px，40 ≈6.1mm，与书架/目录同一口径）。
-pub const WIFI_ROW_HEIGHT_PX: u16 = 40;
+pub const WIFI_ROW_HEIGHT_PX: u16 = 48;
 /// Wi-Fi 列表一屏可见行数（布局推导见 [`wifi_row_rect`]）。
-pub const WIFI_VISIBLE_ROWS: usize = 7;
+pub const WIFI_VISIBLE_ROWS: usize = 6;
 
 /// 扫描按钮区域（高 40px）：未扫描时标签「扫描」，扫描中变
 /// 「取消扫描」并显示已用/上限秒数，同一个按钮两种语义，
 /// 用户不用找取消键在哪。
 pub fn wifi_scan_button_rect() -> Rect {
-    Rect::new(8, 34, 304, 40)
+    Rect::new(12, 40, 296, 48)
 }
 
 /// 第 `visible_index` 行（0 起，一屏内）的区域：列表从 y=82 起，
 /// 7 行 × 40px 到 y=362，下方留给底部按钮行。
 pub fn wifi_row_rect(visible_index: usize) -> Rect {
     Rect::new(
-        0,
-        82 + visible_index as u16 * WIFI_ROW_HEIGHT_PX,
-        320,
+        12,
+        100 + visible_index as u16 * (WIFI_ROW_HEIGHT_PX + 6),
+        296,
         WIFI_ROW_HEIGHT_PX,
     )
 }
 
 /// 列表屏底部左按钮「返回」（高 40px）。
 pub fn wifi_back_button_rect() -> Rect {
-    Rect::new(8, 370, 148, 40)
+    Rect::new(12, 424, 144, 48)
 }
 
 /// 列表屏底部右按钮「服务器地址」（高 40px，进同步服务器输入）。
 pub fn wifi_server_button_rect() -> Rect {
-    Rect::new(164, 370, 148, 40)
+    Rect::new(164, 424, 144, 48)
 }
 
 /// 连接状态屏（连接中/成功/失败）的纵向大按钮：第 `index` 个，
 /// 从 y=260 起每行 40px、间距 8px，最多放 3 个到 y=396。
 pub fn wifi_status_button_rect(index: usize) -> Rect {
-    Rect::new(8, 260 + index as u16 * 48, 304, 40)
+    Rect::new(12, 252 + index as u16 * 60, 296, 48)
 }
 
 /// 列表命中测试：点中第几条网络（已算滚动偏移）。点在行间
@@ -1128,7 +1128,7 @@ mod tests {
             wifi_row_at(160, row.y + 10, flow.scroll_offset(), 12),
             Some(3)
         );
-        assert_eq!(wifi_row_at(160, 400, flow.scroll_offset(), 12), None);
+        assert_eq!(wifi_row_at(160, 430, flow.scroll_offset(), 12), None);
         assert_eq!(wifi_row_at(160, 10, flow.scroll_offset(), 12), None);
     }
 
@@ -1221,11 +1221,11 @@ mod tests {
         for visible in 0..WIFI_VISIBLE_ROWS {
             let row = wifi_row_rect(visible);
             assert_eq!(row.h, WIFI_ROW_HEIGHT_PX);
-            assert!(row.h >= 40);
+            assert!(row.h >= 48);
             assert!(row.bottom() <= wifi_back_button_rect().y);
         }
-        assert_eq!(wifi_row_rect(0).y, 82);
-        assert_eq!(wifi_row_rect(WIFI_VISIBLE_ROWS - 1).bottom(), 362);
+        assert_eq!(wifi_row_rect(0).y, 100);
+        assert_eq!(wifi_row_rect(WIFI_VISIBLE_ROWS - 1).bottom(), 418);
         for index in 0..3 {
             let button = wifi_status_button_rect(index);
             assert!(button.h >= 40);

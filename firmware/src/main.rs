@@ -102,6 +102,8 @@ enum Screen {
     Home,
     /// 占位应用「敬请期待」页。
     Placeholder(AppId),
+    /// 电源菜单（主屏「电源」键：熄屏休眠/关机/返回）。
+    Power,
     Reading,
     /// 目录（章节列表 + 数字键盘跳章两态，状态在 UiState）。
     Directory,
@@ -461,6 +463,8 @@ fn reader_main() {
     let mut last_redraw = Instant::now();
     let mut last_lockout_persist = Instant::now();
     let mut last_battery_persist = Instant::now();
+    // 熄屏休眠中：关背光+断 Wi-Fi+light sleep 轮询，触摸唤醒。
+    let mut screen_off = false;
 
     loop {
         let now_secs = start.elapsed().as_secs();
@@ -474,9 +478,14 @@ fn reader_main() {
         // 电量估计累计：主循环运行期按 Active 记账（睡眠
         // 时长在入睡/唤醒处单独记，见下方空闲状态机）；
         // 每分钟落盘一次，突然断电最多丢一分钟。
-        device_settings
-            .battery
-            .accumulate_ms(reader_core::PowerState::Active, u64::from(delta_ms));
+        device_settings.battery.accumulate_ms(
+            if screen_off {
+                reader_core::PowerState::LightSleep
+            } else {
+                reader_core::PowerState::Active
+            },
+            u64::from(delta_ms),
+        );
         if device_settings.battery.is_calibrated()
             && last_battery_persist.elapsed() >= Duration::from_secs(60)
         {
@@ -507,7 +516,10 @@ fn reader_main() {
         // 内签名门控，内容没变跳过整屏重绘（静态屏零流量
         // 省电），扫描秒数/连接状态/冷却倒计时/电量变化的
         // 那一拍签名必然变、照常重绘，可见时序不变。
-        if screen != Screen::Reading && last_redraw.elapsed() >= Duration::from_millis(500) {
+        if !screen_off
+            && screen != Screen::Reading
+            && last_redraw.elapsed() >= Duration::from_millis(500)
+        {
             render_screen(
                 &mut display,
                 screen,
@@ -521,16 +533,40 @@ fn reader_main() {
             last_redraw = Instant::now();
         }
 
+        // 熄屏休眠：light sleep 定时轮询（200ms），触摸
+        // INT 边沿/点按在下方唤醒。INT 直唤醒未实测，
+        // 定时轮询保证唤醒成立。
+        #[cfg(not(feature = "qemu"))]
+        if screen_off {
+            let _ = power::enter_light_sleep(WakeBranch::BTimerPoll {
+                external_button_gpio: None,
+            });
+        }
+
         // 触摸：INT 边沿到达或轮询兜底（分支 B 靠轮询）。
         // 阅读屏热区左右各占屏宽 1/3，中间进设置页；
         // 设置/Wi-Fi/同步/键盘屏按 ui 模块命中分发。
         if let Some(t) = touch.as_mut() {
             let edge = t.int_edge_pending();
             match t.poll() {
-                Ok(Some(point)) => {
+                Ok(Some(mut point)) => {
                     let tap_start = Instant::now();
                     let tap_screen = screen;
                     idle.note_activity(now_secs);
+                    if screen_off {
+                        // 唤醒点按只唤醒、不分发到当前屏。
+                        screen_off = false;
+                        if let Some(d) = display.as_mut() {
+                            let _ = d.set_sleep(false);
+                        }
+                        if let Some(bl) = backlight.as_mut() {
+                            let _ = bl.set_percent(DEFAULT_PERCENT);
+                        }
+                        screen = Screen::Home;
+                        point.x = 0;
+                        point.y = 0;
+                        log::info!("screen off: touch wake");
+                    }
                     match screen {
                         Screen::Lock => {
                             screen = handle_lock_tap(
@@ -582,6 +618,64 @@ fn reader_main() {
                                 &ui_state,
                                 start.elapsed().as_millis() as u64,
                             );
+                            last_redraw = Instant::now();
+                        }
+                        Screen::Power => {
+                            match ui::power_button_at(point.x, point.y) {
+                                Some(0) => {
+                                    // 熄屏休眠：存书签、断 Wi-Fi、
+                                    // 关背光+SLPIN，触摸唤醒回主屏。
+                                    save_reading_bookmark(reading.as_ref());
+                                    if let Some(service) = wifi_service.as_mut() {
+                                        service.disconnect_and_radio_off();
+                                    }
+                                    if let Some(bl) = backlight.as_mut() {
+                                        let _ = bl.off();
+                                    }
+                                    if let Some(d) = display.as_mut() {
+                                        let _ = d.set_sleep(true);
+                                    }
+                                    screen_off = true;
+                                    screen = Screen::Home;
+                                    log::info!("screen off: sleep (touch to wake)");
+                                }
+                                Some(1) => {
+                                    // 关机：deep sleep 无唤醒源，
+                                    // RESET/拔插 USB 开机。QEMU
+                                    // 不真睡（会重启丢注入队列）。
+                                    save_reading_bookmark(reading.as_ref());
+                                    if let Some(service) = wifi_service.as_mut() {
+                                        service.disconnect_and_radio_off();
+                                    }
+                                    if let Some(bl) = backlight.as_mut() {
+                                        let _ = bl.off();
+                                    }
+                                    if let Some(d) = display.as_mut() {
+                                        let _ = d.set_sleep(true);
+                                    }
+                                    log::info!("power off requested");
+                                    #[cfg(not(feature = "qemu"))]
+                                    power::enter_power_off();
+                                    #[cfg(feature = "qemu")]
+                                    {
+                                        screen = Screen::Home;
+                                    }
+                                }
+                                Some(_) => screen = Screen::Home,
+                                None => {}
+                            }
+                            if !screen_off {
+                                render_screen(
+                                    &mut display,
+                                    screen,
+                                    wifi_service.as_ref(),
+                                    &device_settings,
+                                    reading.as_ref(),
+                                    &sync_service,
+                                    &ui_state,
+                                    start.elapsed().as_millis() as u64,
+                                );
+                            }
                             last_redraw = Instant::now();
                         }
                         Screen::Reading => {
@@ -908,7 +1002,28 @@ fn reader_main() {
                     }
                 }
                 Ok(None) => {
-                    if edge {
+                    if edge && screen_off {
+                        screen_off = false;
+                        if let Some(d) = display.as_mut() {
+                            let _ = d.set_sleep(false);
+                        }
+                        if let Some(bl) = backlight.as_mut() {
+                            let _ = bl.set_percent(DEFAULT_PERCENT);
+                        }
+                        screen = Screen::Home;
+                        render_screen(
+                            &mut display,
+                            screen,
+                            wifi_service.as_ref(),
+                            &device_settings,
+                            reading.as_ref(),
+                            &sync_service,
+                            &ui_state,
+                            start.elapsed().as_millis() as u64,
+                        );
+                        last_redraw = Instant::now();
+                        log::info!("screen off: INT edge wake");
+                    } else if edge {
                         log::info!(
                             "touch: INT edge but no point (int_edges={})",
                             t.int_edge_count()
@@ -1237,6 +1352,7 @@ fn screen_signature(
                 ui_state.settings_notice.as_deref(),
             );
         }
+        Screen::Power => sig.tag("power"),
         Screen::PinManage => sig.tag("pin-manage"),
         Screen::PinSetup => {
             sig.tag("pin-setup");
@@ -1401,6 +1517,7 @@ fn render_screen(
         }
         Screen::Home => display.render_home(),
         Screen::Placeholder(app) => display.render_placeholder(app),
+        Screen::Power => display.render_power(),
         Screen::Reading => match reading {
             Some(session) => {
                 let tier = device_settings.packed.font_size;
@@ -1626,6 +1743,9 @@ fn handle_lock_tap(
 /// 主屏点按：电子书进书架、占位格进「敬请期待」页
 /// （流转判定在 Nav，注册表 placeholder 标志决定去向）。
 fn handle_home_tap(x: u16, y: u16, nav: &mut Nav) -> Screen {
+    if ui::home_power_rect().contains(x, y) {
+        return Screen::Power;
+    }
     match ui::home_app_at(x, y) {
         Some(app) => {
             let outcome = nav.handle(NavEvent::OpenApp(app));

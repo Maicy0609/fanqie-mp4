@@ -60,7 +60,7 @@ pub const READING_LAST_BASELINE_MAX_PX: u16 = READING_FOOTER_BASELINE_PX - 24;
 /// inside the screen (`margin_x + chars*font_px + font_px
 /// <= 320`): 16px → 18 chars/line, margin 16; 20px → 14,
 /// margin 20; 24px → 11, margin 28 (12 chars would leave no
-/// hanging room). Line height is font + 6.
+/// hanging room). Line height is font + 8 (真机反馈放宽行距).
 ///
 /// The renderer must draw with the same numbers: first baseline =
 /// `margin_y_px + font_px`, line step = `line_height_px`, left
@@ -81,8 +81,8 @@ pub fn reading_layout(font_px: u16) -> LayoutConfig {
     // the footer cap without losing a line at any tier
     // (16/20/24 keep 19/16/14 lines; first glyph top stays
     // >=5px under the 30px top bar divider).
-    let margin_y_px = 32;
-    let line_height_px = font_px + 6;
+    let margin_y_px = 36;
+    let line_height_px = font_px + 8;
     let first_baseline = margin_y_px + font_px;
     let lines_per_page =
         (READING_LAST_BASELINE_MAX_PX.saturating_sub(first_baseline) / line_height_px) + 1;
@@ -555,7 +555,7 @@ mod tests {
                 (cfg.font_px, cfg.chars_per_line, cfg.lines_per_page)
             })
             .collect();
-        assert_eq!(grids, vec![(16, 18, 19), (20, 14, 16), (24, 11, 14)]);
+        assert_eq!(grids, vec![(16, 18, 17), (20, 14, 14), (24, 11, 13)]);
         // 非档位值吸附到档位，损坏设置不产生退化网格。
         assert_eq!(reading_layout(0).font_px, 16);
         assert_eq!(reading_layout(18).font_px, 20);
@@ -582,7 +582,7 @@ mod tests {
                 hanging_right <= 320,
                 "{tier:?} hanging right {hanging_right}"
             );
-            assert_eq!(cfg.line_height_px, cfg.font_px + 6);
+            assert_eq!(cfg.line_height_px, cfg.font_px + 8);
         }
     }
 
@@ -598,7 +598,7 @@ mod tests {
         let (cfg, degraded) = reading_layout_for_tier(FontSize::Px16, false);
         assert!(!degraded);
         assert_eq!(cfg.font_px, 16);
-        assert_eq!(cfg.lines_per_page, 19);
+        assert_eq!(cfg.lines_per_page, 17);
         // 20/24 无 TF：回退 16px 分页且少排 3 行给降级
         // 横幅留位，末行基线在横幅顶（396）之上。
         for tier in [FontSize::Px20, FontSize::Px24] {
@@ -606,7 +606,7 @@ mod tests {
             assert!(degraded, "{tier:?}");
             assert_eq!(cfg.font_px, 16);
             assert_eq!(cfg.chars_per_line, 18);
-            assert_eq!(cfg.lines_per_page, 16);
+            assert_eq!(cfg.lines_per_page, 14);
             let last_baseline =
                 cfg.margin_y_px + cfg.font_px + (cfg.lines_per_page - 1) * cfg.line_height_px;
             assert!(

@@ -403,3 +403,16 @@ fn wake_cause() -> WakeCause {
         other => WakeCause::Other(other),
     }
 }
+
+/// 软件关机：deep sleep 且不设任何唤醒源。板子无电源键，
+/// 电池供电时这是最低功耗待机，RESET 或拔插 USB 恢复；
+/// USB 供电时拔线即断电。调用方入睡前必须存书签、关
+/// 背光、断 Wi-Fi。本函数不返回。
+#[cfg_attr(feature = "qemu", allow(dead_code))]
+pub fn enter_power_off() -> core::convert::Infallible {
+    unsafe {
+        let _ = sys::esp_sleep_disable_wakeup_source(sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL);
+        log::info!("power off: deep sleep without wake source (RESET/USB to boot)");
+        sys::esp_deep_sleep_start();
+    }
+}

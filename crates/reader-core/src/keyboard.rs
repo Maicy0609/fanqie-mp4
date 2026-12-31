@@ -59,7 +59,7 @@ pub const MAX_SERVER_ADDRESS_CHARS: usize = 128;
 /// 高 `5*36 + 4*3 = 192px`（半屏约束），上方留给标题/输入框/
 /// 提示行，输入内容不被键盘遮挡。
 pub fn keyboard_area() -> Rect {
-    Rect::new(6, 282, 308, 192)
+    Rect::new(6, 280, 308, 192)
 }
 
 /// 保持键高 ≥[`KEY_HEIGHT_PX`] 所需的最小键盘区域高度：
@@ -75,13 +75,13 @@ pub fn input_label_rect() -> Rect {
 
 /// 输入框区域（高 44px，内含明文切换按钮）。
 pub fn input_box_rect() -> Rect {
-    Rect::new(8, 60, 304, 44)
+    Rect::new(12, 52, 296, 52)
 }
 
 /// 输入框右侧「显示/隐藏」按钮（64×40px ≈9.8×6.1mm）。
 /// 只有密码模式才绘制/响应；明文模式下这个位置不画按钮。
 pub fn reveal_button_rect() -> Rect {
-    Rect::new(240, 62, 64, 40)
+    Rect::new(236, 56, 64, 44)
 }
 
 /// 输入框下方提示行（Shift 用法等，纯显示）。
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn canonical_geometry_big_tall_keys() {
         let area = keyboard_area();
-        assert_eq!(area, Rect::new(6, 282, 308, 192));
+        assert_eq!(area, Rect::new(6, 280, 308, 192));
         assert!(area.h <= 240, "键盘区不得超过半屏");
         for page in [
             KeyboardPage::Letters,
@@ -972,6 +972,6 @@ mod tests {
         assert!(reveal_button_rect().y >= input_box_rect().y);
         assert!(reveal_button_rect().bottom() <= input_box_rect().bottom());
         assert!(input_error_rect().bottom() <= keyboard_area().y);
-        assert_eq!(keyboard_area().bottom(), 474);
+        assert_eq!(keyboard_area().bottom(), 472);
     }
 }

@@ -39,19 +39,19 @@ use crate::board;
 
 // ---- 触摸目标尺寸（硬下限）----
 /// 所有可点区域的最小高度。
-pub const MIN_TOUCH_TARGET_H: u16 = 40;
+pub const MIN_TOUCH_TARGET_H: u16 = 48;
 /// 列表行高（目录 40px；双行书架行 LIBRARY_ROW_H=44px）。
-pub const LIST_ROW_H: u16 = 40;
+pub const LIST_ROW_H: u16 = 48;
 /// 按钮高度（40px ≈6.1mm）。
-pub const BUTTON_H: u16 = 40;
+pub const BUTTON_H: u16 = 48;
 /// 相邻按钮/热区之间的最小间距。
-pub const BUTTON_GAP: u16 = 8;
+pub const BUTTON_GAP: u16 = 10;
 /// 页面左右边距。
-pub const PAGE_MARGIN: u16 = 12;
+pub const PAGE_MARGIN: u16 = 16;
 /// 状态栏高度。
-pub const STATUS_BAR_H: u16 = 32;
+pub const STATUS_BAR_H: u16 = 36;
 /// 底部导航栏高度。
-pub const BOTTOM_BAR_H: u16 = 44;
+pub const BOTTOM_BAR_H: u16 = 48;
 
 // ---- 阅读页翻页热区：左右各占屏宽 1/3 ----
 /// 左热区宽度（上一页）：320/3 = 106。
@@ -111,11 +111,11 @@ pub fn classify_reading_tap(x: u16, y: u16) -> Option<TapZone> {
 // 列表一页 7 行、键盘键 64×44px。
 
 /// 目录一页章节行数。
-pub const DIRECTORY_PAGE_ROWS: usize = 7;
+pub const DIRECTORY_PAGE_ROWS: usize = 5;
 /// 目录章节行高（= LIST_ROW_H）。
 pub const DIRECTORY_ROW_H: u16 = LIST_ROW_H;
-const DIRECTORY_ROWS_Y0: u16 = 92;
-const DIRECTORY_ROW_STRIDE: u16 = DIRECTORY_ROW_H + 6;
+const DIRECTORY_ROWS_Y0: u16 = 108;
+const DIRECTORY_ROW_STRIDE: u16 = DIRECTORY_ROW_H + 8;
 
 /// 目录屏两态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,27 +139,27 @@ pub struct DirectoryRow {
 /// 边距同为 8px、键宽 96、间距 8——8+96+8+96+8+96+8=320。
 /// 旧几何右键贴边（右缘 320）/右距仅 2px，左右不对称。
 pub fn three_button_rect(index: usize, y: u16) -> Rect {
-    Rect::new(8 + index as u16 * 104, y, 96, BUTTON_H)
+    Rect::new(12 + index as u16 * 102, y, 92, BUTTON_H)
 }
 
 /// 列表态操作行按钮：0=跳章输入，1=返回阅读，2=返回书架。
 pub fn directory_action_rect(index: usize) -> Rect {
-    three_button_rect(index, 32)
+    three_button_rect(index, 40)
 }
 
 /// 列表态第 `visible` 章节行区域（整宽留 8px 边距）。
 pub fn directory_row_rect(visible: usize) -> Rect {
     Rect::new(
-        8,
+        12,
         DIRECTORY_ROWS_Y0 + visible as u16 * DIRECTORY_ROW_STRIDE,
-        board::LCD_WIDTH - 16,
+        board::LCD_WIDTH - 24,
         DIRECTORY_ROW_H,
     )
 }
 
 /// 列表态翻页按钮：0=上一页，1=下一页（高 40px）。
 pub fn directory_page_button_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 416, 148, MIN_TOUCH_TARGET_H)
+    Rect::new(12 + index as u16 * 152, 404, 144, MIN_TOUCH_TARGET_H)
 }
 
 /// 列表态一次点按的语义，main 按此分发。
@@ -203,7 +203,7 @@ pub fn directory_list_tap_at(x: u16, y: u16, visible_count: usize) -> Option<Dir
 
 /// 跳章态输入框（跳到第 [__] 章 · 本地共 N 章）。
 pub fn directory_input_rect() -> Rect {
-    Rect::new(8, 32, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(12, 40, board::LCD_WIDTH - 24, BUTTON_H)
 }
 
 /// 跳章态数字键盘区域：reader-core layout_keypad 在此
@@ -211,7 +211,7 @@ pub fn directory_input_rect() -> Rect {
 /// 204px 宽，键 64×44px（≈9.8×6.7mm）、确认栏 40px、
 /// 间距 6px，总高 4×44+40+4×6=240px。
 pub fn directory_keypad_area() -> Rect {
-    Rect::new(58, 104, 204, 240)
+    Rect::new(44, 116, 232, 264)
 }
 
 /// 跳章态键盘命中（几何与 reader-core 绘制同源，
@@ -265,11 +265,11 @@ pub const PIN_LEN: usize = reader_core::pin::PIN_LEN;
 /// （见 settings 模块口径）。
 pub const PIN_SHAKE_AMPLITUDE_PX: i32 = 8;
 
-pub const PIN_KEY_W: u16 = 64;
-pub const PIN_KEY_H: u16 = 44;
-pub const PIN_KEY_GAP: u16 = 6;
-pub const PIN_KEYPAD_X: u16 = 58;
-pub const PIN_KEYPAD_Y: u16 = 236;
+pub const PIN_KEY_W: u16 = 72;
+pub const PIN_KEY_H: u16 = 52;
+pub const PIN_KEY_GAP: u16 = 8;
+pub const PIN_KEYPAD_X: u16 = 44;
+pub const PIN_KEYPAD_Y: u16 = 228;
 /// PIN 圆点中心 y（键盘上方状态行之上）。
 pub const PIN_DOTS_Y: i32 = 176;
 pub const PIN_DOT_R: i32 = 7;
@@ -352,7 +352,7 @@ pub fn home_app_at(x: u16, y: u16) -> Option<reader_core::AppId> {
 pub fn placeholder_back_rect() -> Rect {
     Rect::new(
         PAGE_MARGIN,
-        380,
+        392,
         board::LCD_WIDTH - 2 * PAGE_MARGIN,
         BUTTON_H,
     )
@@ -363,7 +363,7 @@ pub fn placeholder_back_rect() -> Rect {
 pub fn pin_manage_button_rect(index: usize) -> Rect {
     Rect::new(
         PAGE_MARGIN,
-        170 + index as u16 * (BUTTON_H + BUTTON_GAP),
+        180 + index as u16 * (BUTTON_H + 12),
         board::LCD_WIDTH - 2 * PAGE_MARGIN,
         BUTTON_H,
     )
@@ -392,12 +392,12 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 // reader-core settings，这里只定行与分段几何。
 
 /// 设置行起始 y（顶栏 30px 下方留 2px）。
-pub const SETTINGS_ROW_Y0: u16 = 30;
+pub const SETTINGS_ROW_Y0: u16 = 36;
 /// 设置行高（40px）。
-pub const SETTINGS_ROW_H: u16 = MIN_TOUCH_TARGET_H;
+pub const SETTINGS_ROW_H: u16 = 44;
 /// 设置行步距（行高 40 + 间距 6）。七行止于
 /// 30 + 6x46 + 40 = 346，底部三键 y=358..398。
-pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 6;
+pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
@@ -487,9 +487,9 @@ pub fn settings_notice_rect() -> Rect {
 pub const FONT_SIZE_ROW_INDEX: usize = 2;
 /// 字号分段按钮宽（高 = 行高 40，间距 6）：三段
 /// 52x3 + 6x2 = 168，x=132..300，右缘留 8px。
-pub const FONT_SIZE_SEGMENT_W: u16 = 52;
-pub const FONT_SIZE_SEGMENT_GAP: u16 = 6;
-pub const FONT_SIZE_SEGMENT_X0: u16 = 132;
+pub const FONT_SIZE_SEGMENT_W: u16 = 56;
+pub const FONT_SIZE_SEGMENT_GAP: u16 = 8;
+pub const FONT_SIZE_SEGMENT_X0: u16 = 112;
 
 /// 第 `index` 个字号分段按钮区域（0=16px，1=20px，2=24px）。
 pub fn font_size_segment_rect(index: usize) -> Rect {
@@ -521,7 +521,7 @@ pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
 /// 底部大键（各 96x40px，几何见 three_button_rect），
 /// 不挤占设置行。
 pub fn settings_bottom_rect(index: usize) -> Rect {
-    three_button_rect(index, 358)
+    three_button_rect(index, 424)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----
@@ -659,11 +659,11 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
 use reader_core::Rect;
 
 /// 列表每页行数。
-pub const LIBRARY_PAGE_ROWS: usize = 6;
+pub const LIBRARY_PAGE_ROWS: usize = 4;
 /// 列表行高（44px，书名+作者/章数两行字）。
-pub const LIBRARY_ROW_H: u16 = 44;
-const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 6;
-const LIBRARY_ROWS_Y0: u16 = 92;
+pub const LIBRARY_ROW_H: u16 = 56;
+const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
+const LIBRARY_ROWS_Y0: u16 = 170;
 
 /// 操作按钮行第 `index` 个（书架 6 键：搜索/更新/目录/
 /// 阅读/设置/主屏，每键 47×40px、间距 6；320px 宽排
@@ -672,27 +672,29 @@ const LIBRARY_ROWS_Y0: u16 = 92;
 /// 「阅读」回上次阅读页、「主屏」回主屏网格——出口都要
 /// 在书架一眼可见，不能藏进手势。
 pub fn shelf_action_rect(index: usize) -> Rect {
-    Rect::new(4 + index as u16 * 53, 32, 47, BUTTON_H)
+    // 真机反馈六键一排太挤（47px 宽）：两行三大键，
+    // 顺序不变（搜索/更新/目录 / 阅读/设置/主屏）。
+    three_button_rect(index % 3, if index < 3 { 40 } else { 98 })
 }
 
 /// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
 pub fn results_back_rect() -> Rect {
-    Rect::new(8, 32, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(12, 40, board::LCD_WIDTH - 24, BUTTON_H)
 }
 
 /// 列表第 `visible` 行区域（整宽留 8px 边距）。
 pub fn library_row_rect(visible: usize) -> Rect {
     Rect::new(
-        8,
+        12,
         LIBRARY_ROWS_Y0 + visible as u16 * LIBRARY_ROW_STRIDE,
-        board::LCD_WIDTH - 16,
+        board::LCD_WIDTH - 24,
         LIBRARY_ROW_H,
     )
 }
 
 /// 翻页按钮：0=上一页，1=下一页（等宽，间距 8）。
 pub fn library_page_button_rect(index: usize) -> Rect {
-    Rect::new(8 + index as u16 * 156, 396, 148, BUTTON_H)
+    Rect::new(12 + index as u16 * 152, 426, 144, BUTTON_H)
 }
 
 /// 列表命中：点中本页第几行（行间间距不命中）。
@@ -778,7 +780,7 @@ pub fn results_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ResultsTap
 
 /// 更新屏大横幅区域。
 pub fn update_banner_rect() -> Rect {
-    Rect::new(8, 38, board::LCD_WIDTH - 16, 96)
+    Rect::new(12, 44, board::LCD_WIDTH - 24, 104)
 }
 
 /// 更新屏按钮数：同步更新（或重试）/ 强制下载全部 / 返回书架。
@@ -786,7 +788,7 @@ pub const UPDATE_BUTTON_COUNT: usize = 3;
 
 /// 更新屏纵向按钮：第 `index` 个，高 40px、间距 8px。
 pub fn update_button_rect(index: usize) -> Rect {
-    Rect::new(8, 156 + index as u16 * 48, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(12, 172 + index as u16 * 60, board::LCD_WIDTH - 24, BUTTON_H)
 }
 
 /// 更新屏一次点按的语义。
@@ -824,7 +826,7 @@ pub const DOWNLOAD_PROMPT_BUTTON_COUNT: usize = 4;
 
 /// 提醒屏纵向按钮：第 `index` 个，高 40px、间距 8px。
 pub fn download_prompt_button_rect(index: usize) -> Rect {
-    Rect::new(8, 156 + index as u16 * 48, board::LCD_WIDTH - 16, BUTTON_H)
+    Rect::new(12, 164 + index as u16 * 60, board::LCD_WIDTH - 24, BUTTON_H)
 }
 
 /// 提醒屏一次点按的语义（命中即对应 DownloadChoice）。
@@ -860,31 +862,31 @@ pub fn download_prompt_choice_at(x: u16, y: u16) -> Option<reader_core::Download
 pub const SEARCH_CANDIDATE_PAGE_SIZE: u8 = 5;
 /// 关键词输入框。
 pub fn search_box_rect() -> Rect {
-    Rect::new(8, 34, 196, BUTTON_H)
+    Rect::new(12, 40, 184, 52)
 }
 /// 「英文上屏」按钮。
 pub fn search_english_rect() -> Rect {
-    Rect::new(212, 34, 100, BUTTON_H)
+    Rect::new(208, 40, 100, 52)
 }
 /// 候选栏区域。
 pub fn search_candidate_bar_rect() -> Rect {
-    Rect::new(8, 240, board::LCD_WIDTH - 16, 36)
+    Rect::new(8, 228, board::LCD_WIDTH - 16, 44)
 }
 /// 候选栏翻页键：0=上页，1=下页。
 pub fn search_candidate_page_rect(index: usize) -> Rect {
     if index == 0 {
-        Rect::new(8, 240, 40, 36)
+        Rect::new(8, 228, 40, 44)
     } else {
-        Rect::new(272, 240, 40, 36)
+        Rect::new(272, 228, 40, 44)
     }
 }
 /// 第 `index` 个候选字键（40×36）。
 pub fn search_candidate_rect(index: usize) -> Rect {
-    Rect::new(52 + index as u16 * 44, 240, 40, 36)
+    Rect::new(52 + index as u16 * 44, 228, 40, 44)
 }
 /// 搜索屏键盘区域（与标准键盘区一致，键高 36px，半屏约束）。
 pub fn search_keyboard_area() -> Rect {
-    Rect::new(6, 282, 308, 192)
+    Rect::new(6, 280, 308, 192)
 }
 
 /// 搜索屏一次点按的语义（键盘键走 TextKey）。
@@ -919,4 +921,34 @@ pub fn search_tap_at(
     }
     let keys = keyboard.layout(search_keyboard_area());
     reader_core::keyboard::keyboard_key_at(&keys, x, y).map(SearchTap::Key)
+}
+
+// ---- 电源菜单（主屏「电源」键进入）----
+//
+// 板子无电源键：熄屏休眠=关背光+断 Wi-Fi、触摸唤醒；
+// 关机=deep sleep 无唤醒源，RESET/拔插 USB 恢复（USB
+// 供电时拔线即断电）。几何与命中共用。
+
+/// 主屏底部「电源 · 休眠 / 关机」整宽键。
+pub fn home_power_rect() -> Rect {
+    Rect::new(
+        PAGE_MARGIN,
+        404,
+        board::LCD_WIDTH - 2 * PAGE_MARGIN,
+        BUTTON_H,
+    )
+}
+
+/// 电源菜单按钮：0=熄屏休眠，1=关机，2=返回主屏。
+pub fn power_button_rect(index: usize) -> Rect {
+    Rect::new(
+        PAGE_MARGIN,
+        190 + index as u16 * 64,
+        board::LCD_WIDTH - 2 * PAGE_MARGIN,
+        52,
+    )
+}
+
+pub fn power_button_at(x: u16, y: u16) -> Option<usize> {
+    (0..3).find(|&index| power_button_rect(index).contains(x, y))
 }
