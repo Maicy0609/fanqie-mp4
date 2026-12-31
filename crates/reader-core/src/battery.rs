@@ -67,6 +67,9 @@ pub enum PowerState {
     Active,
     /// Light sleep（屏保持画面、背光保持低亮）。
     LightSleep,
+    /// 防烧屏熄屏（背光关+SLPIN，CPU 仍轮询触摸唤醒，
+    /// 不是睡眠；见 screen_guard）。
+    ScreenOff,
     /// Deep sleep（熄屏，功放静态为主）。
     DeepSleep,
     /// 物理断电/关机。
@@ -80,6 +83,9 @@ impl PowerState {
         match self {
             PowerState::Active => 68,
             PowerState::LightSleep => 34,
+            // 熄屏省背光但 CPU 醒着轮询，估在 Active 与
+            // LightSleep 之间偏 LightSleep，真机实测后校准。
+            PowerState::ScreenOff => 38,
             PowerState::DeepSleep => 15,
             PowerState::Off => 0,
         }

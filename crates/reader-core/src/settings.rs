@@ -56,9 +56,14 @@
 //!   was carved out of the reserved bits, so values packed before it
 //!   existed carry `0` here and unpack as the default (30s) — old
 //!   NVS data keeps working without a version bump.
-//! - **reserved** (36..=0): written as 0, ignored on unpack, for
-//!   future settings (sleep-timeout档位， …) within version 1;
-//!   bit 40 is `dark_mode` (carved out the same way, old data = light).
+//! - **screen timeout** (36 + 35..=33): bit 36 marks the
+//!   anti-burn-in [`ScreenTimeout`] tier as present and bits
+//!   35..=33 hold its index (carved out of the reserved bits
+//!   like the font tier; old data has bit 36 = 0 and unpacks
+//!   as the default 5 minutes).
+//! - **reserved** (32..=0): written as 0, ignored on unpack, for
+//!   future settings within version 1; bit 40 is `dark_mode`
+//!   (carved out the same way, old data = light).
 //!
 //! Levels are *clamped* to their maxima on pack and unpack rather
 //! than rejected: settings are preferences, and a newer firmware's
@@ -213,6 +218,79 @@ pub fn prev_wifi_scan_timeout_secs(current: u16) -> u16 {
         .unwrap_or(WIFI_SCAN_TIMEOUT_OPTIONS_SECS[0])
 }
 
+/// 防烧屏熄屏超时档位（设置页整行点按循环，机制见
+/// [`crate::screen_guard`]）。默认 5 分钟：阅读一页停留
+/// 通常远短于此，忘关屏时也不会整夜亮着静态画面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenTimeout {
+    /// 1 分钟。
+    Min1,
+    /// 3 分钟。
+    Min3,
+    /// 5 分钟（默认）。
+    #[default]
+    Min5,
+    /// 10 分钟。
+    Min10,
+    /// 关：永不渐暗/熄屏（用户明确不要保护时）。
+    Off,
+}
+
+impl ScreenTimeout {
+    /// 五档（设置页循环顺序）。
+    pub const ALL: [ScreenTimeout; 5] = [
+        ScreenTimeout::Min1,
+        ScreenTimeout::Min3,
+        ScreenTimeout::Min5,
+        ScreenTimeout::Min10,
+        ScreenTimeout::Off,
+    ];
+
+    /// 无操作超时毫秒；`Off` 为 None（永不熄屏）。
+    pub fn duration_ms(self) -> Option<u64> {
+        match self {
+            ScreenTimeout::Min1 => Some(60_000),
+            ScreenTimeout::Min3 => Some(180_000),
+            ScreenTimeout::Min5 => Some(300_000),
+            ScreenTimeout::Min10 => Some(600_000),
+            ScreenTimeout::Off => None,
+        }
+    }
+
+    /// 设置页副标题文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            ScreenTimeout::Min1 => "1 分钟无操作熄屏（点按切换）",
+            ScreenTimeout::Min3 => "3 分钟无操作熄屏（点按切换）",
+            ScreenTimeout::Min5 => "5 分钟无操作熄屏（点按切换）",
+            ScreenTimeout::Min10 => "10 分钟无操作熄屏（点按切换）",
+            ScreenTimeout::Off => "关（不熄屏，点按切换）",
+        }
+    }
+
+    /// 档位序 0..=4（打包 bits 35..=33 的值）。
+    pub fn index(self) -> usize {
+        match self {
+            ScreenTimeout::Min1 => 0,
+            ScreenTimeout::Min3 => 1,
+            ScreenTimeout::Min5 => 2,
+            ScreenTimeout::Min10 => 3,
+            ScreenTimeout::Off => 4,
+        }
+    }
+
+    /// 由档位序还原；越界钳到最后一档（新固件的额外档位
+    /// 在旧固件上降级，不丢整包设置，模块头口径）。
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index.min(Self::ALL.len() - 1)]
+    }
+
+    /// 设置页点按循环：1 → 3 → 5 → 10 分钟 → 关 → 1。
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+}
+
 /// Where deep-sleep wake lands.
 ///
 /// Relation to [`crate::state`]: the reading state machine owns
@@ -262,6 +340,10 @@ pub struct Settings {
     /// 米白；旧 NVS 数据此位为 0，解包即浅色，无需升版本。
     /// 配色 token 见 [`crate::theme`]。
     pub dark_mode: bool,
+    /// 防烧屏熄屏超时档位（bits 36 + 35..=33），默认
+    /// 5 分钟；旧数据存在位为 0，解包回退默认。机制见
+    /// [`crate::screen_guard`]。
+    pub screen_timeout: ScreenTimeout,
 }
 
 impl Default for Settings {
@@ -274,6 +356,7 @@ impl Default for Settings {
             font_size: FontSize::default(),
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
+            screen_timeout: ScreenTimeout::default(),
         }
     }
 }
@@ -318,6 +401,9 @@ impl Settings {
             // font tier 存在位 + 档位序（模块头）。
             | (1u64 << 39)
             | ((s.font_size.index() as u64) << 37)
+            // screen timeout 存在位 + 档位序（模块头）。
+            | (1u64 << 36)
+            | ((s.screen_timeout.index() as u64) << 33)
     }
 
     /// Unpack a raw NVS value. `None` for `0` (nothing stored) and
@@ -349,6 +435,12 @@ impl Settings {
                 // 旧数据此段为 0，normalized 会回退默认 30 秒。
                 wifi_scan_timeout_secs: ((raw >> 41) & 0xFF) as u16,
                 dark_mode: raw & (1 << 40) != 0,
+                // bit 36 有值读档位；旧数据此位为 0，回退默认 5 分钟。
+                screen_timeout: if raw & (1 << 36) != 0 {
+                    ScreenTimeout::from_index(((raw >> 33) & 0x7) as usize)
+                } else {
+                    ScreenTimeout::default()
+                },
             }
             .normalized(),
         )
@@ -386,6 +478,7 @@ mod tests {
                                 font_size,
                                 wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
                                 dark_mode: false,
+                                screen_timeout: ScreenTimeout::default(),
                             };
                             assert_eq!(Settings::unpack(s.pack()), Some(s), "{s:?}");
                         }
@@ -405,6 +498,7 @@ mod tests {
             font_size: FontSize::Px24,
             wifi_scan_timeout_secs: 45,
             dark_mode: true,
+            screen_timeout: ScreenTimeout::Min10,
         };
         let raw = s.pack();
         assert_eq!(raw >> 60, 1, "version");
@@ -417,13 +511,22 @@ mod tests {
         assert_eq!((raw >> 37) & 0x3, 2, "font tier index 24px");
         assert_eq!((raw >> 41) & 0xFF, 45, "wifi scan timeout");
         assert_ne!(raw & (1 << 40), 0, "dark_mode");
-        assert_eq!(raw & ((1u64 << 37) - 1), 0, "reserved written as 0");
+        assert_ne!(raw & (1 << 36), 0, "screen timeout present");
+        assert_eq!((raw >> 33) & 0x7, 3, "screen timeout index 10min");
+        assert_eq!(raw & ((1u64 << 33) - 1), 0, "reserved written as 0");
         // Default value, computed by hand: 1<<60 | backlight
         // 2<<53 | legacy font 1<<49 | scan 30<<41 | tier bit 39
-        // (index 0 = 16px).
+        // (index 0 = 16px) | screen timeout bit 36 + index 2<<33
+        // (5 分钟默认档）。
         assert_eq!(
             Settings::default().pack(),
-            (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41) | (1u64 << 39)
+            (1u64 << 60)
+                | (2u64 << 53)
+                | (1u64 << 49)
+                | (30u64 << 41)
+                | (1u64 << 39)
+                | (1u64 << 36)
+                | (2u64 << 33)
         );
     }
 
@@ -447,9 +550,10 @@ mod tests {
             font_size: FontSize::Px24,
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
+            screen_timeout: ScreenTimeout::Min5,
         }
         .pack()
-            | ((1u64 << 37) - 1) // all reserved bits set
+            | ((1u64 << 33) - 1) // all reserved bits set
             | (0xFu64 << 53) // backlight level 15
             | (0x3u64 << 37); // font tier index 3 (future tier)
         let s = Settings::unpack(raw).expect("version 1");
@@ -601,5 +705,45 @@ mod tests {
         }
         assert_eq!(FontSize::Px20.tf_file_name(), "font20.bin");
         assert_eq!(FontSize::Px24.tf_file_name(), "font24.bin");
+    }
+
+    #[test]
+    fn screen_timeout_defaults_round_trips_and_cycles() {
+        assert_eq!(Settings::default().screen_timeout, ScreenTimeout::Min5);
+        assert_eq!(ScreenTimeout::default().duration_ms(), Some(300_000));
+        for tier in ScreenTimeout::ALL {
+            let s = Settings {
+                screen_timeout: tier,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::unpack(s.pack()), Some(s), "{tier:?}");
+        }
+        assert_eq!(ScreenTimeout::Min1.duration_ms(), Some(60_000));
+        assert_eq!(ScreenTimeout::Min3.duration_ms(), Some(180_000));
+        assert_eq!(ScreenTimeout::Min10.duration_ms(), Some(600_000));
+        assert_eq!(ScreenTimeout::Off.duration_ms(), None);
+        // 点按循环 1 -> 3 -> 5 -> 10 -> 关 -> 1。
+        let mut t = ScreenTimeout::Min1;
+        for expected in [
+            ScreenTimeout::Min3,
+            ScreenTimeout::Min5,
+            ScreenTimeout::Min10,
+            ScreenTimeout::Off,
+            ScreenTimeout::Min1,
+        ] {
+            t = t.next();
+            assert_eq!(t, expected);
+        }
+        assert_eq!(ScreenTimeout::from_index(99), ScreenTimeout::Off);
+    }
+
+    #[test]
+    fn screen_timeout_old_data_defaults_to_5min() {
+        // 档位出现之前打包的值：bit 36 为 0，解包回退默认
+        // 5 分钟，其余设置不受影响（不用升版本号）。
+        let old_raw = (1u64 << 60) | (2u64 << 53) | (1u64 << 49) | (30u64 << 41) | (1u64 << 39);
+        let s = Settings::unpack(old_raw).expect("version 1");
+        assert_eq!(s.screen_timeout, ScreenTimeout::Min5);
+        assert_eq!(Settings::unpack(s.pack()), Some(s));
     }
 }

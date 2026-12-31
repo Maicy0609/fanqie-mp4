@@ -29,6 +29,7 @@ pub const DEFAULT_PERCENT: u8 = 5;
 
 pub struct Backlight {
     percent: u8,
+    permille: u16,
 }
 
 impl Backlight {
@@ -69,13 +70,24 @@ impl Backlight {
             board::BACKLIGHT,
             PWM_FREQ_HZ
         );
-        Ok(Self { percent: 0 })
+        Ok(Self {
+            percent: 0,
+            permille: 0,
+        })
     }
 
     /// 设置亮度百分比（0..=100，超出截断）。高有效：duty 越大越亮。
     pub fn set_percent(&mut self, percent: u8) -> Result<()> {
-        let percent = percent.min(100);
-        let duty = DUTY_MAX * percent as u32 / 100;
+        self.set_permille(u16::from(percent.min(100)) * 10)
+    }
+
+    /// 设置亮度千分比（0..=1000）。防烧屏渐暗在正常亮度
+    /// 5%（千分比 50）以下还要细步进，百分比粒度不够，
+    /// 故渐暗路径走这里（reader-core screen_guard）。
+    pub fn set_permille(&mut self, permille: u16) -> Result<()> {
+        let permille = permille.min(1000);
+        let percent = (permille / 10) as u8;
+        let duty = DUTY_MAX * u32::from(permille) / 1000;
         unsafe {
             check(sys::ledc_set_duty(
                 sys::ledc_mode_t_LEDC_LOW_SPEED_MODE,
@@ -88,7 +100,12 @@ impl Backlight {
             ))?;
         }
         self.percent = percent;
+        self.permille = permille;
         Ok(())
+    }
+
+    pub fn permille(&self) -> u16 {
+        self.permille
     }
 
     pub fn percent(&self) -> u8 {

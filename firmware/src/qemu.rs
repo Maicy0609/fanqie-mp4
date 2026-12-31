@@ -146,17 +146,30 @@ fn handle_command(cmd: &str, tx: &std::sync::mpsc::Sender<TouchPoint>) {
 /// 接口与真机 Backlight 对齐（new/set_percent/percent/off）。
 pub struct QemuBacklight {
     percent: u8,
+    permille: u16,
 }
 
 impl QemuBacklight {
     pub fn new() -> Result<Self> {
         log::info!("qemu backlight stub: LEDC not modelled, no-op");
-        Ok(Self { percent: 0 })
+        Ok(Self {
+            percent: 0,
+            permille: 0,
+        })
     }
 
     pub fn set_percent(&mut self, percent: u8) -> Result<()> {
-        self.percent = percent.min(100);
+        self.set_permille(u16::from(percent.min(100)) * 10)
+    }
+
+    pub fn set_permille(&mut self, permille: u16) -> Result<()> {
+        self.permille = permille.min(1000);
+        self.percent = (self.permille / 10) as u8;
         Ok(())
+    }
+
+    pub fn permille(&self) -> u16 {
+        self.permille
     }
 
     pub fn percent(&self) -> u8 {
@@ -165,6 +178,7 @@ impl QemuBacklight {
 
     pub fn off(&mut self) -> Result<()> {
         self.percent = 0;
+        self.permille = 0;
         Ok(())
     }
 }

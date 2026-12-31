@@ -1571,8 +1571,8 @@ impl Display {
         }
     }
 
-    /// 设置页真文字版：七行（锁屏 PIN/深睡唤醒/阅读字号/
-    /// Wi-Fi/扫描时长/同步服务器/手动同步，行高 40px，几何
+    /// 设置页真文字版：八行（锁屏 PIN/深睡唤醒/阅读字号/
+    /// 防烧屏熄屏/Wi-Fi/扫描时长/同步服务器/手动同步，行高 40px，几何
     /// 在 ui 模块、与命中共用）+ 底部三键（深色/充满重置电量/返回
     /// 书架）。字号行右侧三段按钮直选 16/20/24px，选中档
     /// accent 填充；20/24 缺 TF 字库时标题下小字明示回退
@@ -1585,6 +1585,7 @@ impl Display {
         wake_label: &str,
         font_size: reader_core::FontSize,
         font_degraded: bool,
+        screen_timeout: reader_core::ScreenTimeout,
         wifi_label: &str,
         scan_timeout_secs: u16,
         server: Option<&str>,
@@ -1626,6 +1627,7 @@ impl Display {
                     format!("{scan_timeout_secs} 秒（左减右增）")
                 }
                 crate::ui::SettingsRow::SyncServer => server.unwrap_or("未设置").to_string(),
+                crate::ui::SettingsRow::ScreenTimeout => screen_timeout.label().to_string(),
                 crate::ui::SettingsRow::Sync => sync_label.to_string(),
                 crate::ui::SettingsRow::FontSize => unreachable!("handled above"),
             };

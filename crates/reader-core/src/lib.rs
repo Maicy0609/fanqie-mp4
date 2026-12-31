@@ -48,6 +48,9 @@
 //!   emits actions for the firmware radio layer.
 //! - [`redraw`] — 非阅读屏重绘签名门控（内容签名不变跳过
 //!   整屏重绘，静态屏零 fill/diff/flush 省电）。
+//! - [`screen_guard`] — 防烧屏熄屏保护状态机（无操作渐暗→
+//!   熄屏、唤醒吞点按、下载/同步中不熄屏；档位在
+//!   [`settings::ScreenTimeout`]，默认 5 分钟）。
 //! - [`reading`] — local-chapter reading session: title/body
 //!   split, pagination, page turns crossing chapter boundaries
 //!   (the caller loads chapter text; this crate does no I/O),
@@ -92,6 +95,7 @@ pub mod pin;
 pub mod pinyin;
 pub mod reading;
 pub mod redraw;
+pub mod screen_guard;
 pub mod settings;
 pub mod shape;
 pub mod shelf;
@@ -131,9 +135,10 @@ pub use reading::{
     PageTurn, ReadingSession, Resume, READING_FOOTER_BASELINE_PX, READING_LAST_BASELINE_MAX_PX,
 };
 pub use redraw::{FrameSignature, RedrawGate, SignatureBuilder};
+pub use screen_guard::{ScreenGuard, ScreenPhase, DIM_LEAD_MS};
 pub use settings::{
     next_wifi_scan_timeout_secs, normalize_wifi_scan_timeout_secs, prev_wifi_scan_timeout_secs,
-    FontSize, Settings, WakeTarget, FONT_SIZE_TIERS_PX,
+    FontSize, ScreenTimeout, Settings, WakeTarget, FONT_SIZE_TIERS_PX,
 };
 pub use shelf::{
     plan_update, LocalBook, Shelf, ShelfAdd, ShelfParse, UpdatePlan, SHELF_INDEX_HEADER,

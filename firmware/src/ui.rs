@@ -382,11 +382,11 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 
 // ---- 设置页行（PIN / 深睡唤醒 / 阅读字号 / Wi-Fi / 同步）----
 //
-// 七行列表 + 底部三键（深色模式切换 / 充满重置电量 / 返回书架，各高
+// 八行列表 + 底部三键（深色模式切换 / 充满重置电量 / 返回书架，各高
 // 40px）：返回出口必须是真按钮，不能靠点顶栏小字。
-// 顺序：锁屏 PIN、深睡唤醒、阅读字号、Wi-Fi 网络、扫描
-// 时长、同步服务器、手动同步。
-// 行高 40px（≈6.1mm）：七行 + 底部三键一屏全可见，
+// 顺序：锁屏 PIN、深睡唤醒、阅读字号、防烧屏熄屏、Wi-Fi
+// 网络、扫描时长、同步服务器、手动同步。
+// 行高 40px（≈6.1mm）：八行 + 底部三键一屏全可见，
 // 字号三段按钮同为 40px 高。
 // 扫描时长档位表与步进、字号档位与降级判定纯逻辑在
 // reader-core settings，这里只定行与分段几何。
@@ -395,8 +395,8 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 pub const SETTINGS_ROW_Y0: u16 = 36;
 /// 设置行高（40px）。
 pub const SETTINGS_ROW_H: u16 = 44;
-/// 设置行步距（行高 40 + 间距 6）。七行止于
-/// 30 + 6x46 + 40 = 346，底部三键 y=358..398。
+/// 设置行步距（行高 44 + 间距 4）。八行止于
+/// 36 + 7x48 + 44 = 416，底部三键 y=424..464。
 pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +411,9 @@ pub enum SettingsRow {
     /// 循环下一档。20/24 缺 TF 字库时行内小字提示回退
     /// 16px、档位保留（降级判定在 reader-core）。
     FontSize,
+    /// 防烧屏熄屏：整行点按循环档位 1/3/5/10 分钟/关
+    /// （默认 5 分钟，机制见 reader-core screen_guard）。
+    ScreenTimeout,
     /// Wi-Fi 网络：显示未连接/已连接 SSID，点进 Wi-Fi 屏。
     /// 进屏不自动扫描（省电，手动点「扫描」才扫）。
     Wifi,
@@ -424,10 +427,11 @@ pub enum SettingsRow {
 }
 
 /// 设置页行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 7] = [
+pub const SETTINGS_ROWS: [SettingsRow; 8] = [
     SettingsRow::Pin,
     SettingsRow::WakeTarget,
     SettingsRow::FontSize,
+    SettingsRow::ScreenTimeout,
     SettingsRow::Wifi,
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
@@ -440,6 +444,7 @@ impl SettingsRow {
             SettingsRow::Pin => "锁屏 PIN",
             SettingsRow::WakeTarget => "深睡唤醒",
             SettingsRow::FontSize => "阅读字号",
+            SettingsRow::ScreenTimeout => "防烧屏熄屏",
             SettingsRow::Wifi => "Wi-Fi 网络",
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
@@ -517,7 +522,7 @@ pub fn font_size_at(x: u16, y: u16) -> Option<reader_core::FontSize> {
 
 /// 设置页底部三键：0=深色模式切换，1=已充满重置电量
 /// （电量估计校准，reader-core battery），2=返回书架。
-/// 七行已占满纵向空间，电量校准入口与深色/返回同排
+/// 八行已占满纵向空间，电量校准入口与深色/返回同排
 /// 底部大键（各 96x40px，几何见 three_button_rect），
 /// 不挤占设置行。
 pub fn settings_bottom_rect(index: usize) -> Rect {
