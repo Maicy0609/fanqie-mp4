@@ -106,6 +106,7 @@ pub mod theme;
 pub mod touch_filter;
 pub mod touch_gesture;
 pub mod ui_geo;
+pub mod upload;
 pub mod wifi;
 
 pub use app::{AppEvent, AppState, DirectoryOrigin, KbReturn, Screen as AppScreen};
@@ -153,6 +154,7 @@ pub use state::{Action, Event, ReadingState, State, StateConfig};
 pub use theme::Theme;
 pub use touch_filter::{TapFilter, TouchEvent};
 pub use touch_gesture::{Gesture, SwipeDir, TouchPoint};
+pub use upload::{UploadEvent, UploadReceiver};
 pub use wifi::{
     server_address_keyboard, validate_password, validate_server_address, wifi_back_button_rect,
     wifi_row_at, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,

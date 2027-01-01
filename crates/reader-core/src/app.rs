@@ -66,6 +66,8 @@ pub enum Screen {
     PinSetup,
     Wifi,
     Sync,
+    /// USB 串口传书（同步屏入口：等待/进度/完成，触摸取消）。
+    UsbUpload,
     ServerKeyboard {
         return_to: KbReturn,
     },
@@ -115,6 +117,7 @@ impl Screen {
             | Screen::PinSetup
             | Screen::Wifi
             | Screen::Sync
+            | Screen::UsbUpload
             | Screen::ServerKeyboard { .. }
             | Screen::Confirm { .. } => NavScreen::Ebook(EbookScreen::Settings),
         }
@@ -135,9 +138,11 @@ impl Screen {
                 ConfirmAction::PowerOff => Screen::Power,
                 ConfirmAction::DeleteBook => Screen::Shelf,
             }),
-            Screen::PinManage | Screen::PinSetup | Screen::Wifi | Screen::Sync => {
-                Some(Screen::Settings)
-            }
+            Screen::PinManage
+            | Screen::PinSetup
+            | Screen::Wifi
+            | Screen::Sync
+            | Screen::UsbUpload => Some(Screen::Settings),
             Screen::ServerKeyboard { return_to } => Some(return_to.screen()),
         }
     }
@@ -225,6 +230,7 @@ mod tests {
         Screen::PinSetup,
         Screen::Wifi,
         Screen::Sync,
+        Screen::UsbUpload,
         Screen::ServerKeyboard {
             return_to: KbReturn::Wifi,
         },

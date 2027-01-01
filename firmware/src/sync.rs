@@ -224,6 +224,11 @@ impl SyncService {
         }
     }
 
+    #[cfg_attr(feature = "qemu", allow(dead_code))]
+    pub fn sd_mounted(&self) -> bool {
+        self.sd_mounted
+    }
+
     pub fn state(&self) -> &SyncState {
         self.flow.state()
     }

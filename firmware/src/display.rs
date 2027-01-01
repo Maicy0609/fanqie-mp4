@@ -2404,16 +2404,41 @@ impl Display {
             };
             self.draw_centered(&line, first_baseline + i as i32 * 18, 13, fg);
         }
-        let labels = ["开始同步", "服务器地址", "返回"];
+        let labels = ["开始同步", "服务器地址", "USB 传书", "返回"];
         for (index, label) in labels.iter().enumerate() {
             self.draw_button(sync_client::sync_button_rect(index), label, index == 0);
         }
         self.draw_centered(
             "不自动联网 · 失败不自动重试",
-            300,
+            396,
             12,
             self.theme.muted565(),
         );
+    }
+
+    /// USB 传书屏：状态文案 + 开始接收/返回（接收中由
+    /// main 以进度文案重绘本屏，取消键在底部）。
+    pub fn render_upload(&mut self, status: &str, receiving: bool) {
+        self.redraw_gate.invalidate();
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("USB 传书");
+        self.draw_centered("用 USB 线连电脑传书", 104, 22, self.theme.ink565());
+        self.draw_centered(
+            "电脑运行 tools/usb-upload.py 发 .txt",
+            138,
+            14,
+            self.theme.muted565(),
+        );
+        let lines = self.wrap_text(status, 15, 280);
+        for (i, line) in lines.iter().take(3).enumerate() {
+            self.draw_centered(line, 190 + i as i32 * 24, 15, self.theme.accent565());
+        }
+        if receiving {
+            self.draw_button(crate::ui::cancel_button_rect(), "取消传书", false);
+        } else {
+            self.draw_button(crate::ui::upload_button_rect(0), "开始接收", true);
+            self.draw_button(crate::ui::upload_button_rect(1), "返回", false);
+        }
     }
 
     /// 本地书架屏：操作行（搜索/更新/目录/阅读/设置/主屏）+

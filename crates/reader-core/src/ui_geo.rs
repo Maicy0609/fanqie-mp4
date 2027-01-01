@@ -601,7 +601,7 @@ pub fn wifi_tap_at(flow: &WifiFlow, x: u16, y: u16) -> Option<WifiTap> {
 // 画的和点的是同一套。进屏不联网。
 
 /// 同步屏按钮数：开始同步 / 服务器地址 / 返回。
-pub const SYNC_BUTTON_COUNT: usize = 3;
+pub const SYNC_BUTTON_COUNT: usize = 4;
 
 /// 同步屏一次点按的语义，main 按此调 SyncService/WifiService。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,6 +610,8 @@ pub enum SyncTap {
     Start,
     /// 服务器地址（进英文键盘，明文）。
     ServerAddress,
+    /// USB 串口传书（进传书屏，PC 脚本经 COM 口发书）。
+    UsbUpload,
     /// 返回设置页。
     Back,
 }
@@ -621,8 +623,34 @@ pub fn sync_tap_at(x: u16, y: u16) -> Option<SyncTap> {
         .map(|index| match index {
             0 => SyncTap::Start,
             1 => SyncTap::ServerAddress,
+            2 => SyncTap::UsbUpload,
             _ => SyncTap::Back,
         })
+}
+
+// ---- USB 传书屏几何 ----
+// 开始接收 / 返回两键（与同步屏按钮同几何公式下移），
+// 接收中整屏只剩「取消」一键（cancel_button_rect 同位）。
+
+/// 传书屏按钮：0=开始接收，1=返回同步屏。
+pub fn upload_button_rect(index: usize) -> crate::Rect {
+    sync_button_rect(index + 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadTap {
+    Start,
+    Back,
+}
+
+pub fn upload_tap_at(x: u16, y: u16) -> Option<UploadTap> {
+    if upload_button_rect(0).contains(x, y) {
+        Some(UploadTap::Start)
+    } else if upload_button_rect(1).contains(x, y) {
+        Some(UploadTap::Back)
+    } else {
+        None
+    }
 }
 
 // ---- 书架 / 搜索结果 / 一键更新屏几何 ----

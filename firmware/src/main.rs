@@ -55,6 +55,7 @@ mod sync;
 mod touch;
 #[allow(dead_code)]
 mod ui;
+mod upload;
 mod util;
 #[cfg_attr(feature = "qemu", allow(dead_code))]
 mod wifi;
@@ -902,12 +903,76 @@ fn reader_main() {
                                         );
                                     }
                                     Screen::Sync => {
-                                        screen = handle_sync_tap(
-                                            point.x,
-                                            point.y,
-                                            wifi_service.as_mut(),
-                                            &mut sync_service,
-                                        );
+                                        if ui::sync_tap_at(point.x, point.y)
+                                            == Some(ui::SyncTap::UsbUpload)
+                                        {
+                                            screen = Screen::UsbUpload;
+                                        } else {
+                                            screen = handle_sync_tap(
+                                                point.x,
+                                                point.y,
+                                                wifi_service.as_mut(),
+                                                &mut sync_service,
+                                            );
+                                        }
+                                    }
+                                    Screen::UsbUpload => {
+                                        match ui::upload_tap_at(point.x, point.y) {
+                                            Some(ui::UploadTap::Back) => {
+                                                screen = Screen::Sync;
+                                            }
+                                            Some(ui::UploadTap::Start) => {
+                                                // 阻塞接收：进度回调重绘传书屏，
+                                                // 取消轮询触摸取消键。
+                                                ui_state.upload_status =
+                                                    "等待电脑发送…".to_string();
+                                                render_screen(
+                                                    &mut display,
+                                                    screen,
+                                                    wifi_service.as_ref(),
+                                                    &device_settings,
+                                                    reading.as_ref(),
+                                                    &sync_service,
+                                                    &ui_state,
+                                                    now_ms,
+                                                );
+                                                let outcome = {
+                                                    let mut last_pct = u64::MAX;
+                                                    let mut progress =
+                                                        |received: u64, total: u64, name: &str| {
+                                                            let pct = (received * 100)
+                                                                .checked_div(total)
+                                                                .unwrap_or(0);
+                                                            if pct != last_pct {
+                                                                last_pct = pct;
+                                                                if let Some(d) = display.as_mut() {
+                                                                    d.render_upload(
+                                                                        &format!(
+                                                                            "接收《{name}》{pct}%"
+                                                                        ),
+                                                                        true,
+                                                                    );
+                                                                    let _ = d.flush_full_frame();
+                                                                }
+                                                            }
+                                                        };
+                                                    let mut cancelled = || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y));
+                                                    upload::run_upload(
+                                                        &mut sync_service,
+                                                        &mut progress,
+                                                        &mut cancelled,
+                                                    )
+                                                };
+                                                ui_state.upload_status = match outcome.chapters {
+                                                    Some(n) => {
+                                                        format!("{}（{n} 章）", outcome.message)
+                                                    }
+                                                    None => outcome.message,
+                                                };
+                                                screen = Screen::UsbUpload;
+                                            }
+                                            None => {}
+                                        }
                                     }
                                     Screen::ServerKeyboard { return_to } => {
                                         if let Some(service) = wifi_service.as_mut() {
@@ -1516,6 +1581,10 @@ fn screen_signature(
                 );
             }
         },
+        Screen::UsbUpload => {
+            sig.tag("usb-upload");
+            sig.write_opt_str(Some(ui_state.upload_status.as_str()));
+        }
         Screen::Sync => {
             sig.tag("sync");
             write_sync_state_visible(&mut sig, sync_service.state());
@@ -1821,6 +1890,7 @@ fn render_screen(
             ),
         },
         Screen::Sync => display.render_sync(sync_service.state(), sync_service.notice()),
+        Screen::UsbUpload => display.render_upload(&ui_state.upload_status, false),
         Screen::ServerKeyboard { .. } => match wifi_service.and_then(|s| s.server_keyboard()) {
             Some(keyboard) => display.render_keyboard(
                 "同步服务器",
@@ -2336,6 +2406,7 @@ fn handle_sync_tap(
                 Screen::Sync
             }
         },
+        ui::SyncTap::UsbUpload => Screen::UsbUpload,
         ui::SyncTap::Back => Screen::Settings,
     }
 }
@@ -2369,6 +2440,8 @@ struct UiState {
     pressed: Option<(u16, u16)>,
     /// 长按删书待确认的书（book_id, 书名）。
     pending_delete: Option<(String, String)>,
+    /// USB 传书屏状态文案（等待/进度/结果）。
+    upload_status: String,
 }
 
 impl Default for UiState {
@@ -2394,6 +2467,7 @@ impl Default for UiState {
             directory: None,
             pressed: None,
             pending_delete: None,
+            upload_status: String::from("点「开始接收」后在电脑运行脚本"),
         }
     }
 }
