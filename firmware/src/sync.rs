@@ -1163,7 +1163,8 @@ fn execute_http(request: &HttpRequest) -> std::result::Result<(u16, Vec<u8>), St
         .map(|len| len.min(1024 * 1024) as usize)
         .unwrap_or(16 * 1024);
     let mut body = Vec::with_capacity(reserve);
-    let mut chunk = [0u8; 4096];
+    // 堆分配：主任务栈 16KB，勿放 KB 级栈数组（见 import_local_txt 教训）。
+    let mut chunk = vec![0u8; 4096];
     loop {
         let read = response.read(&mut chunk).map_err(|e| {
             log::warn!("sync: http read failed: {e:?}");
@@ -1302,7 +1303,13 @@ fn import_local_txt(
     // 先读一块嗅探编码：UTF-8 BOM/合法 UTF-8 → UTF-8，
     // 否则按 GBK（中文 txt 常见）。UTF-16 直接报不支持，
     // 不导乱码书。
-    let mut first = [0u8; 8192];
+    // 缓冲必须堆分配：主任务栈仅 16KB（sdkconfig
+    // ESP_MAIN_TASK_STACK_SIZE），first+chunk 拷贝+解码 out
+    // 三个 8KB 栈数组叠加 24KB 必溢出，溢出后不在本函数
+    // 崩、而是踩坏栈上返回地址/保存寄存器，表现为随后
+    // Display::new 里 LoadProhibited panic 循环
+    // （2027-01-01 真机 62ec020，TF 有待导入 txt 时触发）。
+    let mut first = vec![0u8; 8192];
     let first_len = source
         .read(&mut first)
         .map_err(|e| format!("读源文件失败：{e}"))?;
@@ -1366,15 +1373,16 @@ fn import_local_txt(
     }
 
     let mut pending = String::new();
+    // first 直接复用为读块，不再拷贝一份（同上栈溢出教训）。
     let mut chunk = first;
     let mut chunk_len = first_len;
+    let mut out = vec![0u8; 8192];
     loop {
         let last = chunk_len == 0;
         // 解码一块进 pending，再按行消费完整行。
         let mut decoded = String::new();
         let mut read_pos = 0usize;
         loop {
-            let mut out = [0u8; 8192];
             // encoding_rs 的 decode_to_string 需要 &mut String
             // 且容量足够；用 decode 到字节缓冲再拼更可控。
             let (result, read, written, _) =

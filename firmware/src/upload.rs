@@ -91,7 +91,8 @@ fn receive_loop(
     let mut file_name = String::new();
     let mut part_path = String::new();
     let mut last_activity = Instant::now();
-    let mut buf = [0u8; 4096];
+    // 堆分配：主任务栈 16KB，勿放 KB 级栈数组。
+    let mut buf = vec![0u8; 4096];
 
     send_frame(frame_type::READY, 0, &[]);
     loop {
