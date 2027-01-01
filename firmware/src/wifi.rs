@@ -1,10 +1,13 @@
 //! Wi-Fi 执行层：把 reader-core 的 [`WifiFlow`] 状态机接到
 //! esp-idf-svc 0.54.2 的 `EspWifi` 上（扫描/连接/NVS 凭据）。
 //!
-//! **未上板验证**：本模块只通过了 xtensa 目标编译 + clippy，
-//! 扫描/连接/断开原因码/省电电流都还没有在 JC3248W535C_I_Y
-//! 实机上跑过。文中标 TODO(上板验证) 的地方是预期可能要调的点，
-//! 不要把「编译通过」当成「Wi-Fi 能用」。
+//! **真机状态**：2027-01-01 Maicy 实测扫不到网络。本轮修复
+//! 首要嫌疑——`esp_wifi_start` 异步未等 StaStarted 就立刻
+//! 扫描（驱动以 NOT_STARTED 拒绝、旧代码还把失败冒充成
+//! 「扫描超时」）；同时设国家码 CN（12/13 信道）、扫描期
+//! 关 modem 省电、显式主动扫描参数、ScanDone 事件与每条
+//! AP 打诊断日志、失败真原因上屏。修复后真机是否扫到
+//! 待复测，不要把「编译通过」当成「Wi-Fi 能用」。
 //!
 //! ## 分工
 //!
@@ -62,7 +65,7 @@ use std::time::{Duration, Instant};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::sys;
-use esp_idf_svc::wifi::config::ScanConfig;
+use esp_idf_svc::wifi::config::{ScanConfig, ScanType};
 use esp_idf_svc::wifi::{
     AccessPointInfo, AuthMethod, ClientConfiguration, Configuration, EspWifi, PmfConfiguration,
     WifiEvent,
@@ -125,6 +128,10 @@ struct Radio {
     /// 只在 connecting 期间消费；自己主动断开/关射频触发的
     /// 事件会被清掉，不误报成连接失败。
     disconnect_reason: Arc<Mutex<Option<u16>>>,
+    /// ScanDone 事件的 (成功?, 结果数)：诊断用，与
+    /// is_scan_done 轮询互相印证（事件没来/来了但 0 条/
+    /// status 失败是三种不同病因）。
+    scan_done_info: Arc<Mutex<Option<(bool, usize)>>>,
     /// 订阅句柄必须活着，drop 即退订。
     _subscription: EspSubscription<'static, System>,
 }
@@ -446,21 +453,36 @@ impl WifiService {
     fn action_start_scan(&mut self, timeout_ms: u32) -> Vec<WifiAction> {
         log::info!("wifi: manual scan start (cap {timeout_ms}ms)");
         let result = self.ensure_radio_started().and_then(|radio| {
-            radio
-                .wifi
-                .start_scan(&ScanConfig::default(), false)
-                .map(|()| {
-                    radio.scanning = true;
-                })
+            *radio.scan_done_info.lock().unwrap() = None;
+            // 显式主动扫描参数，不吃 ScanConfig::default 的
+            // min/max=0（IDF 默认驻留）：每信道 100~300ms、
+            // 全信道（channel None）、show_hidden 让隐藏
+            // SSID 的 AP 也进结果（空 SSID 随后被状态机过滤，
+            // 但同名隐藏网络能被看见）。ESP32-S3 只有
+            // 2.4GHz，5GHz 网络本来就扫不到，空结果提示
+            // 已在状态机明说。
+            let config = ScanConfig {
+                scan_type: ScanType::Active {
+                    min: Duration::from_millis(100),
+                    max: Duration::from_millis(300),
+                },
+                show_hidden: true,
+                ..ScanConfig::default()
+            };
+            log::info!(
+                "wifi: start_scan active 100-300ms/ch all-channels show_hidden sta_started={:?}",
+                radio.wifi.is_started()
+            );
+            radio.wifi.start_scan(&config, false).map(|()| {
+                radio.scanning = true;
+            })
         });
         if let Err(e) = result {
-            // 状态机没有「扫描启动失败」事件（reader-core 只读，
-            // 本轮不改它）：打 error 后用 tick 把本次扫描判定为
-            // 超时收尾（停扫+关射频+保留旧列表），提示文案会是
-            // 「扫描超时」而非真实原因——已知局限，TODO 给
-            // reader-core 加 scan-error 事件后改走真原因。
-            log::error!("wifi: start scan failed: {e:?} (reporting as scan timeout)");
-            return self.flow.tick(timeout_ms);
+            // 真原因上屏 + 日志，不再冒充扫描超时。
+            log::error!("wifi: start scan failed: {e:?} code={}", e.code());
+            return self
+                .flow
+                .on_scan_error(format!("扫描启动失败（错误{}），请重试", e.code()));
         }
         Vec::new()
     }
@@ -556,14 +578,30 @@ impl WifiService {
                 .ok_or_else(sys::EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>)?;
             let disconnect_reason = Arc::new(Mutex::new(None));
             let reason_sink = disconnect_reason.clone();
+            let scan_done_info = Arc::new(Mutex::new(None));
+            let scan_sink = scan_done_info.clone();
             // 先订阅再建 EspWifi：驱动自己的状态订阅与我们的
             // reason 订阅互不影响，顺序不敏感，但先订阅不会漏
             // 掉 init 期间的事件。
-            let subscription = self.sysloop.subscribe::<WifiEvent, _>(move |event| {
-                if let WifiEvent::StaDisconnected(disconnected) = event {
-                    *reason_sink.lock().unwrap() = Some(disconnected.reason());
-                }
-            })?;
+            let subscription =
+                self.sysloop
+                    .subscribe::<WifiEvent, _>(move |event| match event {
+                        WifiEvent::StaDisconnected(disconnected) => {
+                            *reason_sink.lock().unwrap() = Some(disconnected.reason());
+                        }
+                        WifiEvent::ScanDone(done) => {
+                            log::info!(
+                                "wifi: ScanDone event success={} number={} id={}",
+                                done.is_successful(),
+                                done.len(),
+                                done.id()
+                            );
+                            *scan_sink.lock().unwrap() = Some((done.is_successful(), done.len()));
+                        }
+                        WifiEvent::StaStarted => log::info!("wifi: StaStarted event"),
+                        WifiEvent::StaStopped => log::info!("wifi: StaStopped event"),
+                        _ => {}
+                    })?;
             // nvs: None → IDF nvs_enable=0，驱动不另存凭据（模块头）。
             let wifi = match EspWifi::new(modem, self.sysloop.clone(), None) {
                 Ok(wifi) => wifi,
@@ -582,6 +620,7 @@ impl WifiService {
                 connecting: false,
                 connect_deadline: None,
                 disconnect_reason,
+                scan_done_info,
                 _subscription: subscription,
             });
         }
@@ -597,7 +636,47 @@ impl WifiService {
                     .wifi
                     .set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
             }
+            // 国家码 CN：默认世界安全域只扫 1~11 信道，
+            // 国内路由器自动信道可能落在 12/13，不设会
+            // 扫不到自家 AP。失败只记日志不拦扫描。
+            let country = c"CN";
+            let ret = unsafe { sys::esp_wifi_set_country_code(country.as_ptr(), false) };
+            if ret != sys::ESP_OK {
+                log::warn!("wifi: set_country_code CN failed: {ret}");
+            }
+            // 扫描/连接期间关 modem 省电：MIN_MODEM 下射频
+            // 周期休眠，弱信号扫描容易漏 AP；射频只在
+            // 扫描/连接/已连接时开，功耗代价可控。
+            let ret = unsafe { sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE) };
+            if ret != sys::ESP_OK {
+                log::warn!("wifi: set_ps NONE failed: {ret}");
+            }
             radio.wifi.start()?;
+            // esp_wifi_start 是异步的：STA 接口真正起来以
+            // StaStarted 事件为准（BlockingWifi::start 同样
+            // 等 is_started）。不等就立刻 scan/connect，
+            // 驱动会以 NOT_STARTED 拒绝——真机「扫不到」
+            // 的首要嫌疑。等到就绪再返回，上限 3 秒。
+            let wait_start = Instant::now();
+            loop {
+                match radio.wifi.is_started() {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        if wait_start.elapsed() > Duration::from_secs(3) {
+                            log::error!("wifi: STA not started after 3s (start race/timeout)");
+                            return Err(
+                                sys::EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>(),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            log::info!(
+                "wifi: STA started in {}ms",
+                wait_start.elapsed().as_millis()
+            );
             radio.started = true;
         }
         Ok(radio)
@@ -610,6 +689,7 @@ impl WifiService {
         enum PollOutcome {
             None,
             ScanResults(Vec<WifiNetwork>),
+            ScanError(String),
             ConnectResult(core::result::Result<(), WifiFailReason>),
             ConnectionLost,
         }
@@ -621,19 +701,37 @@ impl WifiService {
                 match radio.wifi.is_scan_done() {
                     Ok(true) => {
                         radio.scanning = false;
-                        let networks = match radio.wifi.get_scan_result() {
+                        let event_info = *radio.scan_done_info.lock().unwrap();
+                        match radio.wifi.get_scan_result() {
                             Ok(results) => {
-                                log::info!("wifi: scan done, {} APs", results.len());
-                                results.iter().map(network_from_ap).collect()
+                                log::info!(
+                                    "wifi: scan done, {} APs (event={event_info:?})",
+                                    results.len()
+                                );
+                                for ap in &results {
+                                    log::info!(
+                                        "wifi:   AP ssid={} rssi={} ch={} auth={:?}",
+                                        ap.ssid,
+                                        ap.signal_strength,
+                                        ap.channel,
+                                        ap.auth_method
+                                    );
+                                }
+                                PollOutcome::ScanResults(
+                                    results.iter().map(network_from_ap).collect(),
+                                )
                             }
                             Err(e) => {
-                                // 扫完了却取不到结果：按空结果收尾
-                                // （关射频+未找到提示），error 日志留痕。
-                                log::error!("wifi: get_scan_result failed: {e:?}");
-                                Vec::new()
+                                log::error!(
+                                    "wifi: get_scan_result failed: {e:?} code={} event={event_info:?}",
+                                    e.code()
+                                );
+                                PollOutcome::ScanError(format!(
+                                    "扫描取结果失败（错误{}），请重试",
+                                    e.code()
+                                ))
                             }
-                        };
-                        PollOutcome::ScanResults(networks)
+                        }
                     }
                     Ok(false) => PollOutcome::None,
                     Err(e) => {
@@ -705,6 +803,7 @@ impl WifiService {
         let actions = match outcome {
             PollOutcome::None => return,
             PollOutcome::ScanResults(networks) => self.flow.on_scan_results(networks),
+            PollOutcome::ScanError(message) => self.flow.on_scan_error(message),
             PollOutcome::ConnectResult(result) => self.flow.on_connect_result(result),
             PollOutcome::ConnectionLost => {
                 log::warn!("wifi: connection lost (AP gone?), disconnecting");

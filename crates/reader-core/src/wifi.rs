@@ -582,7 +582,10 @@ impl WifiFlow {
         deduped.sort_by_key(|n| core::cmp::Reverse(n.rssi_dbm));
         deduped.truncate(MAX_SCAN_RESULTS);
         self.notice = if deduped.is_empty() {
-            Some(String::from("未找到网络，请靠近路由器再扫描"))
+            // ESP32-S3 只有 2.4GHz 射频：家里路由器若只开
+            // 5GHz（或双频合一但 2.4G 关了）必然扫不到，
+            // 提示里明说，免得用户以为机器坏了。
+            Some(String::from("未找到2.4GHz网络，请靠近路由器"))
         } else {
             None
         };
@@ -591,6 +594,20 @@ impl WifiFlow {
         self.state = WifiState::Idle;
         // 扫完停射频省电：列表已经拿到，射频没有继续开的理由。
         self.radio_on = false;
+        alloc::vec![WifiAction::RadioOff]
+    }
+
+    /// 固件回报扫描启动/取结果失败（驱动错误码已由固件
+    /// 翻成人话）：停扫关射频、保留上次列表、屏上明示真实
+    /// 原因。不要冒充「扫描超时」——真机扫不到时用户和
+    /// 日志都需要真原因才能定位（射频未就绪/驱动报错等）。
+    pub fn on_scan_error(&mut self, message: String) -> Vec<WifiAction> {
+        if self.state != WifiState::Scanning {
+            return Vec::new();
+        }
+        self.state = WifiState::Idle;
+        self.radio_on = false;
+        self.notice = Some(message);
         alloc::vec![WifiAction::RadioOff]
     }
 
@@ -920,7 +937,21 @@ mod tests {
         flow.start_scan();
         flow.on_scan_results(vec![]);
         assert!(flow.networks().is_empty());
-        assert!(flow.notice().unwrap().contains("未找到网络"));
+        assert!(flow.notice().unwrap().contains("未找到2.4GHz网络"));
+    }
+
+    #[test]
+    fn scan_error_shows_real_reason_and_keeps_list() {
+        let mut flow = flow_with_results();
+        flow.start_scan();
+        let actions = flow.on_scan_error(String::from("扫描启动失败（错误12345），请重试"));
+        assert_eq!(actions, vec![WifiAction::RadioOff]);
+        assert_eq!(flow.state(), WifiState::Idle);
+        assert!(!flow.radio_on());
+        assert_eq!(flow.networks().len(), 3, "失败保留上次列表");
+        assert!(flow.notice().unwrap().contains("扫描启动失败"));
+        // 非扫描状态迟到的错误忽略。
+        assert!(flow.on_scan_error(String::from("x")).is_empty());
     }
 
     #[test]
