@@ -216,6 +216,11 @@ pub fn diff_rects(prev: &[u16], curr: &[u16], screen_w: u16, screen_h: u16) -> D
                 tracker.push(aligned);
             }
         }
+        // 脏区已达整帧阈值：调用方只看 should_full_frame
+        // 走整帧，剩余行不用再扫（整页变化省大半 diff）。
+        if tracker.should_full_frame(screen_w, screen_h) {
+            return tracker;
+        }
     }
     tracker
 }

@@ -399,6 +399,8 @@ fn reader_main() {
     let mut swallow_gesture = false;
     // 按压语义状态：(x, y, down_ms, long_fired, swipe_fired, cancelled)
     let mut press_state: Option<(u16, u16, u64, bool, bool, bool)> = None;
+    // 最近一次 Down 确认时刻（延迟埋点 down->tap）。
+    let mut last_down_ms: u64 = 0;
     #[cfg(feature = "qemu")]
     let mut qemu_pending_up = false;
 
@@ -521,6 +523,7 @@ fn reader_main() {
                     let gesture = match event {
                         Some(reader_core::TouchEvent::Down { x, y, at_ms }) => {
                             press_state = Some((x, y, at_ms, false, false, false));
+                            last_down_ms = at_ms;
                             if screen == Screen::Reading && !screen_off && !screen_guard.is_off() {
                                 // 阅读 Down 触发；后续 Up 不再 Tap。
                                 if let Some(state) = &mut press_state {
@@ -611,23 +614,30 @@ fn reader_main() {
                             }
                             if !swallow_gesture {
                                 ui_state.pressed = Some((point.x, point.y));
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    now_ms,
+                                // 按下反馈快路径：只推 36x36 圆环
+                                // 窗口，不整屏渲染（旧路径整屏软件
+                                // 渲染+diff 是点按延迟大头）。
+                                let feedback_start = Instant::now();
+                                if let Some(d) = display.as_mut() {
+                                    d.show_pressed(point.x, point.y);
+                                }
+                                log::info!(
+                                    "touch down x={} y={} feedback in {}ms",
+                                    point.x,
+                                    point.y,
+                                    feedback_start.elapsed().as_millis()
                                 );
-                                last_redraw = Instant::now();
                             }
                         }
                         Some(reader_core::Gesture::Tap(point)) => {
                             let tap_start = Instant::now();
                             let tap_screen = screen;
                             ui_state.pressed = None;
+                            if let Some(d) = display.as_mut() {
+                                d.clear_pressed();
+                            }
+                            let mut tap_render_ms = 0u64;
+                            let mut tap_flush_ms = 0u64;
                             idle.note_activity(now_secs);
                             screen_guard.note_activity(now_ms);
                             if !swallow_gesture {
@@ -635,7 +645,7 @@ fn reader_main() {
                                 if ui::back_button_rect().contains(point.x, point.y) {
                                     if let Some(back) = screen.back_target() {
                                         screen = back;
-                                        render_screen(
+                                        (tap_render_ms, tap_flush_ms) = render_screen(
                                             &mut display,
                                             screen,
                                             wifi_service.as_ref(),
@@ -1000,7 +1010,7 @@ fn reader_main() {
                                 // last_redraw 共 17 处）；签名门控使内容
                                 // 未变时零流量。熄屏休眠不渲染。
                                 if !screen_off {
-                                    render_screen(
+                                    (tap_render_ms, tap_flush_ms) = render_screen(
                                         &mut display,
                                         screen,
                                         wifi_service.as_ref(),
@@ -1017,15 +1027,25 @@ fn reader_main() {
                                 last_redraw = Instant::now();
                             }
                             swallow_gesture = false;
+                            // 逐段埋点：down_to_tap 含手指按住时长+
+                            // 抬起确认（3 空读+30ms），handled 是
+                            // Up 分发后处理+渲染+flush。
                             log::info!(
-                                "touch x={} y={} screen={tap_screen:?} handled+rendered in {}ms",
+                                "touch x={} y={} screen={tap_screen:?} handled+rendered in {}ms down_to_tap={}ms render={}ms flush={}ms dirty={}px",
                                 point.x,
                                 point.y,
-                                tap_start.elapsed().as_millis()
+                                tap_start.elapsed().as_millis(),
+                                now_ms.saturating_sub(last_down_ms),
+                                tap_render_ms,
+                                tap_flush_ms,
+                                display.as_ref().map(|d| d.last_dirty_area).unwrap_or(0)
                             );
                         }
                         Some(reader_core::Gesture::LongPress(point)) => {
                             ui_state.pressed = None;
+                            if let Some(d) = display.as_mut() {
+                                d.clear_pressed();
+                            }
                             if !swallow_gesture && screen == Screen::Shelf {
                                 if let Some(row) = ui::library_row_at(
                                     point.x,
@@ -1061,6 +1081,9 @@ fn reader_main() {
                         }
                         Some(reader_core::Gesture::Swipe(dir)) => {
                             ui_state.pressed = None;
+                            if let Some(d) = display.as_mut() {
+                                d.clear_pressed();
+                            }
                             if !swallow_gesture && screen == Screen::Reading {
                                 page_turn = match dir {
                                     reader_core::SwipeDir::Left => Some(1),
@@ -1071,17 +1094,9 @@ fn reader_main() {
                         }
                         Some(reader_core::Gesture::Up) | Some(reader_core::Gesture::Move(_)) => {
                             if ui_state.pressed.take().is_some() {
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    now_ms,
-                                );
-                                last_redraw = Instant::now();
+                                if let Some(d) = display.as_mut() {
+                                    d.clear_pressed();
+                                }
                             }
                             swallow_gesture = false;
                         }
@@ -1348,11 +1363,11 @@ fn reader_main() {
             }
         }
 
-        // INT 驱动早醒：20ms 节拍切 5ms 片，INT 边沿到达
-        // 立刻进下一圈读触摸（按下响应不再等满节拍）；
+        // INT 驱动早醒：20ms 节拍切 2ms 片，INT 边沿到达
+        // 立刻进下一圈读触摸（INT->poll 最坏约 2ms）；
         // 无边沿时节拍不变，轮询兜底照常。
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(5));
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(2));
             if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
                 break;
             }
@@ -1695,10 +1710,13 @@ fn render_screen(
     sync_service: &sync::SyncService,
     ui_state: &UiState,
     now_ms: u64,
-) {
+) -> (u64, u64) {
+    // 返回 (软件渲染 ms, flush ms) 供触摸延迟埋点；
+    // 签名门控跳过时 (0, 0)。
     let Some(display) = display.as_mut() else {
-        return;
+        return (0, 0);
     };
+    let render_start = Instant::now();
     // 渲染+flush 期间钉 CPU 160MHz（DFS 无 lock 时停在
     // 80MHz，整屏渲染半速是点按延迟主因之一）。
     let _boost = power::CpuBoost::acquire();
@@ -1722,7 +1740,7 @@ fn render_screen(
     );
     if let Some(signature) = signature {
         if !display.redraw_needed(signature) {
-            return;
+            return (0, 0);
         }
     }
     match screen {
@@ -1908,6 +1926,7 @@ fn render_screen(
     if let Some((x, y)) = ui_state.pressed {
         display.draw_pressed(x, y);
     }
+    let render_ms = render_start.elapsed().as_millis() as u64;
     match display.flush_full_frame() {
         Ok(()) => {
             // flush 成功才记账：失败时基线保持失效，下一
@@ -1918,6 +1937,7 @@ fn render_screen(
         }
         Err(e) => log::error!("frame flush failed: {e:?}"),
     }
+    (render_ms, display.last_flush_ms)
 }
 
 fn pin_setting_label(device_settings: &settings::Settings) -> &'static str {

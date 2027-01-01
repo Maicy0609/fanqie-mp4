@@ -517,6 +517,13 @@ pub struct Display {
     /// TE 边沿探测结果：探测到才等 TE 再刷（见模块头）。
     #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
     te_active: bool,
+    /// 按下反馈快路径：圆环下被盖住的像素备份（rect, pixels），
+    /// show_pressed 存、clear_pressed 恢复，只推 36x36 窗口，
+    /// 不再为一个圆环整屏软件渲染+整帧 diff（真机延迟主因）。
+    pressed_patch: Option<(reader_core::dirty::Rect, Vec<u16>)>,
+    /// 最近一次 flush 耗时与脏区面积（触摸延迟埋点，main 读）。
+    pub last_flush_ms: u64,
+    pub last_dirty_area: u32,
 }
 
 impl Display {
@@ -551,6 +558,9 @@ impl Display {
                 scratch: Vec::new(),
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 te_active: false,
+                pressed_patch: None,
+                last_flush_ms: 0,
+                last_dirty_area: 0,
             };
             display.set_display_on(true)?;
             log::info!(
@@ -692,6 +702,9 @@ impl Display {
                 scratch: Vec::new(),
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 te_active: false,
+                pressed_patch: None,
+                last_flush_ms: 0,
+                last_dirty_area: 0,
             };
             #[cfg(feature = "board-jc4832")]
             display.probe_te();
@@ -768,6 +781,20 @@ impl Display {
         allow(clippy::needless_return)
     )]
     pub fn flush_full_frame(&mut self) -> Result<()> {
+        // 整帧渲染已重写帧缓冲，圆环像素备份失效（圆环若在
+        // 帧里由本次渲染决定，不再靠 patch 恢复）。
+        self.pressed_patch = None;
+        let flush_start = std::time::Instant::now();
+        let result = self.flush_full_frame_inner();
+        self.last_flush_ms = flush_start.elapsed().as_millis() as u64;
+        result
+    }
+
+    #[cfg_attr(
+        any(feature = "qemu", feature = "board-jc4832"),
+        allow(clippy::needless_return)
+    )]
+    fn flush_full_frame_inner(&mut self) -> Result<()> {
         // QEMU：draw_bitmap 的 update_content 指针由设备模型读
         // guest 内存，PSRAM 帧缓冲读不到（实测全黑）。改拷进
         // 组件专用帧缓冲（0x20000000）再 refresh。
@@ -875,6 +902,7 @@ impl Display {
     /// 等下一个 TE 边沿（防撕裂），最坏等 20ms 超时放行。
     /// 只在整帧/大脏区推送前调用，小窗口撕裂不可见不值得等。
     #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+    #[allow(dead_code)] // 点按延迟优先已停用，保留备查
     fn wait_te(&self) {
         use core::sync::atomic::Ordering;
         if !self.te_active {
@@ -912,12 +940,16 @@ impl Display {
             board::LCD_WIDTH,
             board::LCD_HEIGHT,
         );
+        self.last_dirty_area = tracker.total_area();
         let result = (|| -> Result<()> {
             if tracker.is_empty() {
                 return Ok(());
             }
             if tracker.should_full_frame(board::LCD_WIDTH, board::LCD_HEIGHT) {
-                self.wait_te();
+                // 不等 TE：60Hz TE 平均多等约 8ms、最坏 16.7ms，
+                // 点按响应优先于防撕裂（GRAM 面板撕裂只是一帧
+                // 横线，厂家 LVGL 示例同样不等 TE）。wait_te 保留
+                // 备查，probe 结果仍打日志。
                 self.flush_strips()?;
                 prev.as_mut_slice()
                     .copy_from_slice(self.framebuffer.as_slice());
@@ -1565,6 +1597,73 @@ impl Display {
             18,
             self.theme.accent565(),
         );
+    }
+
+    /// 按下反馈快路径：备份圆环下像素、画圆环、只推
+    /// 36x36 窗口。旧路径为圆环整屏 render+diff+flush，
+    /// 软件渲染整屏是点按延迟大头；窗口传输仅约 2.6KB
+    /// （40MHz QSPI 理论约 0.13ms）。prev_frame 同步该
+    /// 窗口，否则 clear 时 diff 看不到变化、圆环留在屏上。
+    pub fn show_pressed(&mut self, x: u16, y: u16) {
+        self.clear_pressed();
+        let rect =
+            reader_core::dirty::Rect::new(x.saturating_sub(18), y.saturating_sub(18), 36, 36);
+        let Some(rect) = rect.align_x4(board::LCD_WIDTH, board::LCD_HEIGHT) else {
+            return;
+        };
+        let w = board::LCD_WIDTH as usize;
+        let mut patch = Vec::with_capacity(rect.area() as usize);
+        for row in rect.y..rect.y_end() {
+            let start = row as usize * w + rect.x as usize;
+            patch.extend_from_slice(&self.framebuffer.as_slice()[start..start + rect.w as usize]);
+        }
+        self.draw_pressed(x, y);
+        self.pressed_patch = Some((rect, patch));
+        self.flush_pressed_rect(rect);
+    }
+
+    /// 清除按下圆环：恢复备份像素并只推该窗口。无 patch
+    /// （已被整帧渲染覆盖）时为空操作，圆环由整帧路径处理。
+    pub fn clear_pressed(&mut self) {
+        let Some((rect, patch)) = self.pressed_patch.take() else {
+            return;
+        };
+        let w = board::LCD_WIDTH as usize;
+        for (i, row) in (rect.y..rect.y_end()).enumerate() {
+            let start = row as usize * w + rect.x as usize;
+            let src = i * rect.w as usize;
+            self.framebuffer.as_mut_slice()[start..start + rect.w as usize]
+                .copy_from_slice(&patch[src..src + rect.w as usize]);
+        }
+        self.flush_pressed_rect(rect);
+    }
+
+    fn flush_pressed_rect(&mut self, rect: reader_core::dirty::Rect) {
+        #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+        {
+            if let Err(e) = self.flush_rect(rect) {
+                log::error!("pressed feedback flush failed: {e:?}");
+                return;
+            }
+            if let Some(prev) = self.prev_frame.as_mut() {
+                let w = board::LCD_WIDTH as usize;
+                for row in rect.y..rect.y_end() {
+                    let start = row as usize * w + rect.x as usize;
+                    prev.as_mut_slice()[start..start + rect.w as usize].copy_from_slice(
+                        &self.framebuffer.as_slice()[start..start + rect.w as usize],
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(feature = "board-jc4832", not(feature = "qemu"))))]
+        {
+            let _ = rect;
+            // 旧板/QEMU 无真窗口：整帧推（patch 已由
+            // flush_full_frame 作废，恢复逻辑不依赖它）。
+            let patch = self.pressed_patch.take();
+            let _ = self.flush_full_frame();
+            self.pressed_patch = patch;
+        }
     }
 
     /// 统一返回键 overlay：顶栏左上固定位。
