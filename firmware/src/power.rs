@@ -109,12 +109,15 @@ impl IdleTracker {
     }
 }
 
-/// DFS 配置：CPU 80~160MHz 动态调频（方案书 §3.1）。
+/// DFS 配置：CPU 80~240MHz 动态调频。max 240 只在
+/// CpuBoost 持有期间（渲染+flush 约百 ms）到达，平时
+/// DFS 停 min 80MHz；整屏渲染 PSRAM 逐像素是页面跳转
+/// 延迟大头，160→240 约 1.5×。
 /// light_sleep_enable=false：自动 light sleep 会和手动状态机
 /// 打架（背光/INT 时序不可控），睡眠时机由状态机显式决定。
 pub fn configure_pm() -> Result<()> {
     let mut config: sys::esp_pm_config_t = unsafe { core::mem::zeroed() };
-    config.max_freq_mhz = 160;
+    config.max_freq_mhz = 240;
     config.min_freq_mhz = 80;
     config.light_sleep_enable = false;
     unsafe {
@@ -143,7 +146,7 @@ pub fn configure_pm() -> Result<()> {
 
 static CPU_LOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// RAII：持有期间 CPU 钉在 max 160MHz（渲染/flush 用），
+/// RAII：持有期间 CPU 钉在 max 240MHz（渲染/flush 用），
 /// drop 释放回 DFS。锁没建成（QEMU/PM 关）时为空操作。
 pub struct CpuBoost;
 

@@ -271,3 +271,21 @@ host 同基准（tools/perf-bench 新增两项，checksum
 
 真机绝对值待刷机后看日志 `render=/flush=` 回填，
 host 倍率不直接当真机结论。
+
+### flush 78ms 深挖（同日第二轮，真机 render 59~98ms / flush 78~80ms）
+
+flush 远超 quad 传输理论 15ms 的构成（代码审计）：
+旧 scratch 是 Vec 条带 25.6KB，超
+SPIRAM_MALLOC_ALWAYSINTERNAL=16KB 阈值落 PSRAM；
+flush 路径 = diff 扫两帧 PSRAM + 条带 PSRAM→PSRAM
+拷贝 + swap 再扫一遍 + DMA 读 PSRAM + prev 整帧
+PSRAM 拷贝，约 1.8MB PSRAM 流量压过传输本身。
+
+改动：帧缓冲新板改大端存放（写入时 swap，flush 免
+swap 遍）；scratch 改内部 SRAM DMA 双缓冲 60 行条带
+交替（防覆盖 DMA 在读缓冲）；prev 只同步脏矩形；
+QSPI 40→60MHz（同板 ES3C35P LovyanGFX 配置默认
+60MHz、80MHz 数据损坏，社区实测）；渲染+flush 的
+CpuBoost 钉频 160→240MHz（DFS min 80 不变，改
+sdkconfig.defaults 需删已生成 sdkconfig 才生效）。
+目标跳转 <80ms，真机值待刷机日志回填。

@@ -1730,7 +1730,7 @@ fn render_screen(
         return (0, 0);
     };
     let render_start = Instant::now();
-    // 渲染+flush 期间钉 CPU 160MHz（DFS 无 lock 时停在
+    // 渲染+flush 期间钉 CPU 240MHz（DFS 无 lock 时停在
     // 80MHz，整屏渲染半速是点按延迟主因之一）。
     let _boost = power::CpuBoost::acquire();
     // 主题真相源在 settings：每次渲染前同步，设置页切换

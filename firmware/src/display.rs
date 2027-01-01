@@ -63,12 +63,16 @@ use esp_idf_svc::sys;
 use crate::board;
 use crate::util::{check, Result};
 
-/// 条带行数：max_transfer_sz 与之匹配（20~60 行区间内取 40）。
+/// 条带行数：max_transfer_sz 与之匹配，60 行=38.4KB/条带。
 #[cfg_attr(feature = "qemu", allow(dead_code))]
-pub const STRIP_ROWS: u16 = 40;
-/// SPI 像素时钟。方案书 §5.2 传输预算按 40MHz QSPI 算
-/// （整帧纯传输约 15.4ms）。
-#[cfg(not(feature = "qemu"))]
+pub const STRIP_ROWS: u16 = 60;
+/// SPI 像素时钟。新板 ST77922 60MHz：同板 ES3C35P 的
+/// LovyanGFX 配置默认 60MHz、80MHz 数据损坏（社区实测，
+/// registry.piolabs.com/libraries/jasonbolbach/ES3C35P）；
+/// 整帧纯传输 307200B quad 约 10.2ms。旧板保持 40MHz。
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+const PCLK_HZ: u32 = 60_000_000;
+#[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
 const PCLK_HZ: u32 = 40_000_000;
 
 /// ST77922 TE 边沿计数（ISR 只做原子加一）。
@@ -226,29 +230,28 @@ impl FrameBuffer {
     }
 
     pub fn fill(&mut self, rgb565: u16) {
-        self.as_mut_slice().fill(rgb565);
+        self.as_mut_slice().fill(stored_pixel(rgb565));
     }
 
-    /// 写单个像素，帧缓冲内恒为小端 canonical RGB565。
-    /// ST77922 真机要大端，swap 只在 flush 推送边界做
-    /// （flush_strips/flush_rect），不要在这里改——blend_pixel
-    /// 读回混色与 dirty diff 都依赖 canonical 值。
+    /// 写单个像素。API 层恒为 canonical RGB565；新板帧缓冲
+    /// 内部按面板要的大端存放（stored_pixel），flush 只需
+    /// memcpy 到 DMA scratch，不再整帧 copy+swap 两遍 PSRAM
+    /// 流量（真机 flush 78ms 大头）。blend 经 get/set 读写，
+    /// dirty diff 两帧同为大端、相等判定不变。
     pub fn set_pixel(&mut self, x: u16, y: u16, rgb565: u16) {
         if x < board::LCD_WIDTH && y < board::LCD_HEIGHT {
             let idx = y as usize * board::LCD_WIDTH as usize + x as usize;
-            // 直指针写：逐像素热路径（字形/圆角 AA）不重建
-            // slice、不重复判长。idx 已由上面的界检查保证。
-            unsafe { *self.ptr.add(idx) = rgb565 }
+            unsafe { *self.ptr.add(idx) = stored_pixel(rgb565) }
         }
     }
 
     pub fn get_pixel(&self, x: u16, y: u16) -> u16 {
         if x < board::LCD_WIDTH && y < board::LCD_HEIGHT {
-            unsafe {
+            stored_pixel(unsafe {
                 *self
                     .ptr
                     .add(y as usize * board::LCD_WIDTH as usize + x as usize)
-            }
+            })
         } else {
             0
         }
@@ -437,24 +440,85 @@ impl FrameBuffer {
         let fb = self.as_mut_slice();
         for yy in y..y_end {
             let row = yy as usize * width;
-            fb[row + x0..row + x1].fill(rgb565);
+            fb[row + x0..row + x1].fill(stored_pixel(rgb565));
         }
     }
 }
 
-/// RGB565 小端→大端原地 swap：u32 双像素并行字节交换，
-/// 替代逐像素 iterator map（整帧 153600 像素）。
-#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
-fn swap_bytes_in_place(buf: &mut [u16]) {
-    let mut chunks = buf.chunks_exact_mut(2);
-    for pair in &mut chunks {
-        let v = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
-        let swapped = ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF);
-        pair[0] = swapped as u16;
-        pair[1] = (swapped >> 16) as u16;
+/// canonical RGB565 ↔ 帧缓冲存放值。新板 ST77922 要大端
+/// （2026-12-31 真机实拍定案），存放即大端、swap 是自逆
+/// 操作故读写共用；旧板/QEMU 小端直存。
+#[inline]
+fn stored_pixel(rgb565: u16) -> u16 {
+    if cfg!(all(feature = "board-jc4832", not(feature = "qemu"))) {
+        rgb565.swap_bytes()
+    } else {
+        rgb565
     }
-    for px in chunks.into_remainder() {
-        *px = px.swap_bytes();
+}
+
+/// flush 条带 DMA scratch：内部 SRAM + DMA capable 显式分配。
+/// 旧 Vec<u16> 条带 25.6KB 超 SPIRAM_MALLOC_ALWAYSINTERNAL
+/// 16KB 阈值落 PSRAM，DMA 读 PSRAM + cache 同步是 flush
+/// 78ms（理论 quad 传输仅约 15ms）的大头。双缓冲交替：
+/// draw_bitmap 的 tx_color 异步排队，下一条带拷贝不能覆盖
+/// DMA 正在读的缓冲（旧单缓冲靠 PSRAM 拷贝慢于 DMA 侥幸
+/// 不踩，内部拷贝变快后必须双缓冲）。
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+struct DmaScratch {
+    ptr: *mut u16,
+    len: usize,
+}
+
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+impl DmaScratch {
+    fn new() -> Result<Self> {
+        let len = board::LCD_WIDTH as usize * STRIP_ROWS as usize;
+        let bytes = len * core::mem::size_of::<u16>();
+        let ptr = unsafe {
+            sys::heap_caps_malloc(
+                bytes,
+                sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_8BIT,
+            ) as *mut u16
+        };
+        let ptr = if ptr.is_null() {
+            // 内部 SRAM 紧张时回退 PSRAM（慢但能跑，不开机失败）。
+            log::warn!("display: DMA scratch internal alloc failed, fallback PSRAM");
+            unsafe {
+                sys::heap_caps_malloc(bytes, sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT)
+                    as *mut u16
+            }
+        } else {
+            ptr
+        };
+        if ptr.is_null() {
+            return Err(sys::EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
+        }
+        Ok(Self { ptr, len })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u16] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+impl Drop for DmaScratch {
+    fn drop(&mut self) {
+        unsafe { sys::heap_caps_free(self.ptr as *mut core::ffi::c_void) }
+    }
+}
+
+/// prev 基线同步一个矩形（行拷贝，PSRAM→PSRAM 只拷脏区）。
+#[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
+fn sync_prev_rect(prev: &mut FrameBuffer, curr: &FrameBuffer, rect: reader_core::dirty::Rect) {
+    let w = board::LCD_WIDTH as usize;
+    for y in rect.y..rect.y_end() {
+        let row = y as usize * w;
+        let x0 = rect.x as usize;
+        let x1 = rect.x_end() as usize;
+        prev.as_mut_slice()[row + x0..row + x1]
+            .copy_from_slice(&curr.as_slice()[row + x0..row + x1]);
     }
 }
 
@@ -520,9 +584,11 @@ pub struct Display {
     /// 推送过，下一次 flush 强制整帧。
     #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
     prev_frame: Option<FrameBuffer>,
-    /// 窗口推送行打包 scratch（窄窗口行不连续，逐行拷入）。
+    /// 条带/窗口推送 DMA scratch 双缓冲（见 DmaScratch）。
     #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
-    scratch: Vec<u16>,
+    scratch: [DmaScratch; 2],
+    #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+    scratch_idx: usize,
     /// TE 边沿探测结果：探测到才等 TE 再刷（见模块头）。
     #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
     te_active: bool,
@@ -571,7 +637,9 @@ impl Display {
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 prev_frame: None,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
-                scratch: Vec::new(),
+                scratch: [DmaScratch::new()?, DmaScratch::new()?],
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                scratch_idx: 0,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 te_active: false,
                 pressed_patch: None,
@@ -722,7 +790,9 @@ impl Display {
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 prev_frame: None,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
-                scratch: Vec::new(),
+                scratch: [DmaScratch::new()?, DmaScratch::new()?],
+                #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
+                scratch_idx: 0,
                 #[cfg(all(feature = "board-jc4832", not(feature = "qemu")))]
                 te_active: false,
                 pressed_patch: None,
@@ -985,21 +1055,16 @@ impl Display {
                 // 横线，厂家 LVGL 示例同样不等 TE）。wait_te 保留
                 // 备查，probe 结果仍打日志。
                 self.flush_strips()?;
-                prev.as_mut_slice()
-                    .copy_from_slice(self.framebuffer.as_slice());
+                // prev 只同步脏矩形，不整帧 PSRAM 拷贝
+                // 307KB（diff 已保证脏区外两帧逐像素相同）。
+                for rect in tracker.rects() {
+                    sync_prev_rect(&mut prev, &self.framebuffer, rect);
+                }
                 return Ok(());
             }
             for rect in tracker.rects() {
                 self.flush_rect(rect)?;
-                // prev 只同步已推窗口（行拷贝）。
-                let w = board::LCD_WIDTH as usize;
-                for y in rect.y..rect.y_end() {
-                    let row = y as usize * w;
-                    let x0 = rect.x as usize;
-                    let x1 = rect.x_end() as usize;
-                    prev.as_mut_slice()[row + x0..row + x1]
-                        .copy_from_slice(&self.framebuffer.as_slice()[row + x0..row + x1]);
-                }
+                sync_prev_rect(&mut prev, &self.framebuffer, rect);
             }
             Ok(())
         })();
@@ -1010,24 +1075,22 @@ impl Display {
     /// 整帧条带推送（新板整帧路径，与旧板同条带口径）。
     #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
     fn flush_strips(&mut self) -> Result<()> {
-        // ST77922 本板要 RGB565 大端字节序（2026-12-31 真机
-        // 实拍：小端直发时番茄红主题变蓝/紫、文字彩边，
-        // 与逐像素 swap_bytes 的预测色逐项吻合）。帧缓冲
-        // 保持小端 canonical（blend/dirty diff 不受影响），
-        // 只在推送边界拷进 scratch 并 swap。
+        // 帧缓冲已是大端存放：条带只 memcpy PSRAM→内部 DMA
+        // scratch 后 draw_bitmap，双缓冲交替防覆盖 DMA 在读
+        // 的缓冲（见 DmaScratch）。
         let width = board::LCD_WIDTH as i32;
-        let height = board::LCD_HEIGHT as i32;
+        let height = board::LCD_HEIGHT as usize;
         let strip = STRIP_ROWS as usize;
         let w = board::LCD_WIDTH as usize;
         let mut y = 0usize;
-        while y < height as usize {
-            let rows = strip.min(height as usize - y);
-            // extend 拷贝不预清零（resize(0) 后整段覆写是白写
-            // 一遍 25.6KB/条带）。
-            self.scratch.clear();
-            self.scratch
-                .extend_from_slice(&self.framebuffer.as_slice()[y * w..(y + rows) * w]);
-            swap_bytes_in_place(&mut self.scratch);
+        while y < height {
+            let rows = strip.min(height - y);
+            let idx = self.scratch_idx;
+            self.scratch_idx = 1 - idx;
+            let n = rows * w;
+            self.scratch[idx].as_mut_slice()[..n]
+                .copy_from_slice(&self.framebuffer.as_slice()[y * w..y * w + n]);
+            let ptr = self.scratch[idx].ptr;
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
@@ -1035,7 +1098,7 @@ impl Display {
                     y as i32,
                     width,
                     (y + rows) as i32,
-                    self.scratch.as_ptr() as *const core::ffi::c_void,
+                    ptr as *const core::ffi::c_void,
                 ))?;
             }
             y += rows;
@@ -1050,17 +1113,25 @@ impl Display {
     fn flush_rect(&mut self, rect: reader_core::dirty::Rect) -> Result<()> {
         let w = board::LCD_WIDTH as usize;
         let rect_w = rect.w as usize;
+        if rect_w == 0 {
+            return Ok(());
+        }
+        // 每块行数受 scratch 容量限（宽窗口行数少）。
+        let cap_rows = (self.scratch[0].len / rect_w).max(1);
         let mut y = rect.y;
         while y < rect.y_end() {
-            let rows = (rect.y_end() - y).min(STRIP_ROWS) as usize;
-            self.scratch.clear();
-            for row in 0..rows {
-                let start = (y as usize + row) * w + rect.x as usize;
-                // 同 flush_strips：推送边界 swap 成大端。
-                self.scratch
-                    .extend_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
+            let rows = ((rect.y_end() - y) as usize).min(cap_rows);
+            let idx = self.scratch_idx;
+            self.scratch_idx = 1 - idx;
+            {
+                let dst = self.scratch[idx].as_mut_slice();
+                for row in 0..rows {
+                    let start = (y as usize + row) * w + rect.x as usize;
+                    dst[row * rect_w..(row + 1) * rect_w]
+                        .copy_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
+                }
             }
-            swap_bytes_in_place(&mut self.scratch);
+            let ptr = self.scratch[idx].ptr;
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
                     self.panel,
@@ -1068,7 +1139,7 @@ impl Display {
                     y as i32,
                     rect.x_end() as i32,
                     y as i32 + rows as i32,
-                    self.scratch.as_ptr() as *const core::ffi::c_void,
+                    ptr as *const core::ffi::c_void,
                 ))?;
             }
             y += rows as u16;
