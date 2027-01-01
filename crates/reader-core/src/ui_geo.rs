@@ -364,13 +364,13 @@ pub const PLACEHOLDER_TEXT: &str = "敬请期待";
 // 扫描时长档位表与步进、字号档位与降级判定纯逻辑在
 // reader-core settings，这里只定行与分段几何。
 
-/// 设置行起始 y（顶栏 30px 下方留 2px）。
-pub const SETTINGS_ROW_Y0: u16 = 36;
-/// 设置行高（40px）。
-pub const SETTINGS_ROW_H: u16 = 44;
-/// 设置行步距（行高 44 + 间距 4）。八行止于
-/// 36 + 7x48 + 44 = 416，底部三键 y=424..464。
-pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 4;
+/// 设置行起始 y（顶栏 36px 下方）。
+pub const SETTINGS_ROW_Y0: u16 = 34;
+/// 设置行高（40px）：九行一屏，行高由 44 压到 40。
+pub const SETTINGS_ROW_H: u16 = 40;
+/// 设置行步距（行高 40 + 间距 3）。九行止于
+/// 34 + 8x43 + 40 = 418，底部三键 y=424..464。
+pub const SETTINGS_ROW_STRIDE: u16 = SETTINGS_ROW_H + 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRow {
@@ -397,10 +397,13 @@ pub enum SettingsRow {
     SyncServer,
     /// 手动同步：点进同步屏（进屏不联网，手动点开始）。
     Sync,
+    /// FPS/CPU 性能 overlay：整行点按开/关（默认开，
+    /// 右下角小字，口径见 reader-core perf）。
+    PerfOverlay,
 }
 
 /// 设置页行（顺序即显示顺序）。
-pub const SETTINGS_ROWS: [SettingsRow; 8] = [
+pub const SETTINGS_ROWS: [SettingsRow; 9] = [
     SettingsRow::Pin,
     SettingsRow::WakeTarget,
     SettingsRow::FontSize,
@@ -409,6 +412,7 @@ pub const SETTINGS_ROWS: [SettingsRow; 8] = [
     SettingsRow::WifiScanTimeout,
     SettingsRow::SyncServer,
     SettingsRow::Sync,
+    SettingsRow::PerfOverlay,
 ];
 
 impl SettingsRow {
@@ -422,6 +426,7 @@ impl SettingsRow {
             SettingsRow::WifiScanTimeout => "Wi-Fi 扫描时长",
             SettingsRow::SyncServer => "同步服务器",
             SettingsRow::Sync => "手动同步",
+            SettingsRow::PerfOverlay => "FPS / CPU 显示",
         }
     }
 }
@@ -500,6 +505,14 @@ pub fn font_size_at(x: u16, y: u16) -> Option<crate::FontSize> {
 /// 不挤占设置行。
 pub fn settings_bottom_rect(index: usize) -> Rect {
     three_button_rect(index, 424)
+}
+
+/// FPS/CPU overlay 区域：右下角小 pill（x 200..316，
+/// y 460..478）。只盖阅读页脚右提示（overlay 开时该
+/// 提示不画）与设置底部键最下 4px，不遮关键按钮主体；
+/// 主屏电源键止于 y=452，不重叠。x 已 4 对齐可窗口直推。
+pub fn perf_overlay_rect() -> Rect {
+    Rect::new(200, 460, 116, 18)
 }
 
 // ---- Wi-Fi 屏命中（几何在 reader-core，这里做状态分发）----

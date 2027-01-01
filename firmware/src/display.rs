@@ -524,6 +524,13 @@ pub struct Display {
     /// 最近一次 flush 耗时与脏区面积（触摸延迟埋点，main 读）。
     pub last_flush_ms: u64,
     pub last_dirty_area: u32,
+    /// FPS/CPU overlay（右下角，reader-core perf 口径：
+    /// FPS=近1秒上屏帧数，CPU=主循环忙闲比）。默认开，
+    /// 设置页可关；500ms 采样只推 overlay 小窗口。
+    perf: reader_core::PerfMeter,
+    perf_enabled: bool,
+    perf_sample: reader_core::PerfSample,
+    perf_epoch: std::time::Instant,
 }
 
 impl Display {
@@ -561,6 +568,13 @@ impl Display {
                 pressed_patch: None,
                 last_flush_ms: 0,
                 last_dirty_area: 0,
+                perf: reader_core::PerfMeter::new(0),
+                perf_enabled: true,
+                perf_sample: reader_core::PerfSample {
+                    fps: 0,
+                    cpu_percent: 0,
+                },
+                perf_epoch: std::time::Instant::now(),
             };
             display.set_display_on(true)?;
             log::info!(
@@ -705,6 +719,13 @@ impl Display {
                 pressed_patch: None,
                 last_flush_ms: 0,
                 last_dirty_area: 0,
+                perf: reader_core::PerfMeter::new(0),
+                perf_enabled: true,
+                perf_sample: reader_core::PerfSample {
+                    fps: 0,
+                    cpu_percent: 0,
+                },
+                perf_epoch: std::time::Instant::now(),
             };
             #[cfg(feature = "board-jc4832")]
             display.probe_te();
@@ -787,6 +808,10 @@ impl Display {
         let flush_start = std::time::Instant::now();
         let result = self.flush_full_frame_inner();
         self.last_flush_ms = flush_start.elapsed().as_millis() as u64;
+        if result.is_ok() {
+            self.perf
+                .note_frame(self.perf_epoch.elapsed().as_millis() as u64);
+        }
         result
     }
 
@@ -1204,7 +1229,12 @@ impl Display {
             12,
             self.theme.muted565(),
         );
-        let hint = "左右翻页 · 中间目录";
+        // overlay 开时右下角让给 FPS/CPU，页脚提示不画防重叠。
+        let hint = if self.perf_enabled {
+            ""
+        } else {
+            "左右翻页 · 中间目录"
+        };
         let hint_w = self.fonts.text_width(hint, 12);
         self.fonts.draw_text(
             &mut self.framebuffer,
@@ -1666,6 +1696,65 @@ impl Display {
         }
     }
 
+    /// 设置同步 overlay 开关（main 渲染/采样前调用）。
+    pub fn set_perf_enabled(&mut self, enabled: bool) {
+        self.perf_enabled = enabled;
+    }
+
+    /// 把 overlay pill 画进帧缓冲（整帧渲染时由 main 在
+    /// flush 前调用，窗口采样更新时 perf_tick 内部调用）。
+    pub fn draw_perf_overlay(&mut self) {
+        if !self.perf_enabled {
+            return;
+        }
+        let r = crate::ui::perf_overlay_rect();
+        self.framebuffer.fill_rounded_rect(
+            i32::from(r.x),
+            i32::from(r.y),
+            i32::from(r.w),
+            i32::from(r.h),
+            9,
+            self.theme.surface565(),
+        );
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(r.x),
+            i32::from(r.y),
+            i32::from(r.w),
+            i32::from(r.h),
+            9,
+            self.theme.border565(),
+        );
+        let text = format!(
+            "{} FPS · CPU {}%",
+            self.perf_sample.fps, self.perf_sample.cpu_percent
+        );
+        let tw = self.fonts.text_width(&text, 11);
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            &text,
+            i32::from(r.x) + (i32::from(r.w) - tw) / 2,
+            i32::from(r.y) + 13,
+            11,
+            self.theme.muted565(),
+        );
+    }
+
+    /// 主循环每圈喂忙/闲耗时；满 500ms 采样并只推
+    /// overlay 小窗口（116x18，约 4KB），不整屏重绘、
+    /// 不拖触摸。关时为空操作。
+    pub fn perf_tick(&mut self, busy_us: u64, idle_us: u64) {
+        if !self.perf_enabled {
+            return;
+        }
+        let now_ms = self.perf_epoch.elapsed().as_millis() as u64;
+        if let Some(sample) = self.perf.tick(now_ms, busy_us, idle_us) {
+            self.perf_sample = sample;
+            self.draw_perf_overlay();
+            let r = crate::ui::perf_overlay_rect();
+            self.flush_pressed_rect(reader_core::dirty::Rect::new(r.x, r.y, r.w, r.h));
+        }
+    }
+
     /// 统一返回键 overlay：顶栏左上固定位。
     pub fn draw_back_overlay(&mut self) {
         let r = crate::ui::back_button_rect();
@@ -1770,6 +1859,7 @@ impl Display {
         server: Option<&str>,
         sync_label: &str,
         dark_mode: bool,
+        perf_overlay: bool,
         notice: Option<&str>,
     ) {
         // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
@@ -1808,6 +1898,12 @@ impl Display {
                 crate::ui::SettingsRow::SyncServer => server.unwrap_or("未设置").to_string(),
                 crate::ui::SettingsRow::ScreenTimeout => screen_timeout.label().to_string(),
                 crate::ui::SettingsRow::Sync => sync_label.to_string(),
+                crate::ui::SettingsRow::PerfOverlay => if perf_overlay {
+                    "开（右下角显示）"
+                } else {
+                    "关"
+                }
+                .to_string(),
                 crate::ui::SettingsRow::FontSize => unreachable!("handled above"),
             };
             // 标题/副标题共用左右 padding：右 padding 24px
@@ -1820,7 +1916,7 @@ impl Display {
                 &mut self.framebuffer,
                 row.title(),
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 20,
+                i32::from(y) + 18,
                 16,
                 self.theme.ink565(),
             );
@@ -1838,7 +1934,7 @@ impl Display {
                 &mut self.framebuffer,
                 marker,
                 i32::from(x) + i32::from(w) - 14 - mw,
-                i32::from(y) + 30,
+                i32::from(y) + 27,
                 18,
                 self.theme.muted565(),
             );
@@ -1847,7 +1943,7 @@ impl Display {
                 &mut self.framebuffer,
                 &value,
                 i32::from(x) + i32::from(crate::ui::SETTINGS_ROW_TEXT_PAD_LEFT),
-                i32::from(y) + 38,
+                i32::from(y) + 34,
                 13,
                 self.theme.muted565(),
             );
@@ -1917,7 +2013,7 @@ impl Display {
             &mut self.framebuffer,
             "阅读字号",
             i32::from(x) + 14,
-            i32::from(y) + 20,
+            i32::from(y) + 18,
             16,
             self.theme.ink565(),
         );
@@ -1932,7 +2028,7 @@ impl Display {
             &mut self.framebuffer,
             status,
             i32::from(x) + 14,
-            i32::from(y) + 38,
+            i32::from(y) + 34,
             11,
             if font_degraded {
                 self.theme.accent565()

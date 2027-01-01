@@ -93,6 +93,7 @@ pub mod layout;
 pub mod local_import;
 pub mod nav;
 pub mod num_input;
+pub mod perf;
 pub mod pin;
 pub mod pinyin;
 pub mod reading;
@@ -130,6 +131,7 @@ pub use nav::{
     NavOutcome, Screen, APPS,
 };
 pub use num_input::{layout_keypad, Key, KeypadLayout, NumInput, NumInputOutcome, Rect};
+pub use perf::{PerfMeter, PerfSample};
 pub use pin::{
     LockoutState, PinCredential, PinGate, PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage,
 };

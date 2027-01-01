@@ -61,7 +61,9 @@
 //!   35..=33 hold its index (carved out of the reserved bits
 //!   like the font tier; old data has bit 36 = 0 and unpacks
 //!   as the default 5 minutes).
-//! - **reserved** (32..=0): written as 0, ignored on unpack, for
+//! - **perf overlay hide** (32): bit 32 set = FPS/CPU overlay
+//!   hidden. Inverted so old data (0) defaults to shown.
+//! - **reserved** (31..=0): written as 0, ignored on unpack, for
 //!   future settings within version 1; bit 40 is `dark_mode`
 //!   (carved out the same way, old data = light).
 //!
@@ -344,6 +346,9 @@ pub struct Settings {
     /// 5 分钟；旧数据存在位为 0，解包回退默认。机制见
     /// [`crate::screen_guard`]。
     pub screen_timeout: ScreenTimeout,
+    /// FPS/CPU 性能 overlay（右下角小字，默认开）。
+    /// 打包 bit 32 为隐藏位取反，旧数据解包为开。
+    pub perf_overlay: bool,
 }
 
 impl Default for Settings {
@@ -357,6 +362,7 @@ impl Default for Settings {
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
             screen_timeout: ScreenTimeout::default(),
+            perf_overlay: true,
         }
     }
 }
@@ -404,6 +410,8 @@ impl Settings {
             // screen timeout 存在位 + 档位序（模块头）。
             | (1u64 << 36)
             | ((s.screen_timeout.index() as u64) << 33)
+            // perf overlay 隐藏位取反：旧数据 0 = 显示（默认开）。
+            | (u64::from(!s.perf_overlay) << 32)
     }
 
     /// Unpack a raw NVS value. `None` for `0` (nothing stored) and
@@ -441,6 +449,7 @@ impl Settings {
                 } else {
                     ScreenTimeout::default()
                 },
+                perf_overlay: raw & (1 << 32) == 0,
             }
             .normalized(),
         )
@@ -479,6 +488,7 @@ mod tests {
                                 wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
                                 dark_mode: false,
                                 screen_timeout: ScreenTimeout::default(),
+                                perf_overlay: true,
                             };
                             assert_eq!(Settings::unpack(s.pack()), Some(s), "{s:?}");
                         }
@@ -499,6 +509,7 @@ mod tests {
             wifi_scan_timeout_secs: 45,
             dark_mode: true,
             screen_timeout: ScreenTimeout::Min10,
+            perf_overlay: true,
         };
         let raw = s.pack();
         assert_eq!(raw >> 60, 1, "version");
@@ -551,6 +562,7 @@ mod tests {
             wifi_scan_timeout_secs: DEFAULT_WIFI_SCAN_TIMEOUT_SECS,
             dark_mode: false,
             screen_timeout: ScreenTimeout::Min5,
+            perf_overlay: true,
         }
         .pack()
             | ((1u64 << 33) - 1) // all reserved bits set
@@ -714,6 +726,7 @@ mod tests {
         for tier in ScreenTimeout::ALL {
             let s = Settings {
                 screen_timeout: tier,
+                perf_overlay: true,
                 ..Settings::default()
             };
             assert_eq!(Settings::unpack(s.pack()), Some(s), "{tier:?}");

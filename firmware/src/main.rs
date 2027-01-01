@@ -406,6 +406,7 @@ fn reader_main() {
     let mut qemu_pending_up = false;
 
     loop {
+        let loop_start = Instant::now();
         let now_secs = start.elapsed().as_secs();
         let mut page_turn: Option<i32> = None;
 
@@ -1367,10 +1368,20 @@ fn reader_main() {
         // INT 驱动早醒：20ms 节拍切 2ms 片，INT 边沿到达
         // 立刻进下一圈读触摸（INT->poll 最坏约 2ms）；
         // 无边沿时节拍不变，轮询兜底照常。
+        let busy_us = loop_start.elapsed().as_micros() as u64;
+        let sleep_start = Instant::now();
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(2));
             if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
                 break;
+            }
+        }
+        // FPS/CPU overlay：500ms 采样只推右下角小窗口；
+        // 熄屏/休眠不刷（屏已关，刷了也看不见还费电）。
+        if !screen_off && !screen_guard.is_off() {
+            if let Some(d) = display.as_mut() {
+                d.set_perf_enabled(device_settings.packed.perf_overlay);
+                d.perf_tick(busy_us, sleep_start.elapsed().as_micros() as u64);
             }
         }
     }
@@ -1666,6 +1677,7 @@ fn write_settings_visible(
     sig.write_opt_str(server);
     write_sync_state_visible(sig, sync_service.state());
     sig.write_bool(device_settings.packed.dark_mode);
+    sig.write_bool(device_settings.packed.perf_overlay);
     sig.write_opt_str(notice);
 }
 
@@ -1725,6 +1737,7 @@ fn render_screen(
     // 后紧接着的 render_screen 即以新主题重绘。
     display.set_dark_mode(device_settings.packed.dark_mode);
     display.set_battery_percent(device_settings.battery.percent());
+    display.set_perf_enabled(device_settings.packed.perf_overlay);
     // 非阅读屏签名门控：签名与已上屏帧相同说明这一帧逐
     // 像素相同，跳过渲染+flush。阅读屏不门控（翻页/横幅
     // 由点按直接驱动，签名为 None 照常画，render_reading
@@ -1878,6 +1891,7 @@ fn render_screen(
                 wifi_service.and_then(|service| service.server_address()),
                 &sync_service.state().message(),
                 device_settings.packed.dark_mode,
+                device_settings.packed.perf_overlay,
                 ui_state.settings_notice.as_deref(),
             );
         }
@@ -1905,6 +1919,7 @@ fn render_screen(
                 None,
                 &sync_service.state().message(),
                 device_settings.packed.dark_mode,
+                device_settings.packed.perf_overlay,
                 ui_state.settings_notice.as_deref(),
             ),
         },
@@ -1927,6 +1942,7 @@ fn render_screen(
     if let Some((x, y)) = ui_state.pressed {
         display.draw_pressed(x, y);
     }
+    display.draw_perf_overlay();
     let render_ms = render_start.elapsed().as_millis() as u64;
     match display.flush_full_frame() {
         Ok(()) => {
@@ -2336,6 +2352,21 @@ fn handle_settings_tap(
             );
             sync_service.clear_notice();
             Screen::Sync
+        }
+        Some(ui::SettingsRow::PerfOverlay) => {
+            device_settings.packed.perf_overlay = !device_settings.packed.perf_overlay;
+            match settings::save_packed(&device_settings.packed) {
+                Ok(()) => log::info!(
+                    "settings: perf overlay {}",
+                    if device_settings.packed.perf_overlay {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                Err(e) => log::error!("settings: save perf overlay failed: {e:?}"),
+            }
+            Screen::Settings
         }
         // 行外区域不返回：出口是底部「返回书架」大按钮，
         // 防误触把人踢出设置页。
