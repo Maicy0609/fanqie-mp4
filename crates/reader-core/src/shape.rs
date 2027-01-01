@@ -12,39 +12,39 @@
 //! `w`/`h`/`radius` are pixels.  Radius is clamped to half the
 //! smaller side, so `radius >= h / 2` gives a pill.
 
-/// Integer square root (floor), `no_std`-safe.
-fn isqrt(n: i64) -> i64 {
-    if n <= 0 {
-        return 0;
-    }
-    let mut lo = 1i64;
-    let mut hi = n.min(1 << 31);
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if mid * mid <= n {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
 /// Signed distance to the rounded-rect boundary in half-pixels
-/// (negative inside).  Computed in doubled coordinates so pixel
-/// centers are integers.
-fn signed_distance2(x: i32, y: i32, w: i32, h: i32, radius: i32) -> i32 {
+/// (negative inside), clamped to `-3..=1` (`-3` = deeper).  Computed in doubled
+/// coordinates so pixel centers are integers.
+///
+/// The two alpha formulas below only distinguish d2 values
+/// -2/-1/0/>=1 (fill: 255/255/128/0, stroke: 127/255/127/0),
+/// so the exact distance is never needed: `d2 <= t` is decided
+/// by squaring the threshold instead of a square root
+/// (`isqrt(Q) <= m` iff `Q < (m+1)^2` for `m >= 0`).  The old
+/// binary-search isqrt cost ~31 multiply iterations per corner
+/// pixel and was the largest single cost of a page transition
+/// on device (home screen: ~20k corner pixels per frame).
+/// Results are pixel-identical to the exact-distance version;
+/// the exhaustive equivalence test below pins that.
+fn signed_distance2_clamped(x: i32, y: i32, w: i32, h: i32, radius: i32) -> i32 {
     let r = radius.clamp(0, w.min(h) / 2);
     // Doubled pixel-center position and doubled half extents.
     let px = 2 * x + 1;
     let py = 2 * y + 1;
     let qx = (px - w).abs() - (w - 2 * r);
     let qy = (py - h).abs() - (h - 2 * r);
-    let outside = isqrt(
-        i64::from(qx.max(0)) * i64::from(qx.max(0)) + i64::from(qy.max(0)) * i64::from(qy.max(0)),
-    ) as i32;
+    let ox = i64::from(qx.max(0));
+    let oy = i64::from(qy.max(0));
+    let q = ox * ox + oy * oy;
     let inside = qx.max(qy).min(0);
-    outside + inside - 2 * r
+    // d2 = isqrt(q) + inside - 2r; d2 <= t iff isqrt(q) <= m.
+    for t in [-3, -2, -1, 0] {
+        let m = i64::from(2 * r - inside + t);
+        if m >= 0 && q < (m + 1) * (m + 1) {
+            return t;
+        }
+    }
+    1
 }
 
 /// Fill coverage alpha (0..=255) of pixel `(x, y)` for a rounded
@@ -56,7 +56,7 @@ pub fn rounded_fill_alpha(x: i32, y: i32, w: i32, h: i32, radius: i32) -> u16 {
     if radius <= 0 {
         return 255;
     }
-    let d2 = signed_distance2(x, y, w, h, radius);
+    let d2 = signed_distance2_clamped(x, y, w, h, radius);
     // alpha = clamp(0.5 - d_px) * 255, d_px = d2 / 2.
     (128 - 128 * d2).clamp(0, 255) as u16
 }
@@ -74,7 +74,7 @@ pub fn rounded_stroke_alpha(x: i32, y: i32, w: i32, h: i32, radius: i32) -> u16 
             0
         };
     }
-    let d2 = signed_distance2(x, y, w, h, radius);
+    let d2 = signed_distance2_clamped(x, y, w, h, radius);
     // Band centered at d = -0.5px (d2 = -1), 1px wide.
     (255 - 128 * (d2 + 1).abs()).clamp(0, 255) as u16
 }
@@ -133,6 +133,66 @@ mod tests {
             a > 0 && a < 255
         });
         assert!(partial);
+    }
+
+    #[test]
+    fn threshold_alpha_matches_exact_distance_exhaustively() {
+        // Reference: pre-optimization exact signed distance via
+        // binary-search isqrt.  Every pixel of assorted rects
+        // (incl. pill/odd sizes) must give identical alpha.
+        fn isqrt(n: i64) -> i64 {
+            if n <= 0 {
+                return 0;
+            }
+            let (mut lo, mut hi) = (1i64, n.min(1 << 31));
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                if mid * mid <= n {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        }
+        fn exact_d2(x: i32, y: i32, w: i32, h: i32, radius: i32) -> i32 {
+            let r = radius.clamp(0, w.min(h) / 2);
+            let qx = (2 * x + 1 - w).abs() - (w - 2 * r);
+            let qy = (2 * y + 1 - h).abs() - (h - 2 * r);
+            let outside = isqrt(
+                i64::from(qx.max(0)) * i64::from(qx.max(0))
+                    + i64::from(qy.max(0)) * i64::from(qy.max(0)),
+            ) as i32;
+            outside + qx.max(qy).min(0) - 2 * r
+        }
+        for (w, h, r) in [
+            (140, 140, 24),
+            (56, 56, 16),
+            (64, 44, 12),
+            (100, 40, 999),
+            (92, 48, 24),
+            (37, 53, 9),
+            (320, 48, 24),
+            (10, 10, 5),
+            (3, 3, 1),
+            (1, 1, 1),
+        ] {
+            for y in 0..h {
+                for x in 0..w {
+                    let d2 = exact_d2(x, y, w, h, r);
+                    assert_eq!(
+                        rounded_fill_alpha(x, y, w, h, r),
+                        (128 - 128 * d2).clamp(0, 255) as u16,
+                        "fill {w}x{h} r{r} at {x},{y}"
+                    );
+                    assert_eq!(
+                        rounded_stroke_alpha(x, y, w, h, r),
+                        (255 - 128 * (d2 + 1).abs()).clamp(0, 255) as u16,
+                        "stroke {w}x{h} r{r} at {x},{y}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

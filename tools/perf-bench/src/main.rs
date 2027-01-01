@@ -146,6 +146,48 @@ fn main() {
         |r| u64::from(r.total_area()),
     );
 
+    // 页面跳转：主屏 4 磁贴(140x140 r24)+4 图标(56x56 r16)
+    // fill+stroke 只算四角 alpha（固件快路径同口径）。
+    bench(
+        "圆角四角 alpha 主屏一帧",
+        2_000,
+        || {
+            let mut sum = 0u64;
+            for (w, h, r) in [(140, 140, 24), (56, 56, 16)] {
+                for _ in 0..4 {
+                    for &(cx, cy) in &[(0, 0), (w - r, 0), (0, h - r), (w - r, h - r)] {
+                        for y in cy..cy + r {
+                            for x in cx..cx + r {
+                                sum += u64::from(reader_core::shape::rounded_fill_alpha(
+                                    x, y, w, h, r,
+                                ));
+                                sum += u64::from(reader_core::shape::rounded_stroke_alpha(
+                                    x, y, w, h, r,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            sum
+        },
+        |r| *r,
+    );
+    // 页面跳转 diff：约 40% 面积变化（bg 相同、内容区全变），
+    // 不触发 60% 整帧早退，须扫完整帧。
+    let mut curr3 = prev.clone();
+    for y in 60..420 {
+        for x in 16..304 {
+            curr3[y * 320 + x] = 0;
+        }
+    }
+    bench(
+        "diff_rects 页面跳转40%",
+        2_000,
+        || reader_core::dirty::diff_rects(&prev, &curr3, 320, 480),
+        |r| u64::from(r.total_area()),
+    );
+
     // 字库 parse（7552 索引校验）：旧 pick() 每次画字/测宽重跑，
     // 现 load 时解析一次缓存，此项即每帧省下的量级（×调用次数）。
     let blob = std::fs::read("firmware/assets/font16-1bpp.bin").expect("run from repo root");

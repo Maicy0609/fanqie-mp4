@@ -236,13 +236,19 @@ impl FrameBuffer {
     pub fn set_pixel(&mut self, x: u16, y: u16, rgb565: u16) {
         if x < board::LCD_WIDTH && y < board::LCD_HEIGHT {
             let idx = y as usize * board::LCD_WIDTH as usize + x as usize;
-            self.as_mut_slice()[idx] = rgb565;
+            // 直指针写：逐像素热路径（字形/圆角 AA）不重建
+            // slice、不重复判长。idx 已由上面的界检查保证。
+            unsafe { *self.ptr.add(idx) = rgb565 }
         }
     }
 
     pub fn get_pixel(&self, x: u16, y: u16) -> u16 {
         if x < board::LCD_WIDTH && y < board::LCD_HEIGHT {
-            self.as_slice()[y as usize * board::LCD_WIDTH as usize + x as usize]
+            unsafe {
+                *self
+                    .ptr
+                    .add(y as usize * board::LCD_WIDTH as usize + x as usize)
+            }
         } else {
             0
         }
@@ -267,11 +273,14 @@ impl FrameBuffer {
             return;
         }
         let bg = self.get_pixel(x as u16, y as u16);
+        // /255 改乘法移位：分子 <= 63*255=16065 时
+        // (n*32897)>>23 与 n/255 逐值相等（已穷举核验），
+        // 免逐像素三通道软件除法（字形灰度边全走这里）。
         let mix = |fg: u16, bg: u16, shift: u16, mask: u16| -> u16 {
-            let f = (fg >> shift) & mask;
-            let b = (bg >> shift) & mask;
-            let v = (f * alpha + b * (255 - alpha)) / 255;
-            v << shift
+            let f = u32::from((fg >> shift) & mask);
+            let b = u32::from((bg >> shift) & mask);
+            let n = f * u32::from(alpha) + b * u32::from(255 - alpha);
+            (((n * 32897) >> 23) as u16) << shift
         };
         let blended = mix(color, bg, 11, 0x1F) | mix(color, bg, 5, 0x3F) | mix(color, bg, 0, 0x1F);
         self.set_pixel(x as u16, y as u16, blended);
@@ -1013,10 +1022,11 @@ impl Display {
         let mut y = 0usize;
         while y < height as usize {
             let rows = strip.min(height as usize - y);
+            // extend 拷贝不预清零（resize(0) 后整段覆写是白写
+            // 一遍 25.6KB/条带）。
             self.scratch.clear();
-            self.scratch.resize(w * rows, 0);
             self.scratch
-                .copy_from_slice(&self.framebuffer.as_slice()[y * w..(y + rows) * w]);
+                .extend_from_slice(&self.framebuffer.as_slice()[y * w..(y + rows) * w]);
             swap_bytes_in_place(&mut self.scratch);
             unsafe {
                 check(sys::esp_lcd_panel_draw_bitmap(
@@ -1044,12 +1054,11 @@ impl Display {
         while y < rect.y_end() {
             let rows = (rect.y_end() - y).min(STRIP_ROWS) as usize;
             self.scratch.clear();
-            self.scratch.resize(rect_w * rows, 0);
             for row in 0..rows {
                 let start = (y as usize + row) * w + rect.x as usize;
                 // 同 flush_strips：推送边界 swap 成大端。
-                self.scratch[row * rect_w..(row + 1) * rect_w]
-                    .copy_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
+                self.scratch
+                    .extend_from_slice(&self.framebuffer.as_slice()[start..start + rect_w]);
             }
             swap_bytes_in_place(&mut self.scratch);
             unsafe {

@@ -203,14 +203,65 @@ impl Fonts {
                         }
                     }
                     Some(glyph) => {
+                        // 界面字号多不在档位上（14/15/17/22/36…），
+                        // 每字每像素双线性是页面跳转渲染大头。
+                        // 字格先整表解包一次（旧路径每像素 4 次
+                        // pixel() 各重解 nibble），轴映射（x0/fx）
+                        // 按 dest 预计算复用行列；浮点公式与旧
+                        // 路径逐项相同，像素结果不变。
                         let top = baseline_y as f32 - f32::from(px) * 0.82;
                         let dest = i32::from(px);
                         let max_level = f32::from(glyph.max_level());
+                        let tier_px = usize::from(glyph.px);
+                        let mut cell = [0u8; 24 * 24];
+                        for gy in 0..glyph.px {
+                            glyph.unpack_row(gy, &mut row);
+                            cell[usize::from(gy) * tier_px..(usize::from(gy) + 1) * tier_px]
+                                .copy_from_slice(&row[..tier_px]);
+                        }
+                        // dest <= 64（36px 图标字为现最大请求字号，
+                        // 留一倍余量；超限走文件尾 bilinear 旧路径）。
+                        if dest > 64 {
+                            let top = baseline_y as f32 - f32::from(px) * 0.82;
+                            for dy in 0..dest {
+                                let sy = (dy as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                                for dx in 0..dest {
+                                    let sx = (dx as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                                    let level = bilinear(&glyph, sx, sy) / max_level;
+                                    if level > 0.0 {
+                                        fb.blend_pixel(
+                                            pen + dx,
+                                            top as i32 + dy,
+                                            color,
+                                            (level.clamp(0.0, 1.0) * 255.0) as u16,
+                                        );
+                                    }
+                                }
+                            }
+                            pen += advance;
+                            continue;
+                        }
+                        let mut axis = [(0i32, 0f32); 64];
+                        for (d, slot) in axis.iter_mut().enumerate().take(dest as usize) {
+                            let s = (d as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                            *slot = (s.floor() as i32, s - s.floor());
+                        }
+                        let sample = |x: i32, y: i32| -> f32 {
+                            if x < 0 || y < 0 || x >= glyph.px as i32 || y >= glyph.px as i32 {
+                                0.0
+                            } else {
+                                f32::from(cell[y as usize * tier_px + x as usize])
+                            }
+                        };
                         for dy in 0..dest {
-                            let sy = (dy as f32 + 0.5) / f32::from(px) * tier - 0.5;
+                            let (y0, fy) = axis[dy as usize];
                             for dx in 0..dest {
-                                let sx = (dx as f32 + 0.5) / f32::from(px) * tier - 0.5;
-                                let level = bilinear(&glyph, sx, sy) / max_level;
+                                let (x0, fx) = axis[dx as usize];
+                                let level = (sample(x0, y0) * (1.0 - fx) * (1.0 - fy)
+                                    + sample(x0 + 1, y0) * fx * (1.0 - fy)
+                                    + sample(x0, y0 + 1) * (1.0 - fx) * fy
+                                    + sample(x0 + 1, y0 + 1) * fx * fy)
+                                    / max_level;
                                 if level > 0.0 {
                                     fb.blend_pixel(
                                         pen + dx,
