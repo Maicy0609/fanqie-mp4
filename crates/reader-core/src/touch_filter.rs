@@ -84,6 +84,15 @@ enum State {
         empty_streak: u8,
         /// 是否已发 Down（抑制段为 false，Move/Up 同样不发）。
         dispatched: bool,
+        /// 跳变待确认点：快滑时采样稀疏（Down 高亮整屏
+        /// 重绘阻塞主循环几十~几百毫秒），相邻采样可跳
+        /// 超过 32px。旧逻辑把跳变点全吞、锚点不动，快滑
+        /// 永远凑不出 Move（Maicy 真机：滑动做不到）。
+        /// 现：跳变点先挂起，下一采样落在它附近即确认
+        /// 是同一手指轨迹、接受并补发 Move；抬起确认时
+        /// 仍挂着则 Up 坐标取它，语义层可由 Down 到 Up
+        /// 位移判快甩。第二指孤立跳变后回原点则被清掉。
+        pending_jump: Option<(u16, u16)>,
     },
 }
 
@@ -174,6 +183,7 @@ impl TapFilter {
                 last_seen_ms: now_ms,
                 empty_streak: 0,
                 dispatched: false,
+                pending_jump: None,
             },
             State::Candidate { x, y, .. } => State::Pressed {
                 x,
@@ -184,6 +194,7 @@ impl TapFilter {
                 last_seen_ms: now_ms,
                 empty_streak: 0,
                 dispatched: false,
+                pending_jump: None,
             },
             State::Pressed { .. } => self.state,
         };
@@ -199,6 +210,7 @@ impl TapFilter {
             last_seen_ms: now_ms,
             empty_streak: 0,
             dispatched,
+            pending_jump: None,
         }
     }
 
@@ -266,15 +278,18 @@ impl TapFilter {
                     emitted_y,
                     down_at_ms,
                     dispatched,
+                    pending_jump,
                     ..
                 },
                 Some((sx, sy)),
             ) => {
-                // 按压中重报（含抖动空读后的重报）：只更新
-                // 锚点/最后报点时间，绝不二次 Down。跳变点
-                // （第二指）不移动锚点、不发 Move，但同样
-                // 证明手指未抬起，空读计数照样清零。
-                if jumped(x, y, sx, sy) {
+                // 跳变判定：与锚点跳变、但与挂起的跳变点
+                // 相近 => 快滑轨迹确认，接受该点；与两者都
+                // 跳变 => 挂起新跳变点等下一采样确认（第二
+                // 指孤立点在此被下一原点采样清掉）。
+                let confirmed_jump = jumped(x, y, sx, sy)
+                    && pending_jump.is_some_and(|(jx, jy)| !jumped(jx, jy, sx, sy));
+                if jumped(x, y, sx, sy) && !confirmed_jump {
                     self.state = State::Pressed {
                         x,
                         y,
@@ -284,6 +299,7 @@ impl TapFilter {
                         last_seen_ms: now_ms,
                         empty_streak: 0,
                         dispatched,
+                        pending_jump: Some((sx, sy)),
                     };
                     None
                 } else {
@@ -297,6 +313,7 @@ impl TapFilter {
                         last_seen_ms: now_ms,
                         empty_streak: 0,
                         dispatched,
+                        pending_jump: None,
                     };
                     if moved && dispatched {
                         Some(TouchEvent::Move {
@@ -319,6 +336,7 @@ impl TapFilter {
                     last_seen_ms,
                     empty_streak,
                     dispatched,
+                    pending_jump,
                 },
                 None,
             ) => {
@@ -332,6 +350,9 @@ impl TapFilter {
                     // 否则唤醒后还要等 150ms 才能点。
                     if dispatched {
                         self.cooldown_until_ms = now_ms + TAP_COOLDOWN_MS;
+                        // 快甩末点挂起未确认就抬起：Up 取挂起
+                        // 点，语义层凭 Down 到 Up 位移判滑动。
+                        let (x, y) = pending_jump.unwrap_or((x, y));
                         Some(TouchEvent::Up {
                             x,
                             y,
@@ -351,6 +372,7 @@ impl TapFilter {
                         last_seen_ms,
                         empty_streak: streak,
                         dispatched,
+                        pending_jump,
                     };
                     None
                 }
@@ -611,5 +633,77 @@ mod tests {
             .filter(|e| matches!(e, TouchEvent::Up { .. }))
             .count();
         assert_eq!((downs, ups), (1, 1), "{ev:?}");
+    }
+    #[test]
+    fn fast_swipe_sparse_samples_emit_move() {
+        // 快滑复现（Maicy 真机滑动做不到）：Down 后整屏
+        // 重绘阻塞采样，下一样本已跳 80px。旧逻辑跳变
+        // 全吞、无 Move；现挂起+下一近点确认补发 Move。
+        let seq = [
+            Some((240, 240)),
+            Some((240, 240)), // Down
+            Some((160, 240)), // 跳变 80px：挂起
+            Some((140, 240)), // 近挂起点：确认，Move
+            Some((120, 240)),
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+        ];
+        let ev = run_events(&seq);
+        assert!(matches!(ev[0], TouchEvent::Down { x: 240, .. }), "{ev:?}");
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, TouchEvent::Move { x: 140, .. })),
+            "{ev:?}"
+        );
+        assert!(
+            matches!(ev.last(), Some(TouchEvent::Up { x: 120, .. })),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn fast_flick_up_carries_final_point() {
+        // 快甩：Down 后只采到一个远点就抬起，Up 坐标
+        // 取挂起点，语义层可判滑动而非点按。
+        let seq = [
+            Some((240, 240)),
+            Some((240, 240)),
+            Some((150, 240)),
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+        ];
+        let ev = run_events(&seq);
+        assert!(
+            matches!(ev.last(), Some(TouchEvent::Up { x: 150, .. })),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn slow_swipe_emits_moves() {
+        // 慢滑：每采样移 10px，Move 连续产生。
+        let mut seq = vec![Some((240, 240)), Some((240, 240))];
+        for x in (160..=230).rev().step_by(10) {
+            seq.push(Some((x, 240)));
+        }
+        seq.extend([N; 8]);
+        let ev = run_events(&seq);
+        let moves = ev
+            .iter()
+            .filter(|e| matches!(e, TouchEvent::Move { .. }))
+            .count();
+        assert!(moves >= 3, "{ev:?}");
     }
 }

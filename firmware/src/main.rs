@@ -397,8 +397,9 @@ fn reader_main() {
     // 触摸指针层去抖（reader-core touch_filter）+ 语义手势翻译。
     let mut tap_filter = reader_core::TapFilter::new();
     let mut swallow_gesture = false;
-    // 按压语义状态：(x, y, down_ms, long_fired, swipe_fired, cancelled)
-    let mut press_state: Option<(u16, u16, u64, bool, bool, bool)> = None;
+    // 语义手势识别（reader-core touch_gesture，纯逻辑单测覆盖
+    // 慢滑/快滑/快甩/长按/滑出取消）。
+    let mut gesture_rec = reader_core::GestureRecognizer::new();
     // 最近一次 Down 确认时刻（延迟埋点 down->tap）。
     let mut last_down_ms: u64 = 0;
     #[cfg(feature = "qemu")]
@@ -520,80 +521,17 @@ fn reader_main() {
                     };
                     #[cfg(not(feature = "qemu"))]
                     let event = tap_filter.feed(now_ms, sample.map(|p| (p.x, p.y)));
+                    // 统一口径：Down 只反馈，Tap 在 Up 确认
+                    // （阅读屏旧 Down 即翻页会吞滑动，已改）；
+                    // Swipe 达阈值即触发；长按 tick 判定。
                     let gesture = match event {
-                        Some(reader_core::TouchEvent::Down { x, y, at_ms }) => {
-                            press_state = Some((x, y, at_ms, false, false, false));
-                            last_down_ms = at_ms;
-                            if screen == Screen::Reading && !screen_off && !screen_guard.is_off() {
-                                // 阅读 Down 触发；后续 Up 不再 Tap。
-                                if let Some(state) = &mut press_state {
-                                    state.5 = true;
-                                }
-                                Some(reader_core::Gesture::Tap(reader_core::TouchPoint { x, y }))
-                            } else {
-                                Some(reader_core::Gesture::Down(reader_core::TouchPoint { x, y }))
+                        Some(ev) => {
+                            if let reader_core::TouchEvent::Down { at_ms, .. } = ev {
+                                last_down_ms = at_ms;
                             }
+                            gesture_rec.feed(ev)
                         }
-                        Some(reader_core::TouchEvent::Move { x, y, .. }) => {
-                            let mut gesture =
-                                Some(reader_core::Gesture::Move(reader_core::TouchPoint { x, y }));
-                            if let Some((px, py, _, _, swipe_fired, cancelled)) = &mut press_state {
-                                let dx = i32::from(x) - i32::from(*px);
-                                let dy = i32::from(y) - i32::from(*py);
-                                if dx.abs().max(dy.abs()) > reader_core::touch_gesture::TAP_SLOP_PX
-                                {
-                                    *cancelled = true;
-                                }
-                                if !*swipe_fired
-                                    && dx.abs().max(dy.abs())
-                                        >= reader_core::touch_gesture::SWIPE_MIN_PX
-                                {
-                                    *swipe_fired = true;
-                                    gesture = Some(reader_core::Gesture::Swipe(
-                                        if dx.abs() >= dy.abs() {
-                                            if dx > 0 {
-                                                reader_core::SwipeDir::Right
-                                            } else {
-                                                reader_core::SwipeDir::Left
-                                            }
-                                        } else if dy > 0 {
-                                            reader_core::SwipeDir::Down
-                                        } else {
-                                            reader_core::SwipeDir::Up
-                                        },
-                                    ));
-                                }
-                            }
-                            gesture
-                        }
-                        Some(reader_core::TouchEvent::Up { .. }) => match press_state.take() {
-                            Some((x, y, _, long_fired, swipe_fired, cancelled))
-                                if !long_fired && !swipe_fired && !cancelled =>
-                            {
-                                Some(reader_core::Gesture::Tap(reader_core::TouchPoint { x, y }))
-                            }
-                            _ => Some(reader_core::Gesture::Up),
-                        },
-                        None => {
-                            // 长按 tick：按住满 500ms 且未滑出。
-                            let mut gesture = None;
-                            if let Some((x, y, down_ms, long_fired, swipe_fired, cancelled)) =
-                                &mut press_state
-                            {
-                                if !*long_fired
-                                    && !*swipe_fired
-                                    && !*cancelled
-                                    && now_ms.saturating_sub(*down_ms)
-                                        >= reader_core::touch_gesture::LONG_PRESS_MS
-                                {
-                                    *long_fired = true;
-                                    gesture = Some(reader_core::Gesture::LongPress(
-                                        reader_core::TouchPoint { x: *x, y: *y },
-                                    ));
-                                }
-                            }
-                            gesture
-                        }
+                        None => gesture_rec.tick(now_ms),
                     };
                     match gesture {
                         Some(reader_core::Gesture::Down(point)) => {
@@ -1084,13 +1022,76 @@ fn reader_main() {
                             if let Some(d) = display.as_mut() {
                                 d.clear_pressed();
                             }
-                            if !swallow_gesture && screen == Screen::Reading {
-                                page_turn = match dir {
-                                    reader_core::SwipeDir::Left => Some(1),
-                                    reader_core::SwipeDir::Right => Some(-1),
-                                    _ => None,
-                                };
+                            if !swallow_gesture {
+                                // 阅读左右滑翻页；列表上下滑翻页
+                                // （上滑=下一页，下滑=上一页，
+                                // 与手机列表习惯一致）。
+                                let mut list_delta: i32 = 0;
+                                match (screen, dir) {
+                                    (Screen::Reading, reader_core::SwipeDir::Left) => {
+                                        page_turn = Some(1)
+                                    }
+                                    (Screen::Reading, reader_core::SwipeDir::Right) => {
+                                        page_turn = Some(-1)
+                                    }
+                                    (_, reader_core::SwipeDir::Up) => list_delta = 1,
+                                    (_, reader_core::SwipeDir::Down) => list_delta = -1,
+                                    _ => {}
+                                }
+                                if list_delta != 0 {
+                                    match screen {
+                                        Screen::Shelf => {
+                                            let pages =
+                                                page_count(sync_service.shelf_books().len());
+                                            ui_state.shelf_page = ui_state
+                                                .shelf_page
+                                                .saturating_add_signed(list_delta as isize)
+                                                .min(pages - 1);
+                                        }
+                                        Screen::SearchResults => {
+                                            let pages =
+                                                page_count(sync_service.search_hits().len());
+                                            ui_state.results_page = ui_state
+                                                .results_page
+                                                .saturating_add_signed(list_delta as isize)
+                                                .min(pages - 1);
+                                        }
+                                        Screen::Directory => {
+                                            let local = reading
+                                                .as_ref()
+                                                .map_or(0, |s| s.local_chapters() as usize);
+                                            let pages =
+                                                local.div_ceil(ui::DIRECTORY_PAGE_ROWS).max(1);
+                                            if let Some(directory) = ui_state.directory.as_mut() {
+                                                directory.page = directory
+                                                    .page
+                                                    .saturating_add_signed(list_delta as isize)
+                                                    .min(pages - 1);
+                                                directory.notice = None;
+                                            }
+                                            refresh_directory_rows(
+                                                &sync_service,
+                                                &mut ui_state,
+                                                reading.as_ref(),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    render_screen(
+                                        &mut display,
+                                        screen,
+                                        wifi_service.as_ref(),
+                                        &device_settings,
+                                        reading.as_ref(),
+                                        &sync_service,
+                                        &ui_state,
+                                        now_ms,
+                                    );
+                                    last_redraw = Instant::now();
+                                }
+                                log::info!("touch swipe {dir:?} screen={screen:?}");
                             }
+                            swallow_gesture = false;
                         }
                         Some(reader_core::Gesture::Up) | Some(reader_core::Gesture::Move(_)) => {
                             if ui_state.pressed.take().is_some() {
