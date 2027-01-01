@@ -115,7 +115,16 @@ impl LocalBook {
     /// what is already local (local chapters are kept — planning
     /// never deletes). Use [`LocalBook::remote_latest_chapter`]
     /// to tell "unchecked" apart from "up to date".
+    /// TF 卡本地导入书（id 带 `local-` 前缀）：没有远端
+    /// 目录，联网更新/账号同步必须跳过。
+    pub fn is_local_import(&self) -> bool {
+        crate::local_import::is_local_book_id(&self.book_id)
+    }
+
     pub fn pending_range(&self) -> Option<Range<u32>> {
+        if self.is_local_import() {
+            return None;
+        }
         plan_update(self.local_latest_chapter, self.remote_latest_chapter)
     }
 

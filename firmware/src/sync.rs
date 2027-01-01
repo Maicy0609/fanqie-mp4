@@ -135,7 +135,7 @@ impl SyncService {
             server_address.unwrap_or("-")
         );
         let (shelf, shelf_notice) = load_shelf(sd_mounted);
-        Self {
+        let mut service = Self {
             flow: SyncFlow::new(build_config(server_address)),
             cache: OfflineCache::default(),
             shelf,
@@ -155,6 +155,72 @@ impl SyncService {
             dir_cache: DirCache::default(),
             shelf_index_dirty: false,
             cancel_requested: false,
+        };
+        // 开机扫描 TF 卡直接拷入的 .txt 本地书并导入书架
+        // （根目录/books/book，见 reader-core local_import）。
+        service.scan_and_import_local_books();
+        service
+    }
+
+    /// 扫描 TF 卡本地 TXT 并导入书架（开机 + 进书架时调用，
+    /// 新拷的书不用重启）。已导入的按稳定 id 跳过；导入
+    /// 结果写 shelf_notice 上屏明示。无卡/QEMU 直接返回。
+    pub fn scan_and_import_local_books(&mut self) {
+        #[cfg(feature = "qemu")]
+        {
+            // QEMU 无 TF，走 mock 书架。引用 encoding_rs
+            // 免 qemu 组合报 unused dependency。
+            let _ = encoding_rs::UTF_8;
+        }
+        #[cfg(not(feature = "qemu"))]
+        {
+            if !self.sd_mounted {
+                return;
+            }
+            let candidates = scan_local_txt_candidates();
+            let existing: Vec<&str> = self
+                .shelf
+                .books()
+                .iter()
+                .map(|b| b.book_id.as_str())
+                .collect();
+            let planned = reader_core::local_import::plan_import(&candidates, &existing);
+            if planned.is_empty() {
+                return;
+            }
+            log::info!("sync: local txt import planned {} books", planned.len());
+            let mut imported = 0usize;
+            let mut failed = 0usize;
+            for candidate in &planned {
+                match import_local_txt(candidate) {
+                    Ok(book) => {
+                        log::info!(
+                            "sync: imported local book title={} chapters={}",
+                            book.title,
+                            book.local_latest_chapter
+                        );
+                        if self.shelf.add(book) == ShelfAdd::Added {
+                            imported += 1;
+                        }
+                    }
+                    Err(message) => {
+                        log::warn!(
+                            "sync: import local txt {}/{} failed: {message}",
+                            candidate.dir,
+                            candidate.file_name
+                        );
+                        failed += 1;
+                    }
+                }
+            }
+            if imported > 0 {
+                self.persist_shelf();
+            }
+            self.shelf_notice = Some(match (imported, failed) {
+                (n, 0) => format!("已导入本地书 {n} 本"),
+                (0, f) => format!("本地书导入失败 {f} 本，检查文件"),
+                (n, f) => format!("已导入本地书 {n} 本，{f} 本失败"),
+            });
         }
     }
 
@@ -406,8 +472,15 @@ impl SyncService {
                 return Err(String::from("无 TF 卡，本地章节不可用"));
             }
             // book_id 来自书架索引文件（可被手改）：拼路径前
-            // 必须验纯数字，防 ../ 穿越到卡上别处。
-            if book_id.is_empty() || !book_id.bytes().all(|b| b.is_ascii_digit()) {
+            // 必须验形状（远端纯数字 / 本地 local-<hex>），
+            // 防 ../ 穿越到卡上别处。
+            let valid_id = !book_id.is_empty()
+                && (book_id.bytes().all(|b| b.is_ascii_digit())
+                    || (reader_core::local_import::is_local_book_id(book_id)
+                        && book_id[reader_core::local_import::LOCAL_ID_PREFIX.len()..]
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit())));
+            if !valid_id {
                 return Err(String::from("书籍编号不合法，无法打开本地章节"));
             }
             let path = format!("{BOOKS_DIR}/{book_id}/{chapter_index}.txt");
@@ -638,8 +711,15 @@ impl SyncService {
         force_all: bool,
         only_book_id: Option<&str>,
     ) {
-        if self.shelf.is_empty() {
-            self.set_update("书架是空的", "先搜索加入书籍，再同步更新", true, progress);
+        // 本地导入书没有远端目录，联网更新一律跳过；
+        // 书架只有本地书时明示，不白连 Wi-Fi。
+        if self.shelf.books().iter().all(|b| b.is_local_import()) {
+            let detail = if self.shelf.is_empty() {
+                "先搜索加入书籍，再同步更新"
+            } else {
+                "书架只有本地书，无需联网更新"
+            };
+            self.set_update("无可更新的书", detail, true, progress);
             return;
         }
         if self.flow.config().is_none() {
@@ -671,6 +751,7 @@ impl SyncService {
             .shelf
             .books()
             .iter()
+            .filter(|b| !b.is_local_import())
             .filter(|b| only_book_id.is_none_or(|id| b.book_id == id))
             .cloned()
             .collect();
@@ -1154,6 +1235,211 @@ fn load_shelf(sd_mounted: bool) -> (Shelf, Option<String>) {
                 log::warn!("sync: read shelf index failed: {e}");
                 (Shelf::new(), Some(String::from("书架索引读取失败，未落盘")))
             }
+        }
+    }
+}
+
+/// 遍历扫描目录（根/books/book）的直接子文件，收集
+/// `.txt` 候选。目录不存在/读失败跳过不报错（没放书
+/// 的目录本来就可能不存在）。
+#[cfg(not(feature = "qemu"))]
+fn scan_local_txt_candidates() -> Vec<reader_core::local_import::ImportCandidate> {
+    let mut candidates = Vec::new();
+    for dir in reader_core::local_import::SCAN_DIRS {
+        let path = if dir.is_empty() {
+            String::from("/sdcard")
+        } else {
+            format!("/sdcard/{dir}")
+        };
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !reader_core::local_import::is_importable_txt_name(&file_name) {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            candidates.push(reader_core::local_import::ImportCandidate {
+                dir: String::from(dir),
+                file_name,
+                size_bytes,
+            });
+        }
+    }
+    candidates
+}
+
+/// 流式导入一本本地 TXT：逐块读、解码（UTF-8/GBK
+/// 嗅探）、逐行切章落盘 `books/<local-id>/<n>.txt`，
+/// 全程有界内存（8KB 读块 + 单行缓冲），大文件不全载
+/// RAM。成功返回登记好的 LocalBook；失败返回原因，
+/// 已写的半成品章节留在卡上不进书架，重导覆盖。
+#[cfg(not(feature = "qemu"))]
+fn import_local_txt(
+    candidate: &reader_core::local_import::ImportCandidate,
+) -> Result<LocalBook, String> {
+    use std::io::{Read as _, Write as _};
+
+    let source_path = if candidate.dir.is_empty() {
+        format!("/sdcard/{}", candidate.file_name)
+    } else {
+        format!("/sdcard/{}/{}", candidate.dir, candidate.file_name)
+    };
+    let mut source =
+        std::fs::File::open(&source_path).map_err(|e| format!("打开源文件失败：{e}"))?;
+    // 先读一块嗅探编码：UTF-8 BOM/合法 UTF-8 → UTF-8，
+    // 否则按 GBK（中文 txt 常见）。UTF-16 直接报不支持，
+    // 不导乱码书。
+    let mut first = [0u8; 8192];
+    let first_len = source
+        .read(&mut first)
+        .map_err(|e| format!("读源文件失败：{e}"))?;
+    if first[..first_len].starts_with(&[0xFF, 0xFE])
+        || first[..first_len].starts_with(&[0xFE, 0xFF])
+    {
+        return Err(String::from("UTF-16 编码不支持，请转 UTF-8/GBK"));
+    }
+    let encoding = if looks_like_utf8(&first[..first_len]) {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::GBK
+    };
+    log::info!(
+        "sync: import {} encoding={}",
+        candidate.file_name,
+        encoding.name()
+    );
+    let mut decoder = encoding.new_decoder();
+
+    let book_id = candidate.book_id();
+    let book_dir = format!("{BOOKS_DIR}/{book_id}");
+    std::fs::create_dir_all(&book_dir).map_err(|e| format!("建章节目录失败：{e}"))?;
+
+    let mut splitter = reader_core::local_import::ChapterSplitter::new();
+    let mut writer: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut first_title = String::new();
+    let mut word_count: u64 = 0;
+
+    // 逐行处理闭包借用太多状态，写成内联块宏式流程：
+    // feed 一行 → 可能开新章 → 写正文行。
+    macro_rules! feed_line {
+        ($line:expr) => {{
+            let line: &str = $line;
+            word_count += line.chars().count() as u64;
+            if let Some(title) = splitter.feed_line(line) {
+                if let Some(mut prev) = writer.take() {
+                    prev.flush().map_err(|e| format!("写章节失败：{e}"))?;
+                }
+                if splitter.chapters_started() == 1 {
+                    first_title = title.clone();
+                }
+                let index = splitter.chapters_started() - 1;
+                let file = std::fs::File::create(format!("{book_dir}/{index}.txt"))
+                    .map_err(|e| format!("建章节文件失败：{e}"))?;
+                let mut next = std::io::BufWriter::with_capacity(8192, file);
+                next.write_all(title.as_bytes())
+                    .and_then(|()| next.write_all(b"\n\n"))
+                    .map_err(|e| format!("写章节失败：{e}"))?;
+                writer = Some(next);
+            }
+            if !splitter.line_is_title() {
+                if let Some(current) = writer.as_mut() {
+                    current
+                        .write_all(line.as_bytes())
+                        .and_then(|()| current.write_all(b"\n"))
+                        .map_err(|e| format!("写章节失败：{e}"))?;
+                }
+            }
+        }};
+    }
+
+    let mut pending = String::new();
+    let mut chunk = first;
+    let mut chunk_len = first_len;
+    loop {
+        let last = chunk_len == 0;
+        // 解码一块进 pending，再按行消费完整行。
+        let mut decoded = String::new();
+        let mut read_pos = 0usize;
+        loop {
+            let mut out = [0u8; 8192];
+            // encoding_rs 的 decode_to_string 需要 &mut String
+            // 且容量足够；用 decode 到字节缓冲再拼更可控。
+            let (result, read, written, _) =
+                decoder.decode_to_utf8(&chunk[read_pos..chunk_len], &mut out, last);
+            read_pos += read;
+            decoded.push_str(&String::from_utf8_lossy(&out[..written]));
+            match result {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => continue,
+            }
+        }
+        pending.push_str(&decoded);
+        while let Some(pos) = pending.find('\n') {
+            let line: String = pending.drain(..=pos).collect();
+            feed_line!(line.trim_end_matches(['\n', '\r']));
+        }
+        // 无换行的超长行：切段喂入防单行吃光 RAM。
+        while pending.len() > 16_384 {
+            let mut cut = 16_384;
+            while !pending.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let segment: String = pending.drain(..cut).collect();
+            feed_line!(&segment);
+        }
+        if last {
+            break;
+        }
+        chunk_len = source
+            .read(&mut chunk)
+            .map_err(|e| format!("读源文件失败：{e}"))?;
+    }
+    if !pending.trim().is_empty() {
+        let line = pending.trim_end_matches(['\n', '\r']).to_string();
+        feed_line!(&line);
+    }
+    if let Some(mut current) = writer.take() {
+        current.flush().map_err(|e| format!("写章节失败：{e}"))?;
+    }
+    let chapters = splitter.chapters_started();
+    if chapters == 0 {
+        return Err(String::from("文件没有可读正文"));
+    }
+    // 全文无标题时首章暂名卷首，改回全文（与 parse_book
+    // 口径一致）；单章文件有界，整读改首行可接受。
+    if chapters == 1 && first_title == "卷首" {
+        let path = format!("{book_dir}/0.txt");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(rest) = text.strip_prefix("卷首\n") {
+                let _ = std::fs::write(&path, format!("全文\n{rest}"));
+            }
+        }
+    }
+    let mut book = LocalBook::new(book_id, candidate.title());
+    book.local_latest_chapter = chapters;
+    book.chapter_count = Some(u64::from(chapters));
+    book.word_count = Some(word_count);
+    Ok(book)
+}
+
+/// 首块是否像 UTF-8：合法 UTF-8（允许尾部截断的多字节
+/// 序列）→ 是；出现非法序列 → 按 GBK 处理。
+#[cfg(not(feature = "qemu"))]
+fn looks_like_utf8(bytes: &[u8]) -> bool {
+    match core::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => {
+            // error_len None = 尾部不完整序列（块边界截断），
+            // 前面都合法 → 仍判 UTF-8。
+            e.error_len().is_none()
         }
     }
 }

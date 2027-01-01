@@ -46,6 +46,9 @@
   按状态时长累计放电量估算，顶栏「电量估 N%」（未校准占位）。
   现电流参数为旧口径占位，待按新拓扑（电池侧电流 + GPIO8 真
   电压）实测校准；判充满方法待板上充电指示灯确认（见下「硬件」）。
+- **TF 卡本地书**：txt 放 TF 卡根目录（或 `books/`、`book/`），
+  开机/进书架自动扫描导入，UTF-8/GBK 均可，见
+  [docs/local-books.md](docs/local-books.md)。
 - **EPUB 转本地书工具**：`tools/epub2txt` 把 EPUB 转成设备可直接读的
   章节文件 + 书架索引（图片/样式等非文本自动舍去），整目录拷到 TF
   卡根即可，见 [tools/epub2txt/README.md](tools/epub2txt/README.md)

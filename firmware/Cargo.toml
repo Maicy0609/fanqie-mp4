@@ -68,6 +68,10 @@ embedded-svc = { version = "0.29", default-features = false, features = ["alloc"
 # UI 精简路线：embedded-graphics 自绘，不用 LVGL（Maicy 2026-12-24 定）。
 # FrameBuffer 实现其 DrawTarget，页面直接往帧缓冲画。
 embedded-graphics = "0.8"
+# TF 卡本地 TXT 导入的 GBK→UTF-8 流式解码（中文小说 txt
+# 常见 GBK 编码；reader-core 零依赖不带映射表，见其
+# encoding 模块说明）。encoding_rs 为 Apache-2.0/MIT 双许可。
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
 # 锁定 0.54.2：方案书 §5.1 指定版本。esp-idf-hal / esp-idf-sys 经
 # esp_idf_svc::hal / esp_idf_svc::sys 重导出，不再单独声明，避免版本漂移。
 # 注意 0.54.2 没有 "wifi" feature（已对表 registry 源码 Cargo.toml）：

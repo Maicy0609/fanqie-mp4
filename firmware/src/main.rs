@@ -674,7 +674,12 @@ fn reader_main() {
                                         );
                                     }
                                     Screen::Home => {
-                                        screen = handle_home_tap(point.x, point.y, &mut nav);
+                                        screen = handle_home_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut nav,
+                                            &mut sync_service,
+                                        );
                                     }
                                     Screen::Placeholder(_) => {
                                         if ui::placeholder_back_rect().contains(point.x, point.y) {
@@ -1940,13 +1945,18 @@ fn handle_lock_tap(
 
 /// 主屏点按：电子书进书架、占位格进「敬请期待」页
 /// （流转判定在 Nav，注册表 placeholder 标志决定去向）。
-fn handle_home_tap(x: u16, y: u16, nav: &mut Nav) -> Screen {
+fn handle_home_tap(x: u16, y: u16, nav: &mut Nav, sync_service: &mut sync::SyncService) -> Screen {
     if ui::home_power_rect().contains(x, y) {
         return Screen::Power;
     }
     match ui::home_app_at(x, y) {
         Some(app) => {
             let outcome = nav.handle(NavEvent::OpenApp(app));
+            if matches!(outcome.screen, reader_core::nav::Screen::Ebook(_)) {
+                // 进书架前重扫 TF 卡本地 txt：新拷的书
+                // 不用重启就能看到（已导入的自动跳过）。
+                sync_service.scan_and_import_local_books();
+            }
             log::info!("home: open {app:?} -> {:?}", outcome.screen);
             Screen::from_nav(outcome.screen)
         }

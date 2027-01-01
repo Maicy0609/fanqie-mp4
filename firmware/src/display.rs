@@ -2452,6 +2452,12 @@ impl Display {
         if books.is_empty() {
             self.draw_centered("书架是空的", 252, 22, self.theme.ink565());
             self.draw_centered("点「搜索」找书加入书架", 288, 15, self.theme.muted565());
+            self.draw_centered(
+                "或把 txt 放 TF 卡根目录，进书架自动导入",
+                314,
+                13,
+                self.theme.muted565(),
+            );
         }
         for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
             let Some(book) = books.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
@@ -2486,16 +2492,20 @@ impl Display {
                 18,
                 self.theme.ink565(),
             );
-            let remote = book
-                .remote_latest_chapter
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "--".to_string());
-            let detail = format!(
-                "{} · 本地 {} 章 / 远端 {} 章",
-                book.author.as_deref().unwrap_or("作者待补"),
-                book.local_latest_chapter,
-                remote
-            );
+            let detail = if book.is_local_import() {
+                format!("本地导入 · {} 章", book.local_latest_chapter)
+            } else {
+                let remote = book
+                    .remote_latest_chapter
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "--".to_string());
+                format!(
+                    "{} · 本地 {} 章 / 远端 {} 章",
+                    book.author.as_deref().unwrap_or("作者待补"),
+                    book.local_latest_chapter,
+                    remote
+                )
+            };
             let detail = self.truncate(&detail, 14, i32::from(row.w) - 32);
             self.fonts.draw_text(
                 &mut self.framebuffer,

@@ -90,6 +90,7 @@ pub mod font;
 pub mod glyph;
 pub mod keyboard;
 pub mod layout;
+pub mod local_import;
 pub mod nav;
 pub mod num_input;
 pub mod pin;
