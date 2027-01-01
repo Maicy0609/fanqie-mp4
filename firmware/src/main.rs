@@ -393,9 +393,13 @@ fn reader_main() {
     let mut last_battery_persist = Instant::now();
     // 熄屏休眠中：关背光+断 Wi-Fi+light sleep 轮询，触摸唤醒。
     let mut screen_off = false;
-    // 触摸手势识别器（Down/Move/Up/长按/滑动+去抖，reader-core）。
-    let mut recognizer = reader_core::GestureRecognizer::new();
+    // 触摸指针层去抖（reader-core touch_filter）+ 语义手势翻译。
+    let mut tap_filter = reader_core::TapFilter::new();
     let mut swallow_gesture = false;
+    // 按压语义状态：(x, y, down_ms, long_fired, swipe_fired, cancelled)
+    let mut press_state: Option<(u16, u16, u64, bool, bool, bool)> = None;
+    #[cfg(feature = "qemu")]
+    let mut qemu_pending_up = false;
 
     loop {
         let now_secs = start.elapsed().as_secs();
@@ -486,21 +490,107 @@ fn reader_main() {
             match t.poll() {
                 Ok(sample) => {
                     let now_ms = start.elapsed().as_millis() as u64;
-                    #[cfg_attr(not(feature = "qemu"), allow(unused_mut))]
-                    let mut gesture = recognizer.feed(
-                        sample.map(|p| reader_core::TouchPoint { x: p.x, y: p.y }),
-                        now_ms,
-                    );
-                    // QEMU 注入是离散点按：同 tick 补喂抬起确认，
-                    // 手势立即成 Tap，不等三拍（队列不丢位）。
+                    // 指针层去抖事件 -> 语义手势翻译：
+                    // Down 高亮（阅读屏 Down 即 Tap 保翻页速度），
+                    // Move 滑出取消/滑动，长按 tick 判定，
+                    // Up 未取消才 Tap（按钮抬起确认）。
                     #[cfg(feature = "qemu")]
-                    if sample.is_some() {
-                        for _ in 0..reader_core::touch_gesture::UP_CONFIRM_SAMPLES {
-                            if let Some(g) = recognizer.feed(None, now_ms) {
-                                gesture = Some(g);
+                    let event = if qemu_pending_up {
+                        qemu_pending_up = false;
+                        let _ = tap_filter.feed(now_ms + 40, None);
+                        let _ = tap_filter.feed(now_ms + 40, None);
+                        let up = tap_filter.feed(now_ms + 40, None);
+                        tap_filter.reset();
+                        up
+                    } else {
+                        match sample {
+                            Some(p) => {
+                                let _ = tap_filter.feed(now_ms, Some((p.x, p.y)));
+                                let d = tap_filter.feed(now_ms, Some((p.x, p.y)));
+                                if d.is_some() {
+                                    qemu_pending_up = true;
+                                }
+                                d
+                            }
+                            None => tap_filter.feed(now_ms, None),
+                        }
+                    };
+                    #[cfg(not(feature = "qemu"))]
+                    let event = tap_filter.feed(now_ms, sample.map(|p| (p.x, p.y)));
+                    let gesture = match event {
+                        Some(reader_core::TouchEvent::Down { x, y, at_ms }) => {
+                            press_state = Some((x, y, at_ms, false, false, false));
+                            if screen == Screen::Reading && !screen_off && !screen_guard.is_off() {
+                                // 阅读 Down 触发；后续 Up 不再 Tap。
+                                if let Some(state) = &mut press_state {
+                                    state.5 = true;
+                                }
+                                Some(reader_core::Gesture::Tap(reader_core::TouchPoint { x, y }))
+                            } else {
+                                Some(reader_core::Gesture::Down(reader_core::TouchPoint { x, y }))
                             }
                         }
-                    }
+                        Some(reader_core::TouchEvent::Move { x, y, .. }) => {
+                            let mut gesture =
+                                Some(reader_core::Gesture::Move(reader_core::TouchPoint { x, y }));
+                            if let Some((px, py, _, _, swipe_fired, cancelled)) = &mut press_state {
+                                let dx = i32::from(x) - i32::from(*px);
+                                let dy = i32::from(y) - i32::from(*py);
+                                if dx.abs().max(dy.abs()) > reader_core::touch_gesture::TAP_SLOP_PX
+                                {
+                                    *cancelled = true;
+                                }
+                                if !*swipe_fired
+                                    && dx.abs().max(dy.abs())
+                                        >= reader_core::touch_gesture::SWIPE_MIN_PX
+                                {
+                                    *swipe_fired = true;
+                                    gesture = Some(reader_core::Gesture::Swipe(
+                                        if dx.abs() >= dy.abs() {
+                                            if dx > 0 {
+                                                reader_core::SwipeDir::Right
+                                            } else {
+                                                reader_core::SwipeDir::Left
+                                            }
+                                        } else if dy > 0 {
+                                            reader_core::SwipeDir::Down
+                                        } else {
+                                            reader_core::SwipeDir::Up
+                                        },
+                                    ));
+                                }
+                            }
+                            gesture
+                        }
+                        Some(reader_core::TouchEvent::Up { .. }) => match press_state.take() {
+                            Some((x, y, _, long_fired, swipe_fired, cancelled))
+                                if !long_fired && !swipe_fired && !cancelled =>
+                            {
+                                Some(reader_core::Gesture::Tap(reader_core::TouchPoint { x, y }))
+                            }
+                            _ => Some(reader_core::Gesture::Up),
+                        },
+                        None => {
+                            // 长按 tick：按住满 500ms 且未滑出。
+                            let mut gesture = None;
+                            if let Some((x, y, down_ms, long_fired, swipe_fired, cancelled)) =
+                                &mut press_state
+                            {
+                                if !*long_fired
+                                    && !*swipe_fired
+                                    && !*cancelled
+                                    && now_ms.saturating_sub(*down_ms)
+                                        >= reader_core::touch_gesture::LONG_PRESS_MS
+                                {
+                                    *long_fired = true;
+                                    gesture = Some(reader_core::Gesture::LongPress(
+                                        reader_core::TouchPoint { x: *x, y: *y },
+                                    ));
+                                }
+                            }
+                            gesture
+                        }
+                    };
                     match gesture {
                         Some(reader_core::Gesture::Down(point)) => {
                             idle.note_activity(now_secs);

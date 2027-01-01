@@ -1,0 +1,615 @@
+//! 点按去抖状态机（Maicy 2027-01-01 真机反馈：点一下
+//! 被当两三次输入）。
+//!
+//! 病因：旧逻辑分发后阻塞等抬起，`while poll().is_some()`
+//! 一次空读就判定抬起。手指抬起瞬间电容触摸芯片的报点
+//! 会抖动/短暂丢失后重报（接触面积渐变、阈值附近反复
+//! 跨越），空读后重报的点被主循环当成新一次点按，于是
+//! 一次点按连翻两三页/连按两三次键。分发本身没有冷却，
+//! INT 边沿一次按压有 20~30 个脉冲也帮不上忙——边沿只
+//! 说明「该读 I2C 了」，不是点按事件。
+//!
+//! 成熟方案的共同原则（只取原则自写，未抄代码）：
+//! LVGL indev 把输入建模为 pressed/released 持续状态、
+//! 由状态边沿产生 click，而不是每个采样点都是事件；
+//! ESP-IDF esp_lcd_touch 同理只报当前点集、按下/抬起
+//! 判定归上层状态机。本模块即该上层状态机：
+//!
+//! - 按下需稳定：连续 2 个采样点且坐标不跳变才分发
+//!   一次（主循环约 5ms 一采样，代价约 5ms，远低于
+//!   人体感知；单采样幽灵点直接丢弃）；
+//! - 一次按压只分发一次：分发后进入 Pressed，抬起
+//!   确认前任何重报点都不再分发；
+//! - 抬起需确认：连续 3 次空读且距最后报点 ≥30ms
+//!   才算抬起，抖动空读（1~2 次）不放行；
+//! - 抬起后冷却 150ms：冷却内开始的按压整段抑制
+//!   （等它抬起确认后才恢复），挡抬起尾巴的重报。
+//!   取值理由：抬起确认 30ms + 冷却 150ms = 手指须
+//!   干净离开约 180ms 才接受下一次点按；刻意连点
+//!   （翻页/PIN 输入）的人体周期在 230ms 以上
+//!   （按下约 50ms + 离开 180ms ≈ 4 次/秒上限），
+//!   不拖慢正常连点，而抖动重报都在离开后几十毫秒
+//!   内，覆盖有余量；
+//! - 坐标跳变过滤：候选期跳变 >32px 视为新候选
+//!   重新计数，Pressed 期跳变点（第二指/多点报告
+//!   换点）忽略、不移动锚点。
+//!
+//! 本模块只吃采样、吐指针事件，不碰硬件：固件主循环
+//! 每圈把 `poll()` 结果喂进来，每采样至多一个事件。
+//!
+//! 事件分层（与 UI 重构同层协调，勿再造第二套）：
+//! 本模块 [`TouchEvent`] 是指针层（Down/Move/Up，供
+//! 按下反馈、长按计时、滑动/滑出取消识别）；语义层
+//! 点按（UI 重构的 AppEvent::Tap）由固件翻译——
+//! 阅读屏 Down 即触发保翻页速度，其余屏 Up 时若未
+//! 滑出取消才翻译成一次 Tap（按钮抬起确认，滑出
+//! 取消，标准按钮语义）。抑制段（冷却/唤醒）不产生
+//! 任何事件，Down/Up 必然成对。
+
+/// 按下稳定所需连续采样数。
+pub const PRESS_CONFIRM_SAMPLES: u8 = 2;
+/// 抬起确认所需连续空读数。
+pub const RELEASE_CONFIRM_SAMPLES: u8 = 3;
+/// 抬起确认还须距最后报点至少这么久（毫秒），防止
+/// 高频采样下 3 次空读只跨几毫秒就放行。
+pub const RELEASE_CONFIRM_MS: u64 = 30;
+/// 抬起确认后的点按冷却（毫秒），见模块头取值理由。
+pub const TAP_COOLDOWN_MS: u64 = 150;
+/// Move 事件最小位移（像素，单轴）：小于此的抖动
+/// 不发 Move，免主循环被采样噪声刷屏。
+pub const MOVE_THRESHOLD_PX: u16 = 4;
+/// 坐标跳变阈值（像素，单轴）：超过视为另一根手指/
+/// 幽灵点，不与当前按压合并。32px 约 5mm，正常点按
+/// 接触中心漂移远小于此，按钮最小边长 48px 也不误伤。
+pub const JUMP_THRESHOLD_PX: u16 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// 无按压，可接受新候选（冷却另由时间戳判定）。
+    Idle,
+    /// 已见报点、未达稳定确认；`samples` 为连续近点数。
+    Candidate { x: u16, y: u16, samples: u8 },
+    /// 已分发（或被抑制）的按压进行中，等抬起确认。
+    /// `dispatched` 区分正常分发与冷却/唤醒抑制，
+    /// 仅用于诊断，行为一致：都不再分发。
+    Pressed {
+        x: u16,
+        y: u16,
+        /// 最近一次已发事件（Down/Move）的坐标，Move
+        /// 位移以此为基准，避免逐采样累积噪声。
+        emitted_x: u16,
+        emitted_y: u16,
+        down_at_ms: u64,
+        last_seen_ms: u64,
+        empty_streak: u8,
+        /// 是否已发 Down（抑制段为 false，Move/Up 同样不发）。
+        dispatched: bool,
+    },
+}
+
+/// 指针层事件。Down/Up 成对，Move 在其间（位移达
+/// [`MOVE_THRESHOLD_PX`] 才发）。`at_ms` 为固件单调
+/// 毫秒，长按判定 = 主循环 tick 时间 − Down 的 at_ms。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchEvent {
+    Down {
+        x: u16,
+        y: u16,
+        at_ms: u64,
+    },
+    Move {
+        x: u16,
+        y: u16,
+        at_ms: u64,
+    },
+    Up {
+        x: u16,
+        y: u16,
+        at_ms: u64,
+        down_at_ms: u64,
+    },
+}
+
+impl TouchEvent {
+    pub fn x(self) -> u16 {
+        match self {
+            Self::Down { x, .. } | Self::Move { x, .. } | Self::Up { x, .. } => x,
+        }
+    }
+    pub fn y(self) -> u16 {
+        match self {
+            Self::Down { y, .. } | Self::Move { y, .. } | Self::Up { y, .. } => y,
+        }
+    }
+}
+
+/// 点按去抖状态机。时间用固件单调毫秒（开机起算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapFilter {
+    state: State,
+    cooldown_until_ms: u64,
+}
+
+impl Default for TapFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TapFilter {
+    pub fn new() -> Self {
+        Self {
+            state: State::Idle,
+            cooldown_until_ms: 0,
+        }
+    }
+
+    /// 是否空闲（无按压进行中）。固件用它决定 INT 边沿
+    /// 无点时要不要打诊断日志——按压中的抖动空读不刷屏。
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, State::Idle)
+    }
+
+    /// 立即回到空闲并清冷却。仅供合成离散点按注入
+    /// （QEMU 串口注入没有按住/抬起状态、逐个排队）
+    /// 与模式切换，真机路径不要用——那会绕过去抖。
+    pub fn reset(&mut self) {
+        self.state = State::Idle;
+        self.cooldown_until_ms = 0;
+    }
+
+    /// 把当前/即将到来的这段按压整段抑制到抬起确认
+    /// 为止（熄屏唤醒点按只亮屏、不执行，不发任何
+    /// 事件）。若当前空闲，下一个报点起进入抑制；
+    /// 已在按压中则直接转抑制（已发 Down 的不追回，
+    /// 调用方应在 Down 前调）。
+    pub fn suppress_until_release(&mut self, now_ms: u64) {
+        self.state = match self.state {
+            State::Idle => State::Pressed {
+                x: 0,
+                y: 0,
+                emitted_x: 0,
+                emitted_y: 0,
+                down_at_ms: now_ms,
+                last_seen_ms: now_ms,
+                empty_streak: 0,
+                dispatched: false,
+            },
+            State::Candidate { x, y, .. } => State::Pressed {
+                x,
+                y,
+                emitted_x: x,
+                emitted_y: y,
+                down_at_ms: now_ms,
+                last_seen_ms: now_ms,
+                empty_streak: 0,
+                dispatched: false,
+            },
+            State::Pressed { .. } => self.state,
+        };
+    }
+
+    fn pressed(x: u16, y: u16, now_ms: u64, dispatched: bool) -> State {
+        State::Pressed {
+            x,
+            y,
+            emitted_x: x,
+            emitted_y: y,
+            down_at_ms: now_ms,
+            last_seen_ms: now_ms,
+            empty_streak: 0,
+            dispatched,
+        }
+    }
+
+    /// 喂一个采样（`Some((x, y))` 有点 / `None` 空读）。
+    /// 返回至多一个指针事件：稳定按下发 Down（一段
+    /// 按压至多一次），按压中位移达阈值发 Move，抬起
+    /// 确认发 Up（坐标为最后报点）。抑制段不发事件。
+    pub fn feed(&mut self, now_ms: u64, sample: Option<(u16, u16)>) -> Option<TouchEvent> {
+        match (self.state, sample) {
+            (State::Idle, None) => None,
+            (State::Idle, Some((x, y))) => {
+                if now_ms < self.cooldown_until_ms {
+                    // 冷却内开始的按压：整段抑制，等抬起
+                    // 确认后才恢复，不让它在冷却结束时
+                    // 「补发」成一次点按。
+                    self.state = Self::pressed(x, y, now_ms, false);
+                    None
+                } else if PRESS_CONFIRM_SAMPLES <= 1 {
+                    self.state = Self::pressed(x, y, now_ms, true);
+                    Some(TouchEvent::Down {
+                        x,
+                        y,
+                        at_ms: now_ms,
+                    })
+                } else {
+                    self.state = State::Candidate { x, y, samples: 1 };
+                    None
+                }
+            }
+            (State::Candidate { .. }, None) => {
+                // 单采样后消失：幽灵点/未成形接触，丢弃。
+                self.state = State::Idle;
+                None
+            }
+            (State::Candidate { x, y, samples }, Some((sx, sy))) => {
+                if jumped(x, y, sx, sy) {
+                    // 跳变：旧候选作废，以新点重新计数。
+                    self.state = State::Candidate {
+                        x: sx,
+                        y: sy,
+                        samples: 1,
+                    };
+                    None
+                } else if samples + 1 >= PRESS_CONFIRM_SAMPLES {
+                    self.state = Self::pressed(sx, sy, now_ms, true);
+                    Some(TouchEvent::Down {
+                        x: sx,
+                        y: sy,
+                        at_ms: now_ms,
+                    })
+                } else {
+                    self.state = State::Candidate {
+                        x: sx,
+                        y: sy,
+                        samples: samples + 1,
+                    };
+                    None
+                }
+            }
+            (
+                State::Pressed {
+                    x,
+                    y,
+                    emitted_x,
+                    emitted_y,
+                    down_at_ms,
+                    dispatched,
+                    ..
+                },
+                Some((sx, sy)),
+            ) => {
+                // 按压中重报（含抖动空读后的重报）：只更新
+                // 锚点/最后报点时间，绝不二次 Down。跳变点
+                // （第二指）不移动锚点、不发 Move，但同样
+                // 证明手指未抬起，空读计数照样清零。
+                if jumped(x, y, sx, sy) {
+                    self.state = State::Pressed {
+                        x,
+                        y,
+                        emitted_x,
+                        emitted_y,
+                        down_at_ms,
+                        last_seen_ms: now_ms,
+                        empty_streak: 0,
+                        dispatched,
+                    };
+                    None
+                } else {
+                    let moved = x_move(emitted_x, emitted_y, sx, sy);
+                    self.state = State::Pressed {
+                        x: sx,
+                        y: sy,
+                        emitted_x: if moved { sx } else { emitted_x },
+                        emitted_y: if moved { sy } else { emitted_y },
+                        down_at_ms,
+                        last_seen_ms: now_ms,
+                        empty_streak: 0,
+                        dispatched,
+                    };
+                    if moved && dispatched {
+                        Some(TouchEvent::Move {
+                            x: sx,
+                            y: sy,
+                            at_ms: now_ms,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+            (
+                State::Pressed {
+                    x,
+                    y,
+                    emitted_x,
+                    emitted_y,
+                    down_at_ms,
+                    last_seen_ms,
+                    empty_streak,
+                    dispatched,
+                },
+                None,
+            ) => {
+                let streak = empty_streak + 1;
+                if streak >= RELEASE_CONFIRM_SAMPLES
+                    && now_ms.saturating_sub(last_seen_ms) >= RELEASE_CONFIRM_MS
+                {
+                    self.state = State::Idle;
+                    // 只有真发过 Down 的按压才进冷却；抑制段
+                    // （唤醒/冷却内按压）抬起后不叠加冷却，
+                    // 否则唤醒后还要等 150ms 才能点。
+                    if dispatched {
+                        self.cooldown_until_ms = now_ms + TAP_COOLDOWN_MS;
+                        Some(TouchEvent::Up {
+                            x,
+                            y,
+                            at_ms: now_ms,
+                            down_at_ms,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    self.state = State::Pressed {
+                        x,
+                        y,
+                        emitted_x,
+                        emitted_y,
+                        down_at_ms,
+                        last_seen_ms,
+                        empty_streak: streak,
+                        dispatched,
+                    };
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn x_move(x: u16, y: u16, sx: u16, sy: u16) -> bool {
+    x.abs_diff(sx) >= MOVE_THRESHOLD_PX || y.abs_diff(sy) >= MOVE_THRESHOLD_PX
+}
+
+fn jumped(x: u16, y: u16, sx: u16, sy: u16) -> bool {
+    x.abs_diff(sx) > JUMP_THRESHOLD_PX || y.abs_diff(sy) > JUMP_THRESHOLD_PX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    /// 按 5ms 节拍喂序列，收集 Down 事件（点按次数）。
+    fn run(samples: &[Option<(u16, u16)>]) -> Vec<(u64, u16, u16)> {
+        let mut f = TapFilter::new();
+        let mut out = Vec::new();
+        for (i, s) in samples.iter().enumerate() {
+            let now = i as u64 * 5;
+            if let Some(TouchEvent::Down { x, y, .. }) = f.feed(now, *s) {
+                out.push((now, x, y));
+            }
+        }
+        out
+    }
+
+    fn run_events(samples: &[Option<(u16, u16)>]) -> Vec<TouchEvent> {
+        let mut f = TapFilter::new();
+        samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| f.feed(i as u64 * 5, *s))
+            .collect()
+    }
+
+    const P: Option<(u16, u16)> = Some((100, 200));
+    const N: Option<(u16, u16)> = None;
+
+    #[test]
+    fn clean_tap_dispatches_once() {
+        // 按下 50ms、抬起干净：只分发一次。
+        let mut seq = vec![P; 10];
+        seq.extend([N; 20]);
+        let out = run(&seq);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].1, out[0].2), (100, 200));
+    }
+
+    #[test]
+    fn release_bounce_dispatches_once() {
+        // 真机病灶序列：抬起瞬间空读 1~2 次又重报，
+        // 反复两三次才真离开。旧逻辑每次重报都分发。
+        let seq = [
+            P, P, P, P, P, P, // 按下
+            N, P, P, // 抖动空读 1 次后重报
+            N, N, P, // 空读 2 次后重报
+            N, P, // 再抖一次
+            N, N, N, N, N, N, N, N, N, N, // 真抬起
+        ];
+        assert_eq!(run(&seq).len(), 1);
+    }
+
+    #[test]
+    fn long_press_dispatches_once() {
+        let mut seq = vec![P; 200]; // 按住 1 秒
+        seq.extend([N; 20]);
+        assert_eq!(run(&seq).len(), 1);
+    }
+
+    #[test]
+    fn single_sample_ghost_discarded() {
+        assert!(run(&[N, P, N, N, N]).is_empty());
+    }
+
+    #[test]
+    fn jump_during_candidate_restarts() {
+        // 幽灵点跳变后真点稳定：只分发真点一次。
+        let seq = [Some((10, 10)), P, P, P, N, N, N, N, N, N, N];
+        let out = run(&seq);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].1, out[0].2), (100, 200));
+    }
+
+    #[test]
+    fn second_finger_jump_not_dispatched() {
+        // 按压中第二指落在远处（报告换点）：不二次分发。
+        let seq = [
+            P,
+            P,
+            P,
+            Some((280, 400)),
+            Some((280, 400)),
+            P,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+        ];
+        assert_eq!(run(&seq).len(), 1);
+    }
+
+    #[test]
+    fn cooldown_suppresses_bounce_press() {
+        // 抬起确认后 50ms 又来一段报点（尾巴重报成段）：
+        // 整段抑制；冷却后真点按正常分发。
+        let mut f = TapFilter::new();
+        let mut events = 0;
+        // t=0..45 按下，50 起空读，抬起确认约 t=80，
+        // 冷却到 230。t=130 的按压在冷却内。
+        for t in (0..=45).step_by(5) {
+            events += matches!(f.feed(t, P), Some(TouchEvent::Down { .. })) as u32;
+        }
+        for t in (50..=125).step_by(5) {
+            events += matches!(f.feed(t, N), Some(TouchEvent::Down { .. })) as u32;
+        }
+        for t in (130..=175).step_by(5) {
+            events += matches!(f.feed(t, P), Some(TouchEvent::Down { .. })) as u32;
+        }
+        for t in (180..=300).step_by(5) {
+            events += matches!(f.feed(t, N), Some(TouchEvent::Down { .. })) as u32;
+        }
+        assert_eq!(events, 1);
+        // 冷却已过（且抑制段已抬起确认）：新点按分发。
+        assert!(f.feed(305, P).is_none());
+        assert!(matches!(f.feed(310, P), Some(TouchEvent::Down { .. })));
+    }
+
+    #[test]
+    fn deliberate_double_tap_both_dispatch() {
+        // 刻意连点：按下 50ms、离开 200ms、再按下。
+        let mut seq = vec![P; 10];
+        seq.extend([N; 40]);
+        seq.extend([P; 10]);
+        seq.extend([N; 20]);
+        assert_eq!(run(&seq).len(), 2);
+    }
+
+    #[test]
+    fn suppress_until_release_swallows_wake_tap() {
+        let mut f = TapFilter::new();
+        f.suppress_until_release(0);
+        let mut events = 0;
+        for t in (0..=50).step_by(5) {
+            events += matches!(f.feed(t, P), Some(TouchEvent::Down { .. })) as u32;
+        }
+        for t in (55..=150).step_by(5) {
+            events += matches!(f.feed(t, N), Some(TouchEvent::Down { .. })) as u32;
+        }
+        assert_eq!(events, 0);
+        // 抑制段不叠加冷却：抬起后立刻可点。
+        assert!(f.is_idle());
+        assert!(f.feed(155, P).is_none());
+        assert!(matches!(f.feed(160, P), Some(TouchEvent::Down { .. })));
+    }
+
+    #[test]
+    fn release_needs_time_not_just_samples() {
+        // 高频空读：3 次空读只跨 3ms 不算抬起，
+        // 其后重报仍是同一次按压。
+        let mut f = TapFilter::new();
+        assert!(f.feed(0, P).is_none());
+        assert!(matches!(f.feed(5, P), Some(TouchEvent::Down { .. })));
+        for t in [6, 7, 8] {
+            assert!(f.feed(t, N).is_none());
+        }
+        assert!(!f.is_idle());
+        assert!(f.feed(10, P).is_none()); // 重报不二次分发
+        assert!(f.feed(20, N).is_none());
+        assert!(f.feed(30, N).is_none());
+        assert!(matches!(f.feed(40, N), Some(TouchEvent::Up { .. })));
+        assert!(f.is_idle());
+    }
+    #[test]
+    fn down_move_up_sequence() {
+        // 按下→滑动 20px→抬起：Down/Move/Up 各一，
+        // Up 带 down_at_ms 供长按/时长判定。
+        let seq = [
+            P,
+            P,
+            Some((103, 200)),
+            Some((120, 200)),
+            Some((120, 200)),
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+        ];
+        let ev = run_events(&seq);
+        assert_eq!(ev.len(), 3, "{ev:?}");
+        assert!(matches!(ev[0], TouchEvent::Down { x: 100, y: 200, .. }));
+        assert!(matches!(ev[1], TouchEvent::Move { x: 120, .. }));
+        match ev[2] {
+            TouchEvent::Up {
+                x,
+                down_at_ms,
+                at_ms,
+                ..
+            } => {
+                assert_eq!(x, 120);
+                assert!(at_ms > down_at_ms);
+            }
+            other => panic!("expected Up, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn small_jitter_no_move() {
+        // 2px 抖动不发 Move，只有 Down/Up。
+        let seq = [
+            P,
+            P,
+            Some((102, 201)),
+            Some((101, 200)),
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+            N,
+        ];
+        let ev = run_events(&seq);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(matches!(ev[0], TouchEvent::Down { .. }));
+        assert!(matches!(ev[1], TouchEvent::Up { .. }));
+    }
+
+    #[test]
+    fn suppressed_press_emits_no_events() {
+        // 冷却内按压：Down/Move/Up 全不发。
+        let mut seq = vec![P; 10];
+        seq.extend([N; 16]); // 抬起确认+进冷却
+        seq.extend([Some((100, 200)), Some((130, 200)), Some((160, 200))]);
+        seq.extend([N; 20]);
+        let ev = run_events(&seq);
+        let downs = ev
+            .iter()
+            .filter(|e| matches!(e, TouchEvent::Down { .. }))
+            .count();
+        let ups = ev
+            .iter()
+            .filter(|e| matches!(e, TouchEvent::Up { .. }))
+            .count();
+        assert_eq!((downs, ups), (1, 1), "{ev:?}");
+    }
+}
