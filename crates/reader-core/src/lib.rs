@@ -80,6 +80,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod app;
 pub mod battery;
 pub mod book;
 pub mod bookmark;
@@ -101,8 +102,10 @@ pub mod shape;
 pub mod shelf;
 pub mod state;
 pub mod theme;
+pub mod ui_geo;
 pub mod wifi;
 
+pub use app::{AppEvent, AppState, DirectoryOrigin, KbReturn, Screen as AppScreen};
 pub use battery::{BatteryEstimate, PowerState};
 pub use book::{parse_book, Book, Chapter};
 pub use bookmark::{Bookmark, ShelfBookmark};

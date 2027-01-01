@@ -87,12 +87,8 @@ pub fn sync_status_banner_rect() -> Rect {
     Rect::new(12, 44, 296, 88)
 }
 
-/// 同步屏纵向大按钮：第 `index` 个（0 开始同步、1 服务器
-/// 地址、2 同步 Token、3 返回），高 40px、间距 8px，
-/// 与 Wi-Fi 连接状态屏同一几何口径。
-pub fn sync_button_rect(index: usize) -> Rect {
-    Rect::new(12, 140 + index as u16 * 60, 296, 48)
-}
+/// 同步屏按钮几何归 reader-core ui_geo 单一来源，这里 re-export。
+pub use reader_core::ui_geo::sync_button_rect;
 
 /// 返回按钮（第 3 个）区域，命中判定用。
 pub fn sync_back_button_rect() -> Rect {
