@@ -20,16 +20,17 @@
 //!   人体感知；单采样幽灵点直接丢弃）；
 //! - 一次按压只分发一次：分发后进入 Pressed，抬起
 //!   确认前任何重报点都不再分发；
-//! - 抬起需确认：连续 3 次空读且距最后报点 ≥30ms
+//! - 抬起需确认：连续 3 次空读且距最后报点 ≥20ms
 //!   才算抬起，抖动空读（1~2 次）不放行；
-//! - 抬起后冷却 150ms：冷却内开始的按压整段抑制
+//! - 抬起后冷却 50ms：冷却内开始的按压整段抑制
 //!   （等它抬起确认后才恢复），挡抬起尾巴的重报。
-//!   取值理由：抬起确认 30ms + 冷却 150ms = 手指须
-//!   干净离开约 180ms 才接受下一次点按；刻意连点
-//!   （翻页/PIN 输入）的人体周期在 230ms 以上
-//!   （按下约 50ms + 离开 180ms ≈ 4 次/秒上限），
-//!   不拖慢正常连点，而抖动重报都在离开后几十毫秒
-//!   内，覆盖有余量；
+//!   取值理由（2027-01-01 真机复测「触摸依旧不灵敏」
+//!   后下调，原 150ms）：抬起确认 20ms + 冷却 50ms =
+//!   手指干净离开约 70ms 即接受下一次点按，连点周期
+//!   约 120ms（约 8 次/秒）不被吞；抖动重报发生在
+//!   抬起确认前后的几十毫秒内，50ms 仍覆盖。原
+//!   180ms 死区下快速连点（翻页/PIN）整段被抑制，
+//!   体感即「点了没反应」。
 //! - 坐标跳变过滤：候选期跳变 >32px 视为新候选
 //!   重新计数，Pressed 期跳变点（第二指/多点报告
 //!   换点）忽略、不移动锚点。
@@ -52,9 +53,9 @@ pub const PRESS_CONFIRM_SAMPLES: u8 = 2;
 pub const RELEASE_CONFIRM_SAMPLES: u8 = 3;
 /// 抬起确认还须距最后报点至少这么久（毫秒），防止
 /// 高频采样下 3 次空读只跨几毫秒就放行。
-pub const RELEASE_CONFIRM_MS: u64 = 30;
+pub const RELEASE_CONFIRM_MS: u64 = 20;
 /// 抬起确认后的点按冷却（毫秒），见模块头取值理由。
-pub const TAP_COOLDOWN_MS: u64 = 150;
+pub const TAP_COOLDOWN_MS: u64 = 50;
 /// Move 事件最小位移（像素，单轴）：小于此的抖动
 /// 不发 Move，免主循环被采样噪声刷屏。
 pub const MOVE_THRESHOLD_PX: u16 = 4;
@@ -347,7 +348,7 @@ impl TapFilter {
                     self.state = State::Idle;
                     // 只有真发过 Down 的按压才进冷却；抑制段
                     // （唤醒/冷却内按压）抬起后不叠加冷却，
-                    // 否则唤醒后还要等 150ms 才能点。
+                    // 否则唤醒后还要等冷却才能点。
                     if dispatched {
                         self.cooldown_until_ms = now_ms + TAP_COOLDOWN_MS;
                         // 快甩末点挂起未确认就抬起：Up 取挂起
@@ -378,6 +379,79 @@ impl TapFilter {
                 }
             }
         }
+    }
+}
+
+/// 采样门控：独立采样线程 4ms 轮询触摸芯片，只把
+/// 「有信息量」的采样入队给主循环。主循环渲染/flush
+/// 阻塞 100ms+ 期间采样照常入队，短点按不丢（旧路径
+/// 主循环亲自 poll，阻塞期间的整段点按直接消失，是
+/// 「触摸不灵敏」的主因之一）；静止时不刷队列，主
+/// 循环逐个消费不积压。
+///
+/// 入队规则：
+/// - 状态变化（无点→有点、有点→无点）必入队；
+/// - 按压中坐标移动 ≥2px 入队（Move 识别要轨迹）；
+/// - 按压中静止每 20ms 心跳入队（按下稳定确认的
+///   第二采样、长按计时都要它）；
+/// - 抬起后补空读：无点后 10ms、20ms 各入队一次，
+///   凑齐抬起确认的 3 次空读 + 20ms 跨度；
+/// - 长时间无点每 100ms 心跳（主循环 tick/长按判定
+///   不靠它，但队列不空转、时间戳不断流）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleGate {
+    last_pushed: Option<(u16, u16)>,
+    last_push_ms: u64,
+    /// 抬起后已补的空读次数（0..=2）。
+    release_empties: u8,
+    started: bool,
+}
+
+impl Default for SampleGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SampleGate {
+    pub fn new() -> Self {
+        Self {
+            last_pushed: None,
+            last_push_ms: 0,
+            release_empties: 2,
+            started: false,
+        }
+    }
+
+    /// 该采样是否入队。入队时更新门控状态。
+    pub fn should_push(&mut self, now_ms: u64, sample: Option<(u16, u16)>) -> bool {
+        let push = if !self.started {
+            true
+        } else {
+            match (self.last_pushed, sample) {
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some((lx, ly)), Some((x, y))) => {
+                    x.abs_diff(lx) >= 2
+                        || y.abs_diff(ly) >= 2
+                        || now_ms.saturating_sub(self.last_push_ms) >= 20
+                }
+                (None, None) => {
+                    (self.release_empties < 2 && now_ms.saturating_sub(self.last_push_ms) >= 10)
+                        || now_ms.saturating_sub(self.last_push_ms) >= 100
+                }
+            }
+        };
+        if push {
+            if self.last_pushed.is_some() && sample.is_none() {
+                self.release_empties = 0;
+            } else if sample.is_none() && self.release_empties < 2 {
+                self.release_empties += 1;
+            }
+            self.last_pushed = sample;
+            self.last_push_ms = now_ms;
+            self.started = true;
+        }
+        push
     }
 }
 
@@ -491,24 +565,24 @@ mod tests {
         // 整段抑制；冷却后真点按正常分发。
         let mut f = TapFilter::new();
         let mut events = 0;
-        // t=0..45 按下，50 起空读，抬起确认约 t=80，
-        // 冷却到 230。t=130 的按压在冷却内。
+        // t=0..45 按下，50 起空读，抬起确认约 t=70，
+        // 冷却到约 120。t=90 的按压在冷却内。
         for t in (0..=45).step_by(5) {
             events += matches!(f.feed(t, P), Some(TouchEvent::Down { .. })) as u32;
         }
-        for t in (50..=125).step_by(5) {
+        for t in (50..=85).step_by(5) {
             events += matches!(f.feed(t, N), Some(TouchEvent::Down { .. })) as u32;
         }
-        for t in (130..=175).step_by(5) {
+        for t in (90..=135).step_by(5) {
             events += matches!(f.feed(t, P), Some(TouchEvent::Down { .. })) as u32;
         }
-        for t in (180..=300).step_by(5) {
+        for t in (140..=200).step_by(5) {
             events += matches!(f.feed(t, N), Some(TouchEvent::Down { .. })) as u32;
         }
         assert_eq!(events, 1);
         // 冷却已过（且抑制段已抬起确认）：新点按分发。
-        assert!(f.feed(305, P).is_none());
-        assert!(matches!(f.feed(310, P), Some(TouchEvent::Down { .. })));
+        assert!(f.feed(205, P).is_none());
+        assert!(matches!(f.feed(210, P), Some(TouchEvent::Down { .. })));
     }
 
     #[test]
@@ -620,7 +694,7 @@ mod tests {
     fn suppressed_press_emits_no_events() {
         // 冷却内按压：Down/Move/Up 全不发。
         let mut seq = vec![P; 10];
-        seq.extend([N; 16]); // 抬起确认+进冷却
+        seq.extend([N; 8]); // 抬起确认+进冷却（50ms）
         seq.extend([Some((100, 200)), Some((130, 200)), Some((160, 200))]);
         seq.extend([N; 20]);
         let ev = run_events(&seq);
@@ -705,5 +779,57 @@ mod tests {
             .filter(|e| matches!(e, TouchEvent::Move { .. }))
             .count();
         assert!(moves >= 3, "{ev:?}");
+    }
+    #[test]
+    fn fast_double_tap_both_dispatch() {
+        // 快速连点：按下 40ms、离开 90ms、再按下。
+        // 旧 150ms 冷却下第二次整段被抑制（不灵敏）。
+        let mut seq = vec![P; 8];
+        seq.extend([N; 18]);
+        seq.extend([P; 8]);
+        seq.extend([N; 20]);
+        assert_eq!(run(&seq).len(), 2);
+    }
+
+    #[test]
+    fn sample_gate_pushes_transitions_not_idle_stream() {
+        let mut g = SampleGate::new();
+        // 空闲：首采样入队，其后 100ms 心跳才入队。
+        assert!(g.should_push(0, N));
+        assert!(!g.should_push(4, N));
+        assert!(!g.should_push(50, N));
+        assert!(g.should_push(100, N));
+        // 按下变化必入队；静止 20ms 心跳；移动入队。
+        assert!(g.should_push(104, P));
+        assert!(!g.should_push(108, P));
+        assert!(g.should_push(124, P));
+        assert!(g.should_push(128, Some((110, 200))));
+        // 抬起入队 + 10/20ms 补两次空读凑抬起确认。
+        assert!(g.should_push(132, N));
+        assert!(!g.should_push(136, N));
+        assert!(g.should_push(142, N));
+        assert!(g.should_push(152, N));
+        assert!(!g.should_push(156, N));
+    }
+
+    #[test]
+    fn sample_gate_short_tap_survives() {
+        // 渲染阻塞期间的短点按（40ms）：采样门控产出的
+        // 序列喂 TapFilter 仍出一次 Down+Up，不丢失。
+        let mut g = SampleGate::new();
+        let mut f = TapFilter::new();
+        let mut downs = 0;
+        let mut ups = 0;
+        for t in (0..=200).step_by(4) {
+            let sample = if (40..80).contains(&t) { P } else { N };
+            if g.should_push(t, sample) {
+                match f.feed(t, sample) {
+                    Some(TouchEvent::Down { .. }) => downs += 1,
+                    Some(TouchEvent::Up { .. }) => ups += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((downs, ups), (1, 1));
     }
 }

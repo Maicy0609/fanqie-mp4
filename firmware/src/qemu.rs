@@ -97,6 +97,18 @@ impl QemuTouch {
         self.injected
     }
 
+    pub fn has_pending(&self) -> bool {
+        false
+    }
+
+    pub fn next_sample(&mut self, now_ms: u64) -> (u64, Option<TouchPoint>) {
+        (now_ms, self.poll().ok().flatten())
+    }
+
+    pub fn latest_point(&mut self) -> Option<TouchPoint> {
+        self.poll().ok().flatten()
+    }
+
     pub fn poll(&mut self) -> Result<Option<TouchPoint>> {
         match self.rx.try_recv() {
             Ok(point) => {

@@ -33,7 +33,10 @@
 //! trans_queue_depth 字段（那是 SPI panel IO 的字段）。
 
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::gpio::{InterruptType, PinDriver, Pull};
 use esp_idf_svc::sys;
@@ -349,4 +352,133 @@ unsafe fn read_reg(dev: sys::i2c_master_dev_handle_t, reg: u16, buf: &mut [u8]) 
         buf.len(),
         100,
     ))
+}
+
+// SAFETY: Touch 持有 I2C/面板 IO 原始句柄与 INT PinDriver。
+// 采样线程独占所有权（主循环只经 TouchSampler 的队列/
+// 原子量通信），句柄从不在两线程并发使用；ISR 回调只做
+// 原子计数。生命周期 'd 绑 peripherals 引脚，固件主循环
+// 永不返回、peripherals 永不 drop，spawn 时延长为
+// 'static 不会悬垂。
+unsafe impl Send for Touch<'_> {}
+
+/// 采样周期：4ms（触摸芯片报告率量级）。旧路径主循环
+/// 约 20ms 一采样且渲染/flush 阻塞 100ms+ 期间零采样，
+/// 短点按整段丢失、按下稳定确认还要再等一圈——真机
+/// 「触摸不灵敏」主因。独立线程采样后主循环只消费
+/// 队列，阻塞期间样本带时间戳排队不丢。
+const SAMPLE_PERIOD_MS: u64 = 4;
+/// 队列上限：门控后静止几乎不入队，256 条足够覆盖
+/// 秒级阻塞（滑动轨迹）；满了丢最旧（保最新状态）。
+const SAMPLE_QUEUE_CAP: usize = 256;
+
+/// 独立采样线程的消费端，接口与旧 Touch 同形
+/// （int_edge_pending/int_edge_count），poll 换成带
+/// 采样时间戳的 next_sample：去抖/手势判定用采样
+/// 时刻而非主循环消费时刻，阻塞后批量消费不压缩
+/// 时间轴（冷却/抬起确认口径不变）。
+type SampleQueue = Arc<Mutex<VecDeque<(u64, Option<TouchPoint>)>>>;
+
+pub struct TouchSampler {
+    queue: SampleQueue,
+    /// 最新点打包：bit31 有效，x<<16|y。阻塞联网期间
+    /// 取消键判定读它，不与采样线程抢 I2C。
+    latest: Arc<AtomicU32>,
+    edge_pending: Arc<AtomicBool>,
+    edge_count: Arc<AtomicU32>,
+}
+
+impl TouchSampler {
+    pub fn spawn(mut touch: Touch<'static>, start: Instant) -> Self {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let latest = Arc::new(AtomicU32::new(0));
+        let edge_pending = Arc::new(AtomicBool::new(false));
+        let edge_count = Arc::new(AtomicU32::new(0));
+        let (q, l, e, c) = (
+            queue.clone(),
+            latest.clone(),
+            edge_pending.clone(),
+            edge_count.clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("touch-sample".into())
+            .stack_size(8192)
+            .spawn(move || {
+                let mut gate = reader_core::SampleGate::new();
+                let mut last_warn: Option<Instant> = None;
+                loop {
+                    if touch.int_edge_pending() {
+                        e.store(true, Ordering::Relaxed);
+                    }
+                    c.store(touch.int_edge_count(), Ordering::Relaxed);
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    let sample = match touch.poll() {
+                        Ok(point) => point,
+                        Err(err) => {
+                            if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                log::warn!("touch poll failed: {err:?} (rate-limited)");
+                                last_warn = Some(Instant::now());
+                            }
+                            None
+                        }
+                    };
+                    l.store(
+                        sample.map_or(0, |p| 0x8000_0000 | ((p.x as u32) << 16) | p.y as u32),
+                        Ordering::Relaxed,
+                    );
+                    if gate.should_push(now_ms, sample.map(|p| (p.x, p.y))) {
+                        if let Ok(mut queue) = q.lock() {
+                            if queue.len() >= SAMPLE_QUEUE_CAP {
+                                queue.pop_front();
+                            }
+                            queue.push_back((now_ms, sample));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(SAMPLE_PERIOD_MS));
+                }
+            });
+        if let Err(err) = spawned {
+            log::error!("touch sampler thread spawn failed: {err:?}");
+        }
+        Self {
+            queue,
+            latest,
+            edge_pending,
+            edge_count,
+        }
+    }
+
+    pub fn int_edge_pending(&mut self) -> bool {
+        self.edge_pending.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn int_edge_count(&self) -> u32 {
+        self.edge_count.load(Ordering::Relaxed)
+    }
+
+    /// 队列里是否有待消费采样（主循环据此跳过节拍
+    /// 睡眠、快速排空阻塞期间积压）。
+    pub fn has_pending(&self) -> bool {
+        self.queue.lock().is_ok_and(|q| !q.is_empty())
+    }
+
+    /// 取下一个采样（采样时刻 ms + 点）。队列空时返回
+    /// 当前时刻的空读，主循环 tick/长按判定照常推进。
+    pub fn next_sample(&mut self, now_ms: u64) -> (u64, Option<TouchPoint>) {
+        self.queue
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or((now_ms, None))
+    }
+
+    /// 最新触摸点（阻塞流程取消键判定用）。
+    pub fn latest_point(&self) -> Option<TouchPoint> {
+        let packed = self.latest.load(Ordering::Relaxed);
+        (packed & 0x8000_0000 != 0).then_some(TouchPoint {
+            x: (packed >> 16) as u16 & 0x7FFF,
+            y: packed as u16,
+            strength: 0,
+        })
+    }
 }

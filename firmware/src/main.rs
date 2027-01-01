@@ -348,7 +348,7 @@ fn reader_main() {
         log::info!("amp: GPIO{} high (disabled)", board::AMP_ENABLE);
     }
     #[cfg(all(not(feature = "qemu"), not(feature = "board-jc4832")))]
-    let mut touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio3)) {
+    let touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio3)) {
         Ok(t) => Some(t),
         Err(e) => {
             log::error!("touch init failed: {e:?} (BOOT button only)");
@@ -356,13 +356,24 @@ fn reader_main() {
         }
     };
     #[cfg(all(not(feature = "qemu"), feature = "board-jc4832"))]
-    let mut touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio47)) {
+    let touch = match touch::Touch::new(AnyInputPin::from(peripherals.pins.gpio47)) {
         Ok(t) => Some(t),
         Err(e) => {
             log::error!("touch init failed: {e:?} (BOOT button only)");
             None
         }
     };
+
+    // 独立采样线程：4ms 轮询入队，主循环渲染/flush
+    // 阻塞期间样本不丢（旧主循环亲自 poll，阻塞期短
+    // 点按整段消失）。QEMU 注入替身同形接口不走线程。
+    #[cfg(not(feature = "qemu"))]
+    let mut touch = touch.map(|t| {
+        // SAFETY: peripherals 引脚与主循环同寿命、永不
+        // drop，延长 Touch 生命周期给采样线程不悬垂。
+        let t: touch::Touch<'static> = unsafe { std::mem::transmute(t) };
+        touch::TouchSampler::spawn(t, start)
+    });
 
     log::info!(
         "ready: screen={screen:?} reading={} backlight={}%",
@@ -492,9 +503,12 @@ fn reader_main() {
         // 设置/Wi-Fi/同步/键盘屏按 ui 模块命中分发。
         if let Some(t) = touch.as_mut() {
             let edge = t.int_edge_pending();
-            match t.poll() {
-                Ok(sample) => {
+            {
+                {
                     let now_ms = start.elapsed().as_millis() as u64;
+                    // 采样时刻（非消费时刻）喂去抖：渲染阻塞
+                    // 后批量消费不压缩时间轴。
+                    let (sample_ms, sample) = t.next_sample(now_ms);
                     // 指针层去抖事件 -> 语义手势翻译：
                     // Down 高亮（阅读屏 Down 即 Tap 保翻页速度），
                     // Move 滑出取消/滑动，长按 tick 判定，
@@ -521,7 +535,7 @@ fn reader_main() {
                         }
                     };
                     #[cfg(not(feature = "qemu"))]
-                    let event = tap_filter.feed(now_ms, sample.map(|p| (p.x, p.y)));
+                    let event = tap_filter.feed(sample_ms, sample.map(|p| (p.x, p.y)));
                     // 统一口径：Down 只反馈，Tap 在 Up 确认
                     // （阅读屏旧 Down 即翻页会吞滑动，已改）；
                     // Swipe 达阈值即触发；长按 tick 判定。
@@ -532,7 +546,7 @@ fn reader_main() {
                             }
                             gesture_rec.feed(ev)
                         }
-                        None => gesture_rec.tick(now_ms),
+                        None => gesture_rec.tick(sample_ms),
                     };
                     match gesture {
                         Some(reader_core::Gesture::Down(point)) => {
@@ -735,7 +749,7 @@ fn reader_main() {
                                                     let _ = bl.off();
                                                 }
                                             },
-                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                            &mut || matches!(t.latest_point(), Some(p) if ui::cancel_button_rect().contains(p.x, p.y)),
                                         );
                                     }
                                     Screen::Directory => {
@@ -760,7 +774,7 @@ fn reader_main() {
                                             &mut ui_state,
                                             &mut reading,
                                             &mut nav,
-                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                            &mut || matches!(t.latest_point(), Some(p) if ui::cancel_button_rect().contains(p.x, p.y)),
                                         );
                                     }
                                     Screen::Shelf => {
@@ -809,7 +823,7 @@ fn reader_main() {
                                             wifi_service.as_mut(),
                                             &mut sync_service,
                                             &mut ui_state,
-                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                            &mut || matches!(t.latest_point(), Some(p) if ui::cancel_button_rect().contains(p.x, p.y)),
                                         );
                                     }
                                     Screen::Settings => {
@@ -905,7 +919,7 @@ fn reader_main() {
                                                                 }
                                                             }
                                                         };
-                                                    let mut cancelled = || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y));
+                                                    let mut cancelled = || matches!(t.latest_point(), Some(p) if ui::cancel_button_rect().contains(p.x, p.y));
                                                     upload::run_upload(
                                                         &mut sync_service,
                                                         &mut progress,
@@ -1133,20 +1147,6 @@ fn reader_main() {
                         }
                     }
                 }
-                Err(e) => {
-                    // 限频：轮询每圈都跑，故障时别刷爆串口。
-                    static mut LAST_WARN: Option<Instant> = None;
-                    let now = Instant::now();
-                    let due = unsafe {
-                        LAST_WARN
-                            .map(|t| now.duration_since(t) >= Duration::from_secs(5))
-                            .unwrap_or(true)
-                    };
-                    if due {
-                        unsafe { LAST_WARN = Some(now) };
-                        log::warn!("touch poll failed: {e:?} (rate-limited)");
-                    }
-                }
             }
         }
 
@@ -1370,10 +1370,14 @@ fn reader_main() {
         // 无边沿时节拍不变，轮询兜底照常。
         let busy_us = loop_start.elapsed().as_micros() as u64;
         let sleep_start = Instant::now();
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(2));
-            if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
-                break;
+        // 采样队列有积压（渲染阻塞期间入队）时不睡，
+        // 快速排空；否则 2ms 切片等 INT 边沿早醒。
+        if !touch.as_ref().is_some_and(|t| t.has_pending()) {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(2));
+                if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
+                    break;
+                }
             }
         }
         // FPS/CPU overlay：500ms 采样只推右下角小窗口；
