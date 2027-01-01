@@ -51,6 +51,9 @@
 //! - [`screen_guard`] — 防烧屏熄屏保护状态机（无操作渐暗→
 //!   熄屏、唤醒吞点按、下载/同步中不熄屏；档位在
 //!   [`settings::ScreenTimeout`]，默认 5 分钟）。
+//! - [`touch_filter`] — 点按去抖状态机（按下稳定确认、
+//!   一次按压只分发一次、抬起连续空读确认、抬起后
+//!   冷却、坐标跳变过滤；治抬起抖动重报连击）。
 //! - [`reading`] — local-chapter reading session: title/body
 //!   split, pagination, page turns crossing chapter boundaries
 //!   (the caller loads chapter text; this crate does no I/O),
@@ -101,6 +104,7 @@ pub mod shape;
 pub mod shelf;
 pub mod state;
 pub mod theme;
+pub mod touch_filter;
 pub mod wifi;
 
 pub use battery::{BatteryEstimate, PowerState};
@@ -145,6 +149,7 @@ pub use shelf::{
 };
 pub use state::{Action, Event, ReadingState, State, StateConfig};
 pub use theme::Theme;
+pub use touch_filter::{TapFilter, TouchEvent};
 pub use wifi::{
     server_address_keyboard, validate_password, validate_server_address, wifi_back_button_rect,
     wifi_row_at, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,
