@@ -1,13 +1,19 @@
 //! Wi-Fi 执行层：把 reader-core 的 [`WifiFlow`] 状态机接到
 //! esp-idf-svc 0.54.2 的 `EspWifi` 上（扫描/连接/NVS 凭据）。
 //!
-//! **真机状态**：2027-01-01 Maicy 实测扫不到网络。本轮修复
-//! 首要嫌疑——`esp_wifi_start` 异步未等 StaStarted 就立刻
-//! 扫描（驱动以 NOT_STARTED 拒绝、旧代码还把失败冒充成
-//! 「扫描超时」）；同时设国家码 CN（12/13 信道）、扫描期
-//! 关 modem 省电、显式主动扫描参数、ScanDone 事件与每条
-//! AP 打诊断日志、失败真原因上屏。修复后真机是否扫到
-//! 待复测，不要把「编译通过」当成「Wi-Fi 能用」。
+//! **真机状态**：2027-01-01 Maicy 实测扫不到网络；等
+//! StaStarted+国家码 CN+关省电+显式扫描参数修复后，
+//! 真机报「错误-1」（ESP_FAIL 通用码，启动链任一步都
+//! 可能回它）。本轮：每步带步骤名进日志与屏上提示
+//! （subscribe/init/get_config/set_config/start/wait_sta/
+//! set_country/set_ps/start_scan/get_result）；
+//! get_configuration 失败不再静默吞（mode 停 NULL 会让
+//! start/scan 回 ESP_FAIL），非 Client 强制 set STA；
+//! set_country/set_ps 移到 STA 启动之后（旧顺序在
+//! esp_wifi_start 前调 set_ps 语义未定）；scan_start 回
+//! ESP_FAIL（IDF 文档即 station 未启动）隔 200ms 重试
+//! 一次；日志带内部 SRAM 空闲量排除堆不够。真机是否
+//! 扫到待复测，不要把「编译通过」当成「Wi-Fi 能用」。
 //!
 //! ## 分工
 //!
@@ -92,6 +98,39 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// （如扫描结果→RadioOff），超限说明状态机与硬件事件打架，
 /// 截断并打 error，不要在主循环里无限转。
 const MAX_ACTION_ROUNDS: usize = 8;
+
+/// 带步骤名的射频错误。2027-01-01 真机扫描报「错误-1」
+/// （ESP_FAIL 通用码）：启动链上 subscribe/init/get_config/
+/// set_config/start/wait_sta/start_scan 任一步都可能回 -1，
+/// 只报码分不清哪步。步骤名同时进日志与屏上提示，
+/// 下次真机失败一眼定位，不用再猜。
+struct StepError {
+    step: &'static str,
+    code: i32,
+}
+
+impl StepError {
+    fn new(step: &'static str, e: sys::EspError) -> Self {
+        Self {
+            step,
+            code: e.code(),
+        }
+    }
+
+    fn code(step: &'static str, code: i32) -> Self {
+        Self { step, code }
+    }
+}
+
+type StepResult<T> = core::result::Result<T, StepError>;
+
+/// 内部 SRAM 空闲字节（诊断日志用）：Wi-Fi 驱动的缓冲
+/// 必须在内部 RAM，ESP_FAIL 也可能是内部堆不够的
+/// 伪装，日志带上它才能排除。
+fn free_internal_heap() -> usize {
+    // SAFETY: heap_caps_get_free_size 只读查询，无副作用。
+    unsafe { sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_8BIT) }
+}
 
 /// Wi-Fi 服务：状态机 + 射频执行 + 凭据/服务器地址 NVS。
 /// main 持有它，每轮主循环喂 `tick(delta_ms)`，触摸事件经
@@ -451,7 +490,10 @@ impl WifiService {
     }
 
     fn action_start_scan(&mut self, timeout_ms: u32) -> Vec<WifiAction> {
-        log::info!("wifi: manual scan start (cap {timeout_ms}ms)");
+        log::info!(
+            "wifi: manual scan start (cap {timeout_ms}ms) free_internal={}",
+            free_internal_heap()
+        );
         let result = self.ensure_radio_started().and_then(|radio| {
             *radio.scan_done_info.lock().unwrap() = None;
             // 显式主动扫描参数，不吃 ScanConfig::default 的
@@ -470,19 +512,52 @@ impl WifiService {
                 ..ScanConfig::default()
             };
             log::info!(
-                "wifi: start_scan active 100-300ms/ch all-channels show_hidden sta_started={:?}",
-                radio.wifi.is_started()
+                "wifi: step=start_scan active 100-300ms/ch all-channels show_hidden \
+                 sta_enabled={:?} sta_started={:?} free_internal={}",
+                radio.wifi.driver().is_sta_enabled(),
+                radio.wifi.driver().is_sta_started(),
+                free_internal_heap()
             );
-            radio.wifi.start_scan(&config, false).map(|()| {
-                radio.scanning = true;
-            })
+            match radio.wifi.start_scan(&config, false) {
+                Ok(()) => {
+                    radio.scanning = true;
+                    Ok(())
+                }
+                Err(e) if e.code() == sys::ESP_FAIL => {
+                    // IDF 文档：esp_wifi_scan_start 回 ESP_FAIL
+                    // 即「station mode has not been started yet」。
+                    // StaStarted 事件已到但驱动内部 STA 状态
+                    // 可能还没落稳，隔 200ms 重试一次；
+                    // 还失败就带步骤名上屏，不再无名 -1。
+                    log::warn!(
+                        "wifi: step=start_scan ESP_FAIL (sta not started?), \
+                         retry in 200ms sta_started={:?}",
+                        radio.wifi.driver().is_sta_started()
+                    );
+                    crate::util::freertos_delay_ms(200);
+                    radio
+                        .wifi
+                        .start_scan(&config, false)
+                        .map(|()| {
+                            radio.scanning = true;
+                        })
+                        .map_err(|e| StepError::new("start_scan", e))
+                }
+                Err(e) => Err(StepError::new("start_scan", e)),
+            }
         });
         if let Err(e) = result {
-            // 真原因上屏 + 日志，不再冒充扫描超时。
-            log::error!("wifi: start scan failed: {e:?} code={}", e.code());
+            // 步骤名 + 错误码上屏 + 日志，不再冒充扫描超时，
+            // 也不再是无名「错误-1」。
+            log::error!(
+                "wifi: scan failed step={} code={} free_internal={}",
+                e.step,
+                e.code,
+                free_internal_heap()
+            );
             return self
                 .flow
-                .on_scan_error(format!("扫描启动失败（错误{}），请重试", e.code()));
+                .on_scan_error(format!("扫描失败：{} 错误{}，请重试", e.step, e.code));
         }
         Vec::new()
     }
@@ -534,16 +609,22 @@ impl WifiService {
             *radio.disconnect_reason.lock().unwrap() = None;
             radio
                 .wifi
-                .set_configuration(&Configuration::Client(config))?;
-            radio.wifi.connect()?;
+                .set_configuration(&Configuration::Client(config))
+                .map_err(|e| StepError::new("set_config", e))?;
+            radio
+                .wifi
+                .connect()
+                .map_err(|e| StepError::new("connect", e))?;
             radio.connecting = true;
             radio.connect_deadline = Some(Instant::now() + CONNECT_TIMEOUT);
             Ok(())
         });
         if let Err(e) = result {
             log::error!(
-                "wifi: connect to {} failed to start: {e:?}",
-                credentials.ssid
+                "wifi: connect to {} failed step={} code={}",
+                credentials.ssid,
+                e.step,
+                e.code
             );
             return self.flow.on_connect_result(Err(WifiFailReason::Other));
         }
@@ -564,18 +645,18 @@ impl WifiService {
     }
 
     /// 确保射频已初始化并 start。首次调用建 EspWifi（懒初始化，
-    /// 见模块头）；之后 stop 过的重新 start。
-    fn ensure_radio_started(&mut self) -> Result<&mut Radio> {
+    /// 见模块头）；之后 stop 过的重新 start。每步失败带步骤名
+    /// 返回（见 StepError），成功也逐行打 step 日志，
+    /// 真机串口日志能逐段对表。
+    fn ensure_radio_started(&mut self) -> StepResult<&mut Radio> {
         if self.radio.is_none() {
             if self.radio_init_failed {
-                return Err(sys::EspError::from_infallible::<
-                    { sys::ESP_ERR_INVALID_STATE },
-                >());
+                return Err(StepError::code("init", sys::ESP_ERR_INVALID_STATE));
             }
             let modem = self
                 .modem
                 .take()
-                .ok_or_else(sys::EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>)?;
+                .ok_or_else(|| StepError::code("init", sys::ESP_ERR_INVALID_STATE))?;
             let disconnect_reason = Arc::new(Mutex::new(None));
             let reason_sink = disconnect_reason.clone();
             let scan_done_info = Arc::new(Mutex::new(None));
@@ -583,25 +664,30 @@ impl WifiService {
             // 先订阅再建 EspWifi：驱动自己的状态订阅与我们的
             // reason 订阅互不影响，顺序不敏感，但先订阅不会漏
             // 掉 init 期间的事件。
-            let subscription =
-                self.sysloop
-                    .subscribe::<WifiEvent, _>(move |event| match event {
-                        WifiEvent::StaDisconnected(disconnected) => {
-                            *reason_sink.lock().unwrap() = Some(disconnected.reason());
-                        }
-                        WifiEvent::ScanDone(done) => {
-                            log::info!(
-                                "wifi: ScanDone event success={} number={} id={}",
-                                done.is_successful(),
-                                done.len(),
-                                done.id()
-                            );
-                            *scan_sink.lock().unwrap() = Some((done.is_successful(), done.len()));
-                        }
-                        WifiEvent::StaStarted => log::info!("wifi: StaStarted event"),
-                        WifiEvent::StaStopped => log::info!("wifi: StaStopped event"),
-                        _ => {}
-                    })?;
+            let subscription = self
+                .sysloop
+                .subscribe::<WifiEvent, _>(move |event| match event {
+                    WifiEvent::StaDisconnected(disconnected) => {
+                        *reason_sink.lock().unwrap() = Some(disconnected.reason());
+                    }
+                    WifiEvent::ScanDone(done) => {
+                        log::info!(
+                            "wifi: ScanDone event success={} number={} id={}",
+                            done.is_successful(),
+                            done.len(),
+                            done.id()
+                        );
+                        *scan_sink.lock().unwrap() = Some((done.is_successful(), done.len()));
+                    }
+                    WifiEvent::StaStarted => log::info!("wifi: StaStarted event"),
+                    WifiEvent::StaStopped => log::info!("wifi: StaStopped event"),
+                    _ => {}
+                })
+                .map_err(|e| StepError::new("subscribe", e))?;
+            log::info!(
+                "wifi: step=subscribe ok free_internal={}",
+                free_internal_heap()
+            );
             // nvs: None → IDF nvs_enable=0，驱动不另存凭据（模块头）。
             let wifi = match EspWifi::new(modem, self.sysloop.clone(), None) {
                 Ok(wifi) => wifi,
@@ -609,10 +695,13 @@ impl WifiService {
                     // modem 已被消费，无法重试；记住失败，
                     // 后续扫描/连接直接报错走状态机失败路径。
                     self.radio_init_failed = true;
-                    return Err(e);
+                    return Err(StepError::new("init", e));
                 }
             };
-            log::info!("wifi: EspWifi initialized (lazy, first use)");
+            log::info!(
+                "wifi: step=init ok (EspWifi lazy, first use) free_internal={}",
+                free_internal_heap()
+            );
             self.radio = Some(Radio {
                 wifi,
                 started: false,
@@ -629,54 +718,84 @@ impl WifiService {
             // 扫描/连接前必须先有 STA 配置，esp_wifi_start 才能
             // 起 STA 接口；空配置（SSID 空）只起接口不连任何
             // 网络，扫描照常。连接路径随后会 set 真配置。
-            // TODO(上板验证): 空 SSID 配置 start 后扫描是否正常，
-            // 若驱动拒绝，改成先 set 已保存凭据或占位 SSID。
-            if matches!(radio.wifi.get_configuration(), Ok(Configuration::None)) {
-                radio
-                    .wifi
-                    .set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+            // 旧代码只在 Configuration::None 时 set，且
+            // get_configuration 失败被 matches! 静默吞掉：
+            // 若那步失败、mode 停在 NULL，start/scan 就会回
+            // ESP_FAIL（-1）且无从定位。现：读失败带步骤名
+            // 报错；非 Client（None/AP/Mixed）一律强制 set
+            // Client 默认配置，保证 mode=STA。日志只打变体
+            // 名，不打 Configuration 本体（可能含密码）。
+            match radio.wifi.get_configuration() {
+                Ok(Configuration::Client(_)) => {
+                    log::info!("wifi: step=get_config ok mode=STA");
+                }
+                Ok(other) => {
+                    let kind = match other {
+                        Configuration::None => "None",
+                        Configuration::AccessPoint(_) => "AP",
+                        Configuration::Mixed(..) => "Mixed",
+                        Configuration::Client(_) => unreachable!(),
+                    };
+                    log::info!("wifi: step=get_config ok mode={kind}, forcing STA");
+                    radio
+                        .wifi
+                        .set_configuration(&Configuration::Client(ClientConfiguration::default()))
+                        .map_err(|e| StepError::new("set_config", e))?;
+                    log::info!("wifi: step=set_config ok (STA default)");
+                }
+                Err(e) => return Err(StepError::new("get_config", e)),
             }
-            // 国家码 CN：默认世界安全域只扫 1~11 信道，
-            // 国内路由器自动信道可能落在 12/13，不设会
-            // 扫不到自家 AP。失败只记日志不拦扫描。
-            let country = c"CN";
-            let ret = unsafe { sys::esp_wifi_set_country_code(country.as_ptr(), false) };
-            if ret != sys::ESP_OK {
-                log::warn!("wifi: set_country_code CN failed: {ret}");
-            }
-            // 扫描/连接期间关 modem 省电：MIN_MODEM 下射频
-            // 周期休眠，弱信号扫描容易漏 AP；射频只在
-            // 扫描/连接/已连接时开，功耗代价可控。
-            let ret = unsafe { sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE) };
-            if ret != sys::ESP_OK {
-                log::warn!("wifi: set_ps NONE failed: {ret}");
-            }
-            radio.wifi.start()?;
+            radio.wifi.start().map_err(|e| StepError::new("start", e))?;
+            log::info!("wifi: step=start ok free_internal={}", free_internal_heap());
             // esp_wifi_start 是异步的：STA 接口真正起来以
             // StaStarted 事件为准（BlockingWifi::start 同样
             // 等 is_started）。不等就立刻 scan/connect，
-            // 驱动会以 NOT_STARTED 拒绝——真机「扫不到」
-            // 的首要嫌疑。等到就绪再返回，上限 3 秒。
+            // 驱动会拒绝（scan_start 回 ESP_FAIL 即
+            // 「station not started」，IDF 文档）。直接等
+            // is_sta_started（不经 is_started 的 AP 分支），
+            // 上限 3 秒；睡眠用 vTaskDelay 阻塞式，
+            // 不用 std sleep 忙等（task_wdt 教训）。
             let wait_start = Instant::now();
             loop {
-                match radio.wifi.is_started() {
+                match radio.wifi.driver().is_sta_started() {
                     Ok(true) => break,
                     Ok(false) => {
                         if wait_start.elapsed() > Duration::from_secs(3) {
-                            log::error!("wifi: STA not started after 3s (start race/timeout)");
-                            return Err(
-                                sys::EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>(),
+                            log::error!(
+                                "wifi: step=wait_sta timeout after 3s sta_enabled={:?}",
+                                radio.wifi.driver().is_sta_enabled()
                             );
+                            return Err(StepError::code("wait_sta", sys::ESP_ERR_TIMEOUT));
                         }
-                        std::thread::sleep(Duration::from_millis(10));
+                        crate::util::freertos_delay_ms(10);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(StepError::new("wait_sta", e)),
                 }
             }
             log::info!(
-                "wifi: STA started in {}ms",
+                "wifi: step=wait_sta ok STA started in {}ms",
                 wait_start.elapsed().as_millis()
             );
+            // 国家码 CN + 关 modem 省电都移到 STA 启动之后：
+            // 旧顺序在 esp_wifi_start 之前调 set_ps（驱动未
+            // 启动时该调用语义未定，是 -1 嫌疑之一），
+            // set_country_code 同理。两步失败只记日志不拦
+            // 扫描（国家码失败只是少扫 12/13 信道，省电
+            // 失败只是弱信号可能漏 AP），但 ret 码必须
+            // 进日志，下次对表不用猜。
+            let country = c"CN";
+            let ret = unsafe { sys::esp_wifi_set_country_code(country.as_ptr(), false) };
+            if ret != sys::ESP_OK {
+                log::warn!("wifi: step=set_country CN failed code={ret} (continuing)");
+            } else {
+                log::info!("wifi: step=set_country ok CN");
+            }
+            let ret = unsafe { sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE) };
+            if ret != sys::ESP_OK {
+                log::warn!("wifi: step=set_ps NONE failed code={ret} (continuing)");
+            } else {
+                log::info!("wifi: step=set_ps ok NONE");
+            }
             radio.started = true;
         }
         Ok(radio)
@@ -727,7 +846,7 @@ impl WifiService {
                                     e.code()
                                 );
                                 PollOutcome::ScanError(format!(
-                                    "扫描取结果失败（错误{}），请重试",
+                                    "扫描失败：get_result 错误{}，请重试",
                                     e.code()
                                 ))
                             }
