@@ -1447,18 +1447,28 @@ impl Display {
                 reader_core::theme::radius::TILE,
                 self.theme.border565(),
             );
-            let (icon_bg, glyph, glyph_color) = match app.icon {
-                reader_core::IconId::Book => {
-                    (self.theme.accent565(), "书", self.theme.on_accent565())
-                }
-                reader_core::IconId::Tiles2048 => {
-                    (self.theme.highlight565(), "2", self.theme.accent565())
-                }
-                reader_core::IconId::Gamepad => {
-                    (self.theme.nav_bg565(), "游", self.theme.muted565())
-                }
-                reader_core::IconId::Toolbox => {
-                    (self.theme.nav_bg565(), "具", self.theme.muted565())
+            let (icon_bg, glyph, glyph_color) = if app.placeholder {
+                // 占位磁贴置灰：一眼看出还不能用。
+                let glyph = match app.icon {
+                    reader_core::IconId::Tiles2048 => "2",
+                    reader_core::IconId::Gamepad => "游",
+                    _ => "具",
+                };
+                (self.theme.nav_bg565(), glyph, self.theme.muted565())
+            } else {
+                match app.icon {
+                    reader_core::IconId::Book => {
+                        (self.theme.accent565(), "书", self.theme.on_accent565())
+                    }
+                    reader_core::IconId::Tiles2048 => {
+                        (self.theme.highlight565(), "2", self.theme.accent565())
+                    }
+                    reader_core::IconId::Gamepad => {
+                        (self.theme.nav_bg565(), "游", self.theme.muted565())
+                    }
+                    reader_core::IconId::Toolbox => {
+                        (self.theme.nav_bg565(), "具", self.theme.muted565())
+                    }
                 }
             };
             let icon = 56u16;
@@ -1488,10 +1498,14 @@ impl Display {
                 i32::from(rect.x) + (i32::from(rect.w) - name_w) / 2,
                 i32::from(rect.y) + 106,
                 20,
-                self.theme.ink565(),
+                if app.placeholder {
+                    self.theme.muted565()
+                } else {
+                    self.theme.ink565()
+                },
             );
             let (sub, sub_color) = if app.placeholder {
-                (crate::ui::PLACEHOLDER_TEXT, self.theme.accent565())
+                (crate::ui::PLACEHOLDER_TEXT, self.theme.muted565())
             } else {
                 ("书架 · 阅读", self.theme.muted565())
             };
@@ -1506,6 +1520,72 @@ impl Display {
             );
         }
         self.draw_button(crate::ui::home_power_rect(), "电源 · 休眠 / 关机", false);
+    }
+
+    /// 阅读菜单 overlay：中区唤出，进度口径明示在顶部。
+    pub fn render_reading_menu(&mut self, progress: &str, font_label: &str) {
+        self.redraw_gate.invalidate();
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("阅读菜单");
+        self.draw_centered(progress, 84, 15, self.theme.muted565());
+        let labels = [
+            "返回书架".to_string(),
+            "目录".to_string(),
+            format!("字号：{font_label}（点按切换）"),
+            "设置".to_string(),
+            "继续阅读".to_string(),
+        ];
+        for (index, label) in labels.iter().enumerate() {
+            self.draw_button(
+                crate::ui::reading_menu_button_rect(index),
+                label,
+                index == 4,
+            );
+        }
+    }
+
+    /// 危险操作二次确认（强制全下/关机/删书）。
+    pub fn render_confirm(&mut self, title: &str, detail: &str, confirm_label: &str) {
+        self.redraw_gate.invalidate();
+        self.framebuffer.fill(self.theme.bg565());
+        self.draw_top_bar("确认");
+        self.draw_centered(title, 130, 24, self.theme.ink565());
+        self.draw_centered(detail, 170, 15, self.theme.muted565());
+        self.draw_button(crate::ui::confirm_button_rect(0), confirm_label, true);
+        self.draw_button(crate::ui::confirm_button_rect(1), "取消", false);
+    }
+
+    /// 按下高亮反馈：在按下点画 accent 圆环（抬起重绘清除）。
+    pub fn draw_pressed(&mut self, x: u16, y: u16) {
+        self.framebuffer.stroke_rounded_rect(
+            i32::from(x) - 18,
+            i32::from(y) - 18,
+            36,
+            36,
+            18,
+            self.theme.accent565(),
+        );
+    }
+
+    /// 统一返回键 overlay：顶栏左上固定位。
+    pub fn draw_back_overlay(&mut self) {
+        let r = crate::ui::back_button_rect();
+        self.framebuffer.fill_rounded_rect(
+            i32::from(r.x),
+            i32::from(r.y),
+            i32::from(r.w),
+            i32::from(r.h),
+            reader_core::theme::radius::BUTTON,
+            self.theme.surface565(),
+        );
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            "‹ 返回",
+            i32::from(r.x) + 10,
+            i32::from(r.y) + 22,
+            15,
+            self.theme.ink565(),
+        );
     }
 
     /// 电源菜单：熄屏休眠 / 关机 / 返回。板子无电源键，
@@ -1644,6 +1724,24 @@ impl Display {
                 i32::from(y) + 20,
                 16,
                 self.theme.ink565(),
+            );
+            // 循环行（点按切档）与跳转行（进子屏）视觉分开：
+            // 跳转行右侧 ›，循环行右侧 ‹› 档位提示。
+            let marker = match row {
+                crate::ui::SettingsRow::Pin
+                | crate::ui::SettingsRow::Wifi
+                | crate::ui::SettingsRow::SyncServer
+                | crate::ui::SettingsRow::Sync => "›",
+                _ => "‹ ›",
+            };
+            let mw = self.fonts.text_width(marker, 18);
+            self.fonts.draw_text(
+                &mut self.framebuffer,
+                marker,
+                i32::from(x) + i32::from(w) - 14 - mw,
+                i32::from(y) + 30,
+                18,
+                self.theme.muted565(),
             );
             let value = self.truncate(&value, 13, text_max_w);
             self.fonts.draw_text(
@@ -2325,6 +2423,7 @@ impl Display {
         &mut self,
         books: &[reader_core::shelf::LocalBook],
         page: usize,
+        has_current_book: bool,
         notice: Option<&str>,
     ) {
         // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
@@ -2335,7 +2434,12 @@ impl Display {
             .iter()
             .enumerate()
         {
-            self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
+            // 无当前书时目录/阅读置灰（点按仍给提示）。
+            if !has_current_book && (index == 2 || index == 3) {
+                self.draw_button_disabled(crate::ui::shelf_action_rect(index), label);
+            } else {
+                self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
+            }
         }
         let pages = books.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
         let page = page.min(pages - 1);
@@ -2846,6 +2950,7 @@ impl Display {
                 self.theme.accent565(),
             );
             self.draw_centered("下载中，请勿断电或关机", 317, 16, self.theme.on_accent565());
+            self.draw_button(crate::ui::cancel_button_rect(), "取消下载", false);
         } else {
             self.draw_centered(
                 "更新后自动断开 Wi-Fi 省电 · 失败可重试续跑",
@@ -3001,12 +3106,16 @@ impl Display {
         input: &reader_core::TextInput,
         ime: &reader_core::PinyinIme,
         error: Option<&str>,
+        precondition: Option<&str>,
     ) {
         // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
         self.redraw_gate.invalidate();
         use reader_core::keyboard::{KeyKind, ShiftState};
         self.framebuffer.fill(self.theme.bg565());
         self.draw_top_bar("搜索小说");
+        if let Some(hint) = precondition {
+            self.draw_centered(hint, 218, 13, self.theme.accent565());
+        }
         // 关键词框：已上屏文本 + 拼音缓冲（强调色尾随显示）。
         let box_rect = crate::ui::search_box_rect();
         self.framebuffer.fill_rounded_rect(
@@ -3313,6 +3422,26 @@ impl Display {
             baseline,
             px,
             color,
+        );
+    }
+
+    fn draw_button_disabled(&mut self, rect: reader_core::Rect, label: &str) {
+        self.framebuffer.fill_rounded_rect(
+            i32::from(rect.x),
+            i32::from(rect.y),
+            i32::from(rect.w),
+            i32::from(rect.h),
+            reader_core::theme::radius::BUTTON,
+            self.theme.nav_bg565(),
+        );
+        let w = self.fonts.text_width(label, 17);
+        self.fonts.draw_text(
+            &mut self.framebuffer,
+            label,
+            i32::from(rect.x) + (i32::from(rect.w) - w) / 2,
+            i32::from(rect.y) + 31,
+            17,
+            self.theme.muted565(),
         );
     }
 

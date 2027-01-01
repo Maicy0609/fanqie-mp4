@@ -73,95 +73,17 @@ use backlight::Backlight;
 use backlight::DEFAULT_PERCENT;
 use power::{IdleTracker, ReaderAction, WakeBranch};
 use reader_core::keyboard::{TextInput, TextInputConfig, TextKey};
-use reader_core::nav::Screen as NavScreen;
 use reader_core::num_input::InvalidReason;
 use reader_core::wifi::WifiState;
 use reader_core::{
-    AppId, Nav, NavConfig, NavEvent, NumInput, NumInputOutcome, PageTurn, PinCredential, PinGate,
+    Nav, NavConfig, NavEvent, NumInput, NumInputOutcome, PageTurn, PinCredential, PinGate,
     PinOutcome, PinSetup, PinSetupOutcome, PinSetupStage, PinyinConfig, PinyinIme, ReadingSession,
     Resume,
 };
 
-/// 固件屏状态。顶层流转（锁屏/主屏/占位/电子书入口与返回）
-/// 由 reader-core `Nav` 状态机决定，本枚举是它的固件侧展开：
-/// Nav 的 Ebook(Settings) 在这里细分为 Settings/Wifi/Sync/
-/// ServerKeyboard/PinManage/PinSetup 子屏，Ebook(Shelf) 细分为
-/// Shelf/Search/SearchResults/Update 子屏，Ebook(Reading) 细分
-/// 为 Reading（本地章节）与 DownloadPrompt（读完下载提醒）。
-/// 目录屏对应 Nav 的 Toc（阅读中间热区 OpenToc 进入）；
-/// 从书架「目录」键进入时是书架子屏、不惊动 Nav，跳章/
-/// 返回阅读时才喂 OpenBook。子屏之间不惊动 Nav，进出
-/// 子屏组时才喂 NavEvent（OpenSettings/Back 等），保证
-/// 两边状态不漂移。
-/// 不要在此长出第二套顶层导航。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    /// 锁屏（已设 PIN 才出现；默认无 PIN 开机跳过）。
-    Lock,
-    /// 主屏应用网格（电子书 + 三个占位格）。
-    Home,
-    /// 占位应用「敬请期待」页。
-    Placeholder(AppId),
-    /// 电源菜单（主屏「电源」键：熄屏休眠/关机/返回）。
-    Power,
-    Reading,
-    /// 目录（章节列表 + 数字键盘跳章两态，状态在 UiState）。
-    Directory,
-    /// 读完下载提醒（本地读完、远端还有时由阅读页弹出；
-    /// 再下100章/强制下载全部/返回书架/继续停留，不自动联网）。
-    DownloadPrompt,
-    /// 本地书架（搜索/更新/目录/阅读/设置/主屏入口）。
-    Shelf,
-    /// 搜索屏：拼音输入法 + 英文键盘。
-    Search,
-    /// 搜索结果（点行加入本地书架）。
-    SearchResults,
-    /// 一键更新屏（选择同步更新/强制下载全部 + 进度/汇总）。
-    Update,
-    Settings,
-    /// PIN 管理页（已设 PIN：更改/关闭/返回设置）。
-    PinManage,
-    /// PIN 设置/更改/关闭输入流程（PinSetup 在 UiState）。
-    PinSetup,
-    Wifi,
-    /// 手动同步屏（进屏不联网，点「开始同步」才联网）。
-    Sync,
-    /// 服务器地址键盘；`return_to` 决定关键盘后回哪屏。
-    ServerKeyboard {
-        return_to: KbReturn,
-    },
-}
-
-/// 键盘屏关闭后回哪屏（设置/Wi-Fi/同步三处都能进键盘）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KbReturn {
-    Settings,
-    Wifi,
-    Sync,
-}
-
-impl KbReturn {
-    fn screen(self) -> Screen {
-        match self {
-            KbReturn::Settings => Screen::Settings,
-            KbReturn::Wifi => Screen::Wifi,
-            KbReturn::Sync => Screen::Sync,
-        }
-    }
-}
-
-/// Nav 顶层屏 → 固件屏（Toc 即目录屏）。
-fn firmware_screen(screen: NavScreen) -> Screen {
-    match screen {
-        NavScreen::Lock => Screen::Lock,
-        NavScreen::Home => Screen::Home,
-        NavScreen::Placeholder(app) => Screen::Placeholder(app),
-        NavScreen::Ebook(reader_core::nav::EbookScreen::Shelf) => Screen::Shelf,
-        NavScreen::Ebook(reader_core::nav::EbookScreen::Reading) => Screen::Reading,
-        NavScreen::Ebook(reader_core::nav::EbookScreen::Toc) => Screen::Directory,
-        NavScreen::Ebook(reader_core::nav::EbookScreen::Settings) => Screen::Settings,
-    }
-}
+/// 屏幕状态机统一在 reader-core::app（单一 Screen 枚举 +
+/// AppEvent + AppState），固件不再有第二套枚举。
+use reader_core::app::{ConfirmAction, DirectoryOrigin, KbReturn, Screen};
 
 /// 睡眠开关：INT 实测（方案书 §7 第 3 项）决定分支后再打开，
 /// 并把 WAKE_BRANCH 改成实测结论。
@@ -244,7 +166,7 @@ fn reader_main() {
             device_settings.wake_target
         );
     }
-    let mut screen = firmware_screen(nav.screen());
+    let mut screen = Screen::from_nav(nav.screen());
     let pin_gate = match pin_credential {
         Some(credential) => PinGate::restore(
             credential,
@@ -347,7 +269,7 @@ fn reader_main() {
         // Reading→Shelf→Home），不落在空阅读页。
         log::warn!("deep sleep wake to reading but bookmark restore failed, going home");
         nav.handle(NavEvent::Back);
-        screen = firmware_screen(nav.handle(NavEvent::Back).screen);
+        screen = Screen::from_nav(nav.handle(NavEvent::Back).screen);
     }
 
     // BOOT 键（GPIO0，低有效）：骨架里作下一页键。
@@ -471,6 +393,9 @@ fn reader_main() {
     let mut last_battery_persist = Instant::now();
     // 熄屏休眠中：关背光+断 Wi-Fi+light sleep 轮询，触摸唤醒。
     let mut screen_off = false;
+    // 触摸手势识别器（Down/Move/Up/长按/滑动+去抖，reader-core）。
+    let mut recognizer = reader_core::GestureRecognizer::new();
+    let mut swallow_gesture = false;
 
     loop {
         let now_secs = start.elapsed().as_secs();
@@ -559,39 +484,42 @@ fn reader_main() {
         if let Some(t) = touch.as_mut() {
             let edge = t.int_edge_pending();
             match t.poll() {
-                Ok(Some(point)) => {
-                    let tap_start = Instant::now();
-                    let tap_screen = screen;
-                    idle.note_activity(now_secs);
-                    // 熄屏唤醒点按只亮屏（下方 guard tick 做
-                    // SLPOUT+背光+重绘回原页），吞掉不分发，
-                    // 防唤醒一摸就翻页/误触按钮。渐暗期点按
-                    // 不是唤醒，照常执行且恢复全亮。
-                    let mut woke_screen =
-                        screen_guard.note_activity(start.elapsed().as_millis() as u64);
-                    if screen_off {
-                        // 手动熄屏休眠唤醒回主屏（电源菜单口径）；
-                        // 自动防烧屏熄屏唤醒回原页。两者都吞点按，
-                        // 亮屏恢复统一由下方 guard tick 做。
-                        screen_off = false;
-                        screen = Screen::Home;
-                        woke_screen = true;
-                        log::info!("screen off: touch wake to home");
-                    } else if woke_screen {
-                        log::info!("screen guard: wake tap swallowed, restoring page");
+                Ok(sample) => {
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    #[cfg_attr(not(feature = "qemu"), allow(unused_mut))]
+                    let mut gesture = recognizer.feed(
+                        sample.map(|p| reader_core::TouchPoint { x: p.x, y: p.y }),
+                        now_ms,
+                    );
+                    // QEMU 注入是离散点按：同 tick 补喂抬起确认，
+                    // 手势立即成 Tap，不等三拍（队列不丢位）。
+                    #[cfg(feature = "qemu")]
+                    if sample.is_some() {
+                        for _ in 0..reader_core::touch_gesture::UP_CONFIRM_SAMPLES {
+                            if let Some(g) = recognizer.feed(None, now_ms) {
+                                gesture = Some(g);
+                            }
+                        }
                     }
-                    if !woke_screen {
-                        match screen {
-                            Screen::Lock => {
-                                screen = handle_lock_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut display,
-                                    &mut nav,
-                                    &mut ui_state,
-                                    &mut device_settings,
-                                    start.elapsed().as_millis() as u64,
-                                );
+                    match gesture {
+                        Some(reader_core::Gesture::Down(point)) => {
+                            idle.note_activity(now_secs);
+                            // 熄屏/渐暗期按下只亮屏吞掉整手势，
+                            // 防唤醒一摸就翻页/误触（审计口径：
+                            // 渐暗期点按也只亮屏）。
+                            let dimming =
+                                matches!(screen_phase, reader_core::ScreenPhase::Dimming { .. });
+                            let woke = screen_guard.note_activity(now_ms);
+                            swallow_gesture = woke || dimming || screen_off;
+                            if screen_off {
+                                screen_off = false;
+                                screen = Screen::Home;
+                                log::info!("screen off: touch wake to home");
+                            } else if swallow_gesture {
+                                log::info!("screen guard: wake/dim tap swallowed");
+                            }
+                            if !swallow_gesture {
+                                ui_state.pressed = Some((point.x, point.y));
                                 render_screen(
                                     &mut display,
                                     screen,
@@ -600,84 +528,317 @@ fn reader_main() {
                                     reading.as_ref(),
                                     &sync_service,
                                     &ui_state,
-                                    start.elapsed().as_millis() as u64,
+                                    now_ms,
                                 );
                                 last_redraw = Instant::now();
                             }
-                            Screen::Home => {
-                                screen = handle_home_tap(point.x, point.y, &mut nav);
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Placeholder(_) => {
-                                if ui::placeholder_back_rect().contains(point.x, point.y) {
-                                    screen = firmware_screen(nav.handle(NavEvent::Back).screen);
-                                }
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Power => {
-                                match ui::power_button_at(point.x, point.y) {
-                                    Some(0) => {
-                                        // 熄屏休眠：存书签、断 Wi-Fi、
-                                        // 关背光+SLPIN，触摸唤醒回主屏。
-                                        save_reading_bookmark(reading.as_ref());
-                                        if let Some(service) = wifi_service.as_mut() {
-                                            service.disconnect_and_radio_off();
-                                        }
-                                        if let Some(bl) = backlight.as_mut() {
-                                            let _ = bl.off();
-                                        }
-                                        if let Some(d) = display.as_mut() {
-                                            let _ = d.set_sleep(true);
-                                        }
-                                        screen_off = true;
-                                        screen = Screen::Home;
-                                        log::info!("screen off: sleep (touch to wake)");
+                        }
+                        Some(reader_core::Gesture::Tap(point)) => {
+                            let tap_start = Instant::now();
+                            let tap_screen = screen;
+                            ui_state.pressed = None;
+                            idle.note_activity(now_secs);
+                            screen_guard.note_activity(now_ms);
+                            if !swallow_gesture {
+                                // 统一返回键优先（顶栏左上固定位）。
+                                if ui::back_button_rect().contains(point.x, point.y) {
+                                    if let Some(back) = screen.back_target() {
+                                        screen = back;
+                                        render_screen(
+                                            &mut display,
+                                            screen,
+                                            wifi_service.as_ref(),
+                                            &device_settings,
+                                            reading.as_ref(),
+                                            &sync_service,
+                                            &ui_state,
+                                            now_ms,
+                                        );
+                                        last_redraw = Instant::now();
+                                        log::info!(
+                                            "touch back x={} y={} screen={tap_screen:?}",
+                                            point.x,
+                                            point.y
+                                        );
+                                        // 已处理，跳过下方分发。
+                                        // (用标志位短路 match)
+                                        // SAFETY: 纯逻辑标志。
+                                        // 见下方 if !handled_back。
+                                        // 这里借 swallow_gesture 复用。
+                                        swallow_gesture = true;
                                     }
-                                    Some(1) => {
-                                        // 关机：deep sleep 无唤醒源，
-                                        // RESET/拔插 USB 开机。QEMU
-                                        // 不真睡（会重启丢注入队列）。
-                                        save_reading_bookmark(reading.as_ref());
-                                        if let Some(service) = wifi_service.as_mut() {
-                                            service.disconnect_and_radio_off();
+                                }
+                            }
+                            if !swallow_gesture {
+                                let mut save_bookmark_after_render = false;
+                                match screen {
+                                    Screen::Lock => {
+                                        screen = handle_lock_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut display,
+                                            &mut nav,
+                                            &mut ui_state,
+                                            &mut device_settings,
+                                            start.elapsed().as_millis() as u64,
+                                        );
+                                    }
+                                    Screen::Home => {
+                                        screen = handle_home_tap(point.x, point.y, &mut nav);
+                                    }
+                                    Screen::Placeholder(_) => {
+                                        if ui::placeholder_back_rect().contains(point.x, point.y) {
+                                            screen =
+                                                Screen::from_nav(nav.handle(NavEvent::Back).screen);
                                         }
-                                        if let Some(bl) = backlight.as_mut() {
-                                            let _ = bl.off();
+                                    }
+                                    Screen::Power => {
+                                        match ui::power_button_at(point.x, point.y) {
+                                            Some(0) => {
+                                                // 熄屏休眠：存书签、断 Wi-Fi、
+                                                // 关背光+SLPIN，触摸唤醒回主屏。
+                                                save_reading_bookmark(reading.as_ref());
+                                                if let Some(service) = wifi_service.as_mut() {
+                                                    service.disconnect_and_radio_off();
+                                                }
+                                                if let Some(bl) = backlight.as_mut() {
+                                                    let _ = bl.off();
+                                                }
+                                                if let Some(d) = display.as_mut() {
+                                                    let _ = d.set_sleep(true);
+                                                }
+                                                screen_off = true;
+                                                screen = Screen::Home;
+                                                log::info!("screen off: sleep (touch to wake)");
+                                            }
+                                            Some(1) => {
+                                                // 关机二次确认，防误触深睡。
+                                                screen = Screen::Confirm {
+                                                    action: ConfirmAction::PowerOff,
+                                                };
+                                            }
+                                            Some(_) => screen = Screen::Home,
+                                            None => {}
                                         }
-                                        if let Some(d) = display.as_mut() {
-                                            let _ = d.set_sleep(true);
-                                        }
-                                        log::info!("power off requested");
-                                        #[cfg(not(feature = "qemu"))]
-                                        power::enter_power_off();
-                                        #[cfg(feature = "qemu")]
+                                    }
+                                    Screen::Reading => {
+                                        // 顶栏/页脚 y 区点按忽略（docs/ui.md：
+                                        // 顶栏/底栏不参与翻页），不翻页不进目录。
+                                        page_turn = match ui::classify_reading_tap(point.x, point.y)
                                         {
-                                            screen = Screen::Home;
+                                            None => None,
+                                            Some(ui::TapZone::PrevPage) => Some(-1),
+                                            Some(ui::TapZone::NextPage) => Some(1),
+                                            Some(ui::TapZone::Menu) => {
+                                                // 中区唤出阅读菜单 overlay，
+                                                // 不再直达目录。
+                                                if reading.is_some() {
+                                                    screen = Screen::ReadingMenu;
+                                                } else {
+                                                    nav.handle(NavEvent::Back);
+                                                    screen = Screen::Shelf;
+                                                }
+                                                None
+                                            }
+                                        };
+                                    }
+                                    Screen::ReadingMenu => {
+                                        screen = match ui::reading_menu_button_at(point.x, point.y)
+                                        {
+                                            Some(0) => {
+                                                nav.handle(NavEvent::Back);
+                                                Screen::Shelf
+                                            }
+                                            Some(1) => {
+                                                nav.handle(NavEvent::OpenToc);
+                                                open_directory(
+                                                    DirectoryOrigin::Reading,
+                                                    &sync_service,
+                                                    &mut ui_state,
+                                                    &mut reading,
+                                                )
+                                            }
+                                            Some(2) => {
+                                                device_settings.packed.font_size =
+                                                    device_settings.packed.font_size.next();
+                                                if let Err(e) =
+                                                    settings::save_packed(&device_settings.packed)
+                                                {
+                                                    log::error!("settings save failed: {e:?}");
+                                                }
+                                                Screen::ReadingMenu
+                                            }
+                                            Some(3) => {
+                                                nav.handle(NavEvent::OpenSettings);
+                                                Screen::Settings
+                                            }
+                                            _ => Screen::Reading,
+                                        };
+                                    }
+                                    Screen::Confirm { action } => {
+                                        screen = handle_confirm_tap(
+                                            point.x,
+                                            point.y,
+                                            action,
+                                            &mut display,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                            &mut reading,
+                                            &mut || {
+                                                if let Some(bl) = backlight.as_mut() {
+                                                    let _ = bl.off();
+                                                }
+                                            },
+                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                        );
+                                    }
+                                    Screen::Directory => {
+                                        screen = handle_directory_tap(
+                                            point.x,
+                                            point.y,
+                                            &sync_service,
+                                            &mut ui_state,
+                                            &mut reading,
+                                            &mut nav,
+                                        );
+                                        // 跳章/返回阅读后刷帧再落书签（同书架口径）。
+                                        save_bookmark_after_render = screen == Screen::Reading;
+                                    }
+                                    Screen::DownloadPrompt => {
+                                        screen = handle_download_prompt_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut display,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                            &mut reading,
+                                            &mut nav,
+                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                        );
+                                    }
+                                    Screen::Shelf => {
+                                        let (layout, _) = reading_layout_now(
+                                            device_settings.packed.font_size,
+                                            display.as_ref(),
+                                        );
+                                        screen = handle_shelf_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut display,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                            &mut reading,
+                                            layout,
+                                            &mut nav,
+                                        );
+                                        // 刷帧后落书签（bookmark 模块顺序口径）：
+                                        // 点书打开/返回正在读的书都刷新位置。
+                                        save_bookmark_after_render = screen == Screen::Reading;
+                                    }
+                                    Screen::Search => {
+                                        screen = handle_search_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut display,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                        );
+                                    }
+                                    Screen::SearchResults => {
+                                        screen = handle_results_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                        );
+                                    }
+                                    Screen::Update => {
+                                        screen = handle_update_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut display,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut ui_state,
+                                            &mut || matches!(t.poll(), Ok(Some(p)) if ui::cancel_button_rect().contains(p.x, p.y)),
+                                        );
+                                    }
+                                    Screen::Settings => {
+                                        let tf_tiers = tf_tier_flags(display.as_ref());
+                                        screen = handle_settings_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut device_settings,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                            &mut nav,
+                                            &mut ui_state,
+                                            &mut reading,
+                                            tf_tiers,
+                                        );
+                                    }
+                                    Screen::PinManage => {
+                                        screen = handle_pin_manage_tap(
+                                            point.x,
+                                            point.y,
+                                            &device_settings,
+                                            &mut ui_state,
+                                        );
+                                    }
+                                    Screen::PinSetup => {
+                                        screen = handle_pin_setup_tap(
+                                            point.x,
+                                            point.y,
+                                            &mut device_settings,
+                                            &mut nav,
+                                            &mut ui_state,
+                                            start.elapsed().as_millis() as u64,
+                                        );
+                                    }
+                                    Screen::Wifi => {
+                                        screen = handle_wifi_tap(
+                                            point.x,
+                                            point.y,
+                                            wifi_service.as_mut(),
+                                        );
+                                    }
+                                    Screen::Sync => {
+                                        screen = handle_sync_tap(
+                                            point.x,
+                                            point.y,
+                                            wifi_service.as_mut(),
+                                            &mut sync_service,
+                                        );
+                                    }
+                                    Screen::ServerKeyboard { return_to } => {
+                                        if let Some(service) = wifi_service.as_mut() {
+                                            if let Some(keyboard) = service.server_keyboard() {
+                                                if let Some(key) =
+                                                    ui::keyboard_tap_at(keyboard, point.x, point.y)
+                                                {
+                                                    if service.press_server_key(key) {
+                                                        screen = return_to.screen();
+                                                        // 地址可能变了，同步配置跟上。
+                                                        sync_service.refresh_config(
+                                                            service.server_address(),
+                                                        );
+                                                    } else if let Some(notice) =
+                                                        service.server_notice()
+                                                    {
+                                                        log::info!("server keyboard: {notice}");
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    Some(_) => screen = Screen::Home,
-                                    None => {}
                                 }
+                                // 分发后统一渲染一次（原每臂重复 render+
+                                // last_redraw 共 17 处）；签名门控使内容
+                                // 未变时零流量。熄屏休眠不渲染。
                                 if !screen_off {
                                     render_screen(
                                         &mut display,
@@ -690,31 +851,39 @@ fn reader_main() {
                                         start.elapsed().as_millis() as u64,
                                     );
                                 }
+                                if save_bookmark_after_render {
+                                    save_reading_bookmark(reading.as_ref());
+                                }
                                 last_redraw = Instant::now();
                             }
-                            Screen::Reading => {
-                                // 顶栏/页脚 y 区点按忽略（docs/ui.md：
-                                // 顶栏/底栏不参与翻页），不翻页不进目录。
-                                page_turn = match ui::classify_reading_tap(point.x, point.y) {
-                                    None => None,
-                                    Some(ui::TapZone::PrevPage) => Some(-1),
-                                    Some(ui::TapZone::NextPage) => Some(1),
-                                    Some(ui::TapZone::Menu) => {
-                                        // 中间热区进目录（章节列表/跳章；
-                                        // 目录内有返回阅读/返回书架）。
-                                        // 无打开的书时目录打不开、回书架。
-                                        if reading.is_some() {
-                                            nav.handle(NavEvent::OpenToc);
-                                            screen = open_directory(
-                                                DirectoryOrigin::Reading,
-                                                &sync_service,
-                                                &mut ui_state,
-                                                &mut reading,
-                                            );
-                                        } else {
-                                            nav.handle(NavEvent::Back);
-                                            screen = Screen::Shelf;
-                                        }
+                            swallow_gesture = false;
+                            log::info!(
+                                "touch x={} y={} screen={tap_screen:?} handled+rendered in {}ms",
+                                point.x,
+                                point.y,
+                                tap_start.elapsed().as_millis()
+                            );
+                        }
+                        Some(reader_core::Gesture::LongPress(point)) => {
+                            ui_state.pressed = None;
+                            if !swallow_gesture && screen == Screen::Shelf {
+                                if let Some(row) = ui::library_row_at(
+                                    point.x,
+                                    point.y,
+                                    visible_on_page(
+                                        sync_service.shelf_books().len(),
+                                        ui_state.shelf_page,
+                                    ),
+                                ) {
+                                    let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
+                                    if let Some(book) =
+                                        sync_service.shelf_books().get(index).cloned()
+                                    {
+                                        ui_state.pending_delete =
+                                            Some((book.book_id.clone(), book.display_title()));
+                                        screen = Screen::Confirm {
+                                            action: ConfirmAction::DeleteBook,
+                                        };
                                         render_screen(
                                             &mut display,
                                             screen,
@@ -723,22 +892,25 @@ fn reader_main() {
                                             reading.as_ref(),
                                             &sync_service,
                                             &ui_state,
-                                            start.elapsed().as_millis() as u64,
+                                            now_ms,
                                         );
                                         last_redraw = Instant::now();
-                                        None
                                     }
+                                }
+                            }
+                        }
+                        Some(reader_core::Gesture::Swipe(dir)) => {
+                            ui_state.pressed = None;
+                            if !swallow_gesture && screen == Screen::Reading {
+                                page_turn = match dir {
+                                    reader_core::SwipeDir::Left => Some(1),
+                                    reader_core::SwipeDir::Right => Some(-1),
+                                    _ => None,
                                 };
                             }
-                            Screen::Directory => {
-                                screen = handle_directory_tap(
-                                    point.x,
-                                    point.y,
-                                    &sync_service,
-                                    &mut ui_state,
-                                    &mut reading,
-                                    &mut nav,
-                                );
+                        }
+                        Some(reader_core::Gesture::Up) | Some(reader_core::Gesture::Move(_)) => {
+                            if ui_state.pressed.take().is_some() {
                                 render_screen(
                                     &mut display,
                                     screen,
@@ -747,79 +919,22 @@ fn reader_main() {
                                     reading.as_ref(),
                                     &sync_service,
                                     &ui_state,
-                                    start.elapsed().as_millis() as u64,
+                                    now_ms,
                                 );
-                                // 跳章/返回阅读后刷帧再落书签（同书架口径）。
-                                if screen == Screen::Reading {
-                                    save_reading_bookmark(reading.as_ref());
+                                last_redraw = Instant::now();
+                            }
+                            swallow_gesture = false;
+                        }
+                        None => {
+                            if edge && screen_off {
+                                screen_off = false;
+                                if let Some(d) = display.as_mut() {
+                                    let _ = d.set_sleep(false);
                                 }
-                                last_redraw = Instant::now();
-                            }
-                            Screen::DownloadPrompt => {
-                                screen = handle_download_prompt_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut display,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                    &mut ui_state,
-                                    &mut reading,
-                                    &mut nav,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Shelf => {
-                                let (layout, _) = reading_layout_now(
-                                    device_settings.packed.font_size,
-                                    display.as_ref(),
-                                );
-                                screen = handle_shelf_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut display,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                    &mut ui_state,
-                                    &mut reading,
-                                    layout,
-                                    &mut nav,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                // 刷帧后落书签（bookmark 模块顺序口径）：
-                                // 点书打开/返回正在读的书都刷新位置。
-                                if screen == Screen::Reading {
-                                    save_reading_bookmark(reading.as_ref());
+                                if let Some(bl) = backlight.as_mut() {
+                                    let _ = bl.set_percent(DEFAULT_PERCENT);
                                 }
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Search => {
-                                screen = handle_search_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut display,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                    &mut ui_state,
-                                );
+                                screen = Screen::Home;
                                 render_screen(
                                     &mut display,
                                     screen,
@@ -831,219 +946,14 @@ fn reader_main() {
                                     start.elapsed().as_millis() as u64,
                                 );
                                 last_redraw = Instant::now();
-                            }
-                            Screen::SearchResults => {
-                                screen = handle_results_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut sync_service,
-                                    &mut ui_state,
+                                log::info!("screen off: INT edge wake");
+                            } else if edge {
+                                log::info!(
+                                    "touch: INT edge but no point (int_edges={})",
+                                    t.int_edge_count()
                                 );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Update => {
-                                screen = handle_update_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut display,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                    &mut ui_state,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Settings => {
-                                let tf_tiers = tf_tier_flags(display.as_ref());
-                                screen = handle_settings_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut device_settings,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                    &mut nav,
-                                    &mut ui_state,
-                                    &mut reading,
-                                    tf_tiers,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::PinManage => {
-                                screen = handle_pin_manage_tap(
-                                    point.x,
-                                    point.y,
-                                    &device_settings,
-                                    &mut ui_state,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::PinSetup => {
-                                screen = handle_pin_setup_tap(
-                                    point.x,
-                                    point.y,
-                                    &mut device_settings,
-                                    &mut nav,
-                                    &mut ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Wifi => {
-                                screen = handle_wifi_tap(point.x, point.y, wifi_service.as_mut());
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::Sync => {
-                                screen = handle_sync_tap(
-                                    point.x,
-                                    point.y,
-                                    wifi_service.as_mut(),
-                                    &mut sync_service,
-                                );
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
-                            }
-                            Screen::ServerKeyboard { return_to } => {
-                                if let Some(service) = wifi_service.as_mut() {
-                                    if let Some(keyboard) = service.server_keyboard() {
-                                        if let Some(key) =
-                                            ui::keyboard_tap_at(keyboard, point.x, point.y)
-                                        {
-                                            if service.press_server_key(key) {
-                                                screen = return_to.screen();
-                                                // 地址可能变了，同步配置跟上。
-                                                sync_service
-                                                    .refresh_config(service.server_address());
-                                            } else if let Some(notice) = service.server_notice() {
-                                                log::info!("server keyboard: {notice}");
-                                            }
-                                        }
-                                    }
-                                }
-                                render_screen(
-                                    &mut display,
-                                    screen,
-                                    wifi_service.as_ref(),
-                                    &device_settings,
-                                    reading.as_ref(),
-                                    &sync_service,
-                                    &ui_state,
-                                    start.elapsed().as_millis() as u64,
-                                );
-                                last_redraw = Instant::now();
                             }
                         }
-                    }
-                    log::info!(
-                        "touch x={} y={} screen={tap_screen:?} handled+rendered in {}ms",
-                        point.x,
-                        point.y,
-                        tap_start.elapsed().as_millis()
-                    );
-                    // 等手指抬起再处理下一次，避免一次按压连翻多页。
-                    // TODO: 正式版做手势识别（点按/滑动）替代这里的阻塞等待。
-                    // QEMU 注入是离散点按队列、没有「按住」状态：渲染
-                    // 期间排队的下一下点按会被这个轮询当成未抬起吃掉
-                    // （PIN 输入丢位实测），故 qemu 下跳过、逐个处理。
-                    #[cfg(not(feature = "qemu"))]
-                    while matches!(t.poll(), Ok(Some(_))) {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                Ok(None) => {
-                    if edge && screen_off {
-                        screen_off = false;
-                        if let Some(d) = display.as_mut() {
-                            let _ = d.set_sleep(false);
-                        }
-                        if let Some(bl) = backlight.as_mut() {
-                            let _ = bl.set_percent(DEFAULT_PERCENT);
-                        }
-                        screen = Screen::Home;
-                        render_screen(
-                            &mut display,
-                            screen,
-                            wifi_service.as_ref(),
-                            &device_settings,
-                            reading.as_ref(),
-                            &sync_service,
-                            &ui_state,
-                            start.elapsed().as_millis() as u64,
-                        );
-                        last_redraw = Instant::now();
-                        log::info!("screen off: INT edge wake");
-                    } else if edge {
-                        log::info!(
-                            "touch: INT edge but no point (int_edges={})",
-                            t.int_edge_count()
-                        );
                     }
                 }
                 Err(e) => {
@@ -1516,6 +1426,21 @@ fn screen_signature(
             write_sync_state_visible(&mut sig, sync_service.state());
             sig.write_opt_str(sync_service.notice());
         }
+        Screen::ReadingMenu => {
+            sig.tag("reading-menu");
+            sig.write_usize(device_settings.packed.font_size.index());
+            sig.write_u64(u64::from(reading.map(|r| r.chapter_index()).unwrap_or(0)));
+        }
+        Screen::Confirm { action } => {
+            sig.tag("confirm");
+            sig.write_usize(action as usize);
+            sig.write_opt_str(
+                ui_state
+                    .pending_delete
+                    .as_ref()
+                    .map(|(_, title)| title.as_str()),
+            );
+        }
         Screen::ServerKeyboard { .. } => {
             match wifi_service.and_then(|service| service.server_keyboard()) {
                 Some(keyboard) => {
@@ -1526,6 +1451,10 @@ fn screen_signature(
                 None => sig.tag("reading-empty"),
             }
         }
+    }
+    if let Some((x, y)) = ui_state.pressed {
+        sig.write_usize(usize::from(x));
+        sig.write_usize(usize::from(y));
     }
     Some(sig.finish())
 }
@@ -1655,6 +1584,48 @@ fn render_screen(
             }
             None => display.render_reading_empty(),
         },
+        Screen::ReadingMenu => {
+            let progress = match reading {
+                Some(session) => format!(
+                    "进度：第 {} 章 · 本地 {} 章 / 远端 {} 章",
+                    session.chapter_index() + 1,
+                    session.local_chapters(),
+                    session
+                        .remote_chapters()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "--".to_string())
+                ),
+                None => "进度：未打开书籍".to_string(),
+            };
+            display.render_reading_menu(
+                &progress,
+                &format!("{}px", device_settings.packed.font_px()),
+            );
+        }
+        Screen::Confirm { action } => {
+            let (title, detail, label) = match action {
+                ConfirmAction::ForceAll => (
+                    "强制下载全部？",
+                    "不受每本 100 章上限，可能下载很久",
+                    "确认强制全下",
+                ),
+                ConfirmAction::PowerOff => (
+                    "确认关机？",
+                    "深睡无唤醒源，RESET 或拔插 USB 开机",
+                    "确认关机",
+                ),
+                ConfirmAction::DeleteBook => {
+                    ("删除这本书？", "只移出书架，章节文件保留在卡上", "确认删除")
+                }
+            };
+            let detail = match (&action, &ui_state.pending_delete) {
+                (ConfirmAction::DeleteBook, Some((_, title))) => {
+                    format!("《{title}》移出书架，章节文件保留")
+                }
+                _ => detail.to_string(),
+            };
+            display.render_confirm(title, &detail, label);
+        }
         Screen::Directory => match (reading, ui_state.directory.as_ref()) {
             (Some(session), Some(directory)) => display.render_directory(
                 session,
@@ -1673,6 +1644,7 @@ fn render_screen(
         Screen::Shelf => display.render_shelf(
             sync_service.shelf_books(),
             ui_state.shelf_page,
+            reading.is_some(),
             ui_state
                 .shelf_notice
                 .as_deref()
@@ -1682,6 +1654,7 @@ fn render_screen(
             &ui_state.search_input,
             &ui_state.ime,
             ui_state.search_notice.as_deref(),
+            search_precondition(wifi_service, sync_service),
         ),
         Screen::SearchResults => display.render_search_results(
             sync_service.search_query(),
@@ -1764,6 +1737,12 @@ fn render_screen(
             None => display.render_reading_empty(),
         },
     }
+    if screen.back_target().is_some() {
+        display.draw_back_overlay();
+    }
+    if let Some((x, y)) = ui_state.pressed {
+        display.draw_pressed(x, y);
+    }
     match display.flush_full_frame() {
         Ok(()) => {
             // flush 成功才记账：失败时基线保持失效，下一
@@ -1833,7 +1812,7 @@ fn handle_lock_tap(
             ui_state.lock_error = None;
             persist_lockout(ui_state, device_settings, now_ms);
             log::info!("lock: PIN accepted, entering home");
-            firmware_screen(nav.handle(NavEvent::UnlockSucceeded).screen)
+            Screen::from_nav(nav.handle(NavEvent::UnlockSucceeded).screen)
         }
         PinOutcome::ShakeAndClear {
             failures,
@@ -1879,7 +1858,7 @@ fn handle_home_tap(x: u16, y: u16, nav: &mut Nav) -> Screen {
         Some(app) => {
             let outcome = nav.handle(NavEvent::OpenApp(app));
             log::info!("home: open {app:?} -> {:?}", outcome.screen);
-            firmware_screen(outcome.screen)
+            Screen::from_nav(outcome.screen)
         }
         None => Screen::Home,
     }
@@ -2031,7 +2010,7 @@ fn handle_settings_tap(
         return Screen::Settings;
     }
     if ui::settings_bottom_rect(2).contains(x, y) {
-        return firmware_screen(nav.handle(NavEvent::Back).screen);
+        return Screen::from_nav(nav.handle(NavEvent::Back).screen);
     }
     match ui::settings_row_at(x, y) {
         Some(ui::SettingsRow::Pin) => {
@@ -2286,6 +2265,10 @@ struct UiState {
     search_notice: Option<String>,
     /// 目录屏状态（进目录时按当前书重建，离开不保留）。
     directory: Option<DirectoryState>,
+    /// 按下高亮点（Down 置、Tap/Up 清）。
+    pressed: Option<(u16, u16)>,
+    /// 长按删书待确认的书（book_id, 书名）。
+    pending_delete: Option<(String, String)>,
 }
 
 impl Default for UiState {
@@ -2309,17 +2292,10 @@ impl Default for UiState {
             }),
             search_notice: None,
             directory: None,
+            pressed: None,
+            pending_delete: None,
         }
     }
-}
-
-/// 目录屏从哪进的（决定 Nav 事件与返回路径，见 Screen 注释）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectoryOrigin {
-    /// 阅读中间热区（Nav 已 OpenToc 到 Toc）。
-    Reading,
-    /// 书架「目录」键（Nav 仍在 Shelf，目录是书架子屏）。
-    Shelf,
 }
 
 /// 目录屏状态：列表/跳章两态、列表分页、本页行标题缓存、
@@ -2350,6 +2326,63 @@ fn visible_on_page(total: usize, page: usize) -> usize {
 /// 自动连已存 Wi-Fi 阻塞下载（handle_update_tap）。
 // 参数即 main 持有的服务集合（同步/UI 状态/阅读会话/
 // 字号），打包成结构体只为过 lint 不划算。
+/// 二次确认屏点按：确认才执行危险操作，取消回原屏。
+#[allow(clippy::too_many_arguments)]
+fn handle_confirm_tap(
+    x: u16,
+    y: u16,
+    action: ConfirmAction,
+    display: &mut Option<display::Display>,
+    wifi_service: Option<&mut wifi::WifiService>,
+    sync_service: &mut sync::SyncService,
+    ui_state: &mut UiState,
+    reading: &mut Option<ReadingSession>,
+    backlight_off: &mut dyn FnMut(),
+    cancel_poll: &mut dyn FnMut() -> bool,
+) -> Screen {
+    let back = Screen::Confirm { action }
+        .back_target()
+        .unwrap_or(Screen::Home);
+    if ui::confirm_button_at(x, y) != Some(0) {
+        ui_state.pending_delete = None;
+        return back;
+    }
+    match action {
+        ConfirmAction::ForceAll => run_update_blocking(
+            display,
+            wifi_service,
+            sync_service,
+            ui_state,
+            true,
+            None,
+            cancel_poll,
+        ),
+        ConfirmAction::PowerOff => {
+            save_reading_bookmark(reading.as_ref());
+            backlight_off();
+            if let Some(d) = display.as_mut() {
+                let _ = d.set_sleep(true);
+            }
+            log::info!("power off confirmed");
+            #[cfg(not(feature = "qemu"))]
+            power::enter_power_off();
+            #[cfg(feature = "qemu")]
+            Screen::Home
+        }
+        ConfirmAction::DeleteBook => {
+            if let Some((book_id, title)) = ui_state.pending_delete.take() {
+                if sync_service.delete_book(&book_id) {
+                    if reading.as_ref().is_some_and(|r| r.book_id() == book_id) {
+                        *reading = None;
+                    }
+                    ui_state.shelf_notice = Some(format!("已删除《{title}》"));
+                }
+            }
+            Screen::Shelf
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_shelf_tap(
     x: u16,
@@ -2410,7 +2443,7 @@ fn handle_shelf_tap(
             nav.handle(NavEvent::OpenSettings);
             Screen::Settings
         }
-        Some(ui::ShelfTap::Home) => firmware_screen(nav.handle(NavEvent::Back).screen),
+        Some(ui::ShelfTap::Home) => Screen::from_nav(nav.handle(NavEvent::Back).screen),
         Some(ui::ShelfTap::Row(row)) => {
             let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
             // 点书真开本地章节（reading 分支）；shelf-titles
@@ -3045,6 +3078,7 @@ fn handle_update_tap(
     wifi_service: Option<&mut wifi::WifiService>,
     sync_service: &mut sync::SyncService,
     ui_state: &mut UiState,
+    cancel_poll: &mut dyn FnMut() -> bool,
 ) -> Screen {
     match ui::update_tap_at(x, y) {
         Some(ui::UpdateTap::SyncUpdate) => {
@@ -3057,14 +3091,23 @@ fn handle_update_tap(
                     ui_state,
                     force_all,
                     only_book_id.as_deref(),
+                    cancel_poll,
                 )
             } else {
-                run_update_blocking(display, wifi_service, sync_service, ui_state, false, None)
+                run_update_blocking(
+                    display,
+                    wifi_service,
+                    sync_service,
+                    ui_state,
+                    false,
+                    None,
+                    cancel_poll,
+                )
             }
         }
-        Some(ui::UpdateTap::ForceAll) => {
-            run_update_blocking(display, wifi_service, sync_service, ui_state, true, None)
-        }
+        Some(ui::UpdateTap::ForceAll) => Screen::Confirm {
+            action: ConfirmAction::ForceAll,
+        },
         Some(ui::UpdateTap::Back) => Screen::Shelf,
         None => Screen::Update,
     }
@@ -3084,6 +3127,7 @@ fn handle_download_prompt_tap(
     ui_state: &mut UiState,
     reading: &mut Option<ReadingSession>,
     nav: &mut Nav,
+    cancel_poll: &mut dyn FnMut() -> bool,
 ) -> Screen {
     let Some(choice) = ui::download_prompt_choice_at(x, y) else {
         return Screen::DownloadPrompt;
@@ -3106,6 +3150,7 @@ fn handle_download_prompt_tap(
                 ui_state,
                 force_all.unwrap_or(false),
                 Some(&book_id),
+                cancel_poll,
             )
         }
         reader_core::DownloadChoice::BackToShelf => {
@@ -3211,6 +3256,7 @@ fn run_update_blocking(
     ui_state: &mut UiState,
     force_all: bool,
     only_book_id: Option<&str>,
+    cancel_poll: &mut dyn FnMut() -> bool,
 ) -> Screen {
     if sync_service.shelf_books().is_empty() {
         ui_state.shelf_notice = Some(String::from("书架是空的，先搜索加入书籍"));
@@ -3232,9 +3278,32 @@ fn run_update_blocking(
                 d.render_update(headline, detail, false, true);
                 let _ = d.flush_full_frame();
             }
+            // 取消键：点中返回 false，同步层停下并批末写索引。
+            !cancel_poll()
         };
         sync_service.run_update(&mut progress, force_all, only_book_id);
     }
     disconnect_if_auto(wifi_service, auto_connected);
     Screen::Update
+}
+
+/// 搜索前置条件横幅：无 Wi-Fi/未连/无服务器地址时引导，
+/// 不让用户输完才发现搜不了。
+fn search_precondition(
+    wifi_service: Option<&wifi::WifiService>,
+    sync_service: &sync::SyncService,
+) -> Option<&'static str> {
+    match wifi_service {
+        None => Some("Wi-Fi 不可用：先到设置检查"),
+        Some(service) if service.flow().connected_ssid().is_none() => {
+            Some("未连 Wi-Fi：搜索时自动连已存网络，或先到设置连接")
+        }
+        Some(service) if service.server_address().is_none() => {
+            Some("未设同步服务器：先到设置填写地址")
+        }
+        _ => {
+            let _ = sync_service;
+            None
+        }
+    }
 }

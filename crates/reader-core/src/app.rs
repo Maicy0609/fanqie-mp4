@@ -52,6 +52,8 @@ pub enum Screen {
     /// 电源菜单（主屏电源键：熄屏休眠/关机/返回）。
     Power,
     Reading,
+    /// 阅读菜单 overlay（中区唤出：返回书架/目录/字号/设置/进度）。
+    ReadingMenu,
     Directory,
     /// 读完下载提醒（不自动联网）。
     DownloadPrompt,
@@ -64,7 +66,21 @@ pub enum Screen {
     PinSetup,
     Wifi,
     Sync,
-    ServerKeyboard { return_to: KbReturn },
+    ServerKeyboard {
+        return_to: KbReturn,
+    },
+    /// 危险操作二次确认（强制全下/关机/删书）。
+    Confirm {
+        action: ConfirmAction,
+    },
+}
+
+/// 需二次确认的危险操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ForceAll,
+    PowerOff,
+    DeleteBook,
 }
 
 impl Screen {
@@ -90,14 +106,17 @@ impl Screen {
             Screen::Shelf | Screen::Search | Screen::SearchResults | Screen::Update => {
                 NavScreen::Ebook(EbookScreen::Shelf)
             }
-            Screen::Reading | Screen::DownloadPrompt => NavScreen::Ebook(EbookScreen::Reading),
+            Screen::Reading | Screen::ReadingMenu | Screen::DownloadPrompt => {
+                NavScreen::Ebook(EbookScreen::Reading)
+            }
             Screen::Directory => NavScreen::Ebook(EbookScreen::Toc),
             Screen::Settings
             | Screen::PinManage
             | Screen::PinSetup
             | Screen::Wifi
             | Screen::Sync
-            | Screen::ServerKeyboard { .. } => NavScreen::Ebook(EbookScreen::Settings),
+            | Screen::ServerKeyboard { .. }
+            | Screen::Confirm { .. } => NavScreen::Ebook(EbookScreen::Settings),
         }
     }
 
@@ -110,7 +129,12 @@ impl Screen {
             Screen::Reading | Screen::Search | Screen::SearchResults | Screen::Update => {
                 Some(Screen::Shelf)
             }
-            Screen::DownloadPrompt => Some(Screen::Reading),
+            Screen::DownloadPrompt | Screen::ReadingMenu => Some(Screen::Reading),
+            Screen::Confirm { action } => Some(match action {
+                ConfirmAction::ForceAll => Screen::Update,
+                ConfirmAction::PowerOff => Screen::Power,
+                ConfirmAction::DeleteBook => Screen::Shelf,
+            }),
             Screen::PinManage | Screen::PinSetup | Screen::Wifi | Screen::Sync => {
                 Some(Screen::Settings)
             }
@@ -126,11 +150,16 @@ impl Screen {
 /// UI 事件（分发一处：固件 dispatch_tap / 主循环 tick）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEvent {
-    Tap { x: u16, y: u16 },
+    Tap {
+        x: u16,
+        y: u16,
+    },
     /// BOOT 键下降沿（阅读屏下一页 / 熄屏唤醒）。
     BootKey,
     /// 主循环节拍（防烧屏/空闲/周期重绘判定）。
-    Tick { now_ms: u64 },
+    Tick {
+        now_ms: u64,
+    },
     /// 下载/同步进度变化（阻塞流程内回调重绘横幅）。
     DownloadProgress,
 }
@@ -239,9 +268,15 @@ mod tests {
     fn app_state_nav_event_keeps_screen_in_sync() {
         let mut app = AppState::new(Nav::boot(false, NavConfig::default()));
         assert_eq!(app.screen(), Screen::Home);
-        assert_eq!(app.nav_event(NavEvent::OpenApp(AppId::Ebook)), Screen::Shelf);
+        assert_eq!(
+            app.nav_event(NavEvent::OpenApp(AppId::Ebook)),
+            Screen::Shelf
+        );
         app.go(Screen::Search);
-        assert_eq!(app.screen().nav_screen(), NavScreen::Ebook(EbookScreen::Shelf));
+        assert_eq!(
+            app.screen().nav_screen(),
+            NavScreen::Ebook(EbookScreen::Shelf)
+        );
         assert_eq!(app.nav_event(NavEvent::Back), Screen::Home);
     }
 }

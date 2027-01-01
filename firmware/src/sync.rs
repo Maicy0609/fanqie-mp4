@@ -122,6 +122,8 @@ pub struct SyncService {
     /// 拍板，UI 全程提醒勿断电。断电丢整批 local_latest
     /// 推进，章节文件已落盘、重下覆盖不丢书）。
     shelf_index_dirty: bool,
+    /// 用户点取消键（progress 回调返回 false 置位）。
+    cancel_requested: bool,
 }
 
 impl SyncService {
@@ -152,6 +154,7 @@ impl SyncService {
             last_paced_at: None,
             dir_cache: DirCache::default(),
             shelf_index_dirty: false,
+            cancel_requested: false,
         }
     }
 
@@ -362,6 +365,16 @@ impl SyncService {
 
     pub fn shelf_books(&self) -> &[LocalBook] {
         self.shelf.books()
+    }
+
+    /// 删书（长按书行+二次确认后调用）：移出书架并落盘索引。
+    /// 章节文件保留在卡上（重加同书可复用），只删书架条目。
+    pub fn delete_book(&mut self, book_id: &str) -> bool {
+        if self.shelf.remove(book_id).is_none() {
+            return false;
+        }
+        self.persist_shelf();
+        true
     }
 
     pub fn shelf_notice(&self) -> Option<&str> {
@@ -595,7 +608,7 @@ impl SyncService {
     /// QEMU：mock 假进度演示（注明 mock，不联网不落盘）。
     pub fn run_update(
         &mut self,
-        progress: &mut dyn FnMut(&str, &str),
+        progress: &mut dyn FnMut(&str, &str) -> bool,
         force_all: bool,
         only_book_id: Option<&str>,
     ) {
@@ -603,6 +616,7 @@ impl SyncService {
         // real/mock 在判定完续跑口径后写入（real 要先
         // 拿旧值比对是否同口径续跑）。
         self.pending_update_params = None;
+        self.cancel_requested = false;
         log::info!(
             "sync: update start force_all={force_all} only_book={}",
             only_book_id.unwrap_or("-")
@@ -620,7 +634,7 @@ impl SyncService {
     #[cfg(not(feature = "qemu"))]
     fn run_update_real(
         &mut self,
-        progress: &mut dyn FnMut(&str, &str),
+        progress: &mut dyn FnMut(&str, &str) -> bool,
         force_all: bool,
         only_book_id: Option<&str>,
     ) {
@@ -671,6 +685,10 @@ impl SyncService {
                 self.apply_update_event(event);
                 let (headline, detail) = describe_update_event(event);
                 self.set_update(&headline, &detail, false, progress);
+            }
+            if self.cancel_requested {
+                flow.cancel();
+                break;
             }
             let mut next = None;
             for action in step.actions {
@@ -880,12 +898,14 @@ impl SyncService {
         headline: &str,
         detail: &str,
         failed: bool,
-        progress: &mut dyn FnMut(&str, &str),
+        progress: &mut dyn FnMut(&str, &str) -> bool,
     ) {
         self.update_headline = String::from(headline);
         self.update_detail = String::from(detail);
         self.update_failed = failed;
-        progress(headline, detail);
+        if !progress(headline, detail) {
+            self.cancel_requested = true;
+        }
     }
 
     /// QEMU mock 一键更新：假书架逐章假进度，逐步
@@ -896,7 +916,7 @@ impl SyncService {
     #[cfg(feature = "qemu")]
     fn run_update_mock(
         &mut self,
-        progress: &mut dyn FnMut(&str, &str),
+        progress: &mut dyn FnMut(&str, &str) -> bool,
         force_all: bool,
         only_book_id: Option<&str>,
     ) {

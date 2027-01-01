@@ -102,6 +102,7 @@ pub mod shape;
 pub mod shelf;
 pub mod state;
 pub mod theme;
+pub mod touch_gesture;
 pub mod ui_geo;
 pub mod wifi;
 
@@ -148,6 +149,7 @@ pub use shelf::{
 };
 pub use state::{Action, Event, ReadingState, State, StateConfig};
 pub use theme::Theme;
+pub use touch_gesture::{Gesture, GestureRecognizer, SwipeDir, TouchPoint};
 pub use wifi::{
     server_address_keyboard, validate_password, validate_server_address, wifi_back_button_rect,
     wifi_row_at, wifi_row_rect, wifi_scan_button_rect, wifi_server_button_rect,

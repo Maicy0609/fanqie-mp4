@@ -17,7 +17,6 @@ pub fn sync_button_rect(index: usize) -> crate::Rect {
     crate::Rect::new(12, 140 + index as u16 * 60, 296, 48)
 }
 
-
 // ---- 触摸目标尺寸（硬下限）----
 /// 所有可点区域的最小高度。
 pub const MIN_TOUCH_TARGET_H: u16 = 48;
@@ -58,10 +57,8 @@ pub const READING_FOOTER_Y: u16 = crate::READING_FOOTER_BASELINE_PX - 14;
 /// 阅读页点按分区：左 1/3 上一页、右 1/3 下一页、中间
 /// 菜单；顶栏/页脚 y 区不参与翻页（docs/ui.md），返回
 /// None 忽略本次点按。
-pub fn classify_reading_tap(x: u16, y: u16) -> Option<TapZone> {
-    if !(READING_TOP_BAR_H..READING_FOOTER_Y).contains(&y) {
-        return None;
-    }
+pub fn classify_reading_tap(x: u16, _y: u16) -> Option<TapZone> {
+    // 热区纵向贯通全屏（审计口径）：顶栏/页脚也参与翻页/菜单。
     if x < PAGE_PREV_ZONE_W {
         Some(TapZone::PrevPage)
     } else if x >= PAGE_NEXT_ZONE_X {
@@ -331,12 +328,7 @@ pub fn home_app_at(x: u16, y: u16) -> Option<crate::AppId> {
 
 /// 占位页「返回主屏」按钮（整宽，高 40px）。
 pub fn placeholder_back_rect() -> Rect {
-    Rect::new(
-        PAGE_MARGIN,
-        392,
-        LCD_WIDTH - 2 * PAGE_MARGIN,
-        BUTTON_H,
-    )
+    Rect::new(PAGE_MARGIN, 392, LCD_WIDTH - 2 * PAGE_MARGIN, BUTTON_H)
 }
 
 /// PIN 管理页按钮：0=更改 PIN，1=关闭 PIN，2=返回设置。
@@ -917,12 +909,7 @@ pub fn search_tap_at(
 
 /// 主屏底部「电源 · 休眠 / 关机」整宽键。
 pub fn home_power_rect() -> Rect {
-    Rect::new(
-        PAGE_MARGIN,
-        404,
-        LCD_WIDTH - 2 * PAGE_MARGIN,
-        BUTTON_H,
-    )
+    Rect::new(PAGE_MARGIN, 404, LCD_WIDTH - 2 * PAGE_MARGIN, BUTTON_H)
 }
 
 /// 电源菜单按钮：0=熄屏休眠，1=关机，2=返回主屏。
@@ -966,7 +953,10 @@ mod tests {
         }
         for i in 0..SETTINGS_ROWS.len() {
             let (x, y, w, h) = settings_row_rect(i);
-            assert_eq!(settings_row_at(x + w / 2, y + h / 2), Some(SETTINGS_ROWS[i]));
+            assert_eq!(
+                settings_row_at(x + w / 2, y + h / 2),
+                Some(SETTINGS_ROWS[i])
+            );
         }
         for i in 0..LIBRARY_PAGE_ROWS {
             let (x, y) = center(library_row_rect(i));
@@ -981,8 +971,8 @@ mod tests {
         assert_eq!(classify_reading_tap(10, 240), Some(TapZone::PrevPage));
         assert_eq!(classify_reading_tap(160, 240), Some(TapZone::Menu));
         assert_eq!(classify_reading_tap(310, 240), Some(TapZone::NextPage));
-        assert_eq!(classify_reading_tap(160, 10), None);
-        assert_eq!(classify_reading_tap(160, 470), None);
+        assert_eq!(classify_reading_tap(160, 10), Some(TapZone::Menu));
+        assert_eq!(classify_reading_tap(310, 470), Some(TapZone::NextPage));
     }
 
     #[test]
@@ -993,4 +983,33 @@ mod tests {
             assert!(sync_button_rect(i).h >= 48);
         }
     }
+}
+
+// ---- 阅读菜单 overlay / 统一返回 / 二次确认 ----
+
+/// 统一返回键：顶栏左上固定位（所有有返回路径的屏共用）。
+pub fn back_button_rect() -> crate::Rect {
+    crate::Rect::new(8, 2, 72, 32)
+}
+
+/// 阅读菜单按钮数：返回书架/目录/字号/设置/关闭。
+pub const READING_MENU_BUTTONS: usize = 5;
+pub fn reading_menu_button_rect(index: usize) -> crate::Rect {
+    crate::Rect::new(40, 120 + index as u16 * 60, 240, 48)
+}
+pub fn reading_menu_button_at(x: u16, y: u16) -> Option<usize> {
+    (0..READING_MENU_BUTTONS).find(|&i| reading_menu_button_rect(i).contains(x, y))
+}
+
+/// 二次确认按钮：0=确认（危险色）/1=取消。
+pub fn confirm_button_rect(index: usize) -> crate::Rect {
+    crate::Rect::new(40, 260 + index as u16 * 60, 240, 48)
+}
+pub fn confirm_button_at(x: u16, y: u16) -> Option<usize> {
+    (0..2).find(|&i| confirm_button_rect(i).contains(x, y))
+}
+
+/// 联网阻塞取消键（下载/搜索进度屏底部整宽）。
+pub fn cancel_button_rect() -> crate::Rect {
+    crate::Rect::new(40, 400, 240, 48)
 }
