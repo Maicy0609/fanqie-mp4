@@ -1580,7 +1580,7 @@ impl Display {
         );
         self.fonts.draw_text(
             &mut self.framebuffer,
-            "‹ 返回",
+            "< 返回",
             i32::from(r.x) + 10,
             i32::from(r.y) + 22,
             15,
@@ -1731,8 +1731,8 @@ impl Display {
                 crate::ui::SettingsRow::Pin
                 | crate::ui::SettingsRow::Wifi
                 | crate::ui::SettingsRow::SyncServer
-                | crate::ui::SettingsRow::Sync => "›",
-                _ => "‹ ›",
+                | crate::ui::SettingsRow::Sync => ">",
+                _ => "< >",
             };
             let mw = self.fonts.text_width(marker, 18);
             self.fonts.draw_text(
