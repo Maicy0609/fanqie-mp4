@@ -392,8 +392,10 @@ impl TapFilter {
 /// 入队规则：
 /// - 状态变化（无点→有点、有点→无点）必入队；
 /// - 按压中坐标移动 ≥2px 入队（Move 识别要轨迹）；
-/// - 按压中静止每 20ms 心跳入队（按下稳定确认的
-///   第二采样、长按计时都要它）；
+/// - 按下变化后的下一个采样立即入队：凑按下稳定
+///   确认的第二采样，Down 在 +4ms 发出而非等 20ms
+///   心跳（旧门控把 Down 拖慢 16ms，体感不灵敏）；
+/// - 按压中静止每 20ms 心跳入队（长按计时要它）；
 /// - 抬起后补空读：无点后 10ms、20ms 各入队一次，
 ///   凑齐抬起确认的 3 次空读 + 20ms 跨度；
 /// - 长时间无点每 100ms 心跳（主循环 tick/长按判定
@@ -404,6 +406,9 @@ pub struct SampleGate {
     last_push_ms: u64,
     /// 抬起后已补的空读次数（0..=2）。
     release_empties: u8,
+    /// 按下变化刚入队，下一个有点采样立即入队凑
+    /// 按下稳定确认（Down 不等 20ms 心跳）。
+    confirm_pending: bool,
     started: bool,
 }
 
@@ -419,6 +424,7 @@ impl SampleGate {
             last_pushed: None,
             last_push_ms: 0,
             release_empties: 2,
+            confirm_pending: false,
             started: false,
         }
     }
@@ -431,7 +437,8 @@ impl SampleGate {
             match (self.last_pushed, sample) {
                 (None, Some(_)) | (Some(_), None) => true,
                 (Some((lx, ly)), Some((x, y))) => {
-                    x.abs_diff(lx) >= 2
+                    self.confirm_pending
+                        || x.abs_diff(lx) >= 2
                         || y.abs_diff(ly) >= 2
                         || now_ms.saturating_sub(self.last_push_ms) >= 20
                 }
@@ -442,6 +449,7 @@ impl SampleGate {
             }
         };
         if push {
+            self.confirm_pending = self.last_pushed.is_none() && sample.is_some();
             if self.last_pushed.is_some() && sample.is_none() {
                 self.release_empties = 0;
             } else if sample.is_none() && self.release_empties < 2 {
@@ -799,10 +807,12 @@ mod tests {
         assert!(!g.should_push(4, N));
         assert!(!g.should_push(50, N));
         assert!(g.should_push(100, N));
-        // 按下变化必入队；静止 20ms 心跳；移动入队。
+        // 按下变化必入队；下一采样立即入队凑稳定确认
+        // （Down +4ms 发出）；其后静止 20ms 心跳；移动入队。
         assert!(g.should_push(104, P));
-        assert!(!g.should_push(108, P));
-        assert!(g.should_push(124, P));
+        assert!(g.should_push(108, P));
+        assert!(!g.should_push(112, P));
+        assert!(g.should_push(128, P));
         assert!(g.should_push(128, Some((110, 200))));
         // 抬起入队 + 10/20ms 补两次空读凑抬起确认。
         assert!(g.should_push(132, N));

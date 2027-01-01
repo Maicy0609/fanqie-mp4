@@ -11,6 +11,14 @@
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
+# tick 1000Hz：触摸采样 4ms/主循环 2ms 切片需要 ms 级
+# 阻塞延迟；默认 100Hz 时 vTaskDelay 最小睡 10ms，
+# std sleep 短睡则忙等饿死 IDLE0 触发 task_wdt。
+# tickless idle 已开，空闲时 tick 中断被抑制。
+# 改此值需删已生成的 sdkconfig 重新生成才生效；
+# 未生效时代码侧 vTaskDelay(>=1 tick) 仍保证不忙等，
+# 只是采样周期实际约 10ms。
+CONFIG_FREERTOS_HZ=1000
 
 # --- CPU 频率：DFS 80~240MHz ---
 # 上电默认 240MHz；运行期 DFS 降到 80MHz 由 power 模块的 PM 配置负责，

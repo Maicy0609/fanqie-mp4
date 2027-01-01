@@ -1374,7 +1374,10 @@ fn reader_main() {
         // 快速排空；否则 2ms 切片等 INT 边沿早醒。
         if !touch.as_ref().is_some_and(|t| t.has_pending()) {
             for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(2));
+                // vTaskDelay 阻塞而非 std sleep(2ms) 忙等：
+                // 后者在 100Hz tick 下占满 CPU 饿死 IDLE0
+                // 触发 task_wdt（与采样线程同病，真机）。
+                util::freertos_delay_ms(2);
                 if touch.as_mut().is_some_and(|t| t.int_edge_pending()) {
                     break;
                 }

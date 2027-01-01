@@ -404,6 +404,13 @@ impl TouchSampler {
             .name("touch-sample".into())
             .stack_size(8192)
             .spawn(move || {
+                // 优先级 3：高于主任务（1）保证渲染/flush
+                // 阻塞期间照常采样，低于 Wi-Fi/系统任务；
+                // std 线程默认优先级 5 没必要。真正治
+                // task_wdt 的是下面 vTaskDelay 阻塞让出
+                // CPU 给 IDLE，降优先级只是不抢系统任务。
+                // SAFETY: NULL = 当前任务，3 在合法范围内。
+                unsafe { sys::vTaskPrioritySet(core::ptr::null_mut(), 3) };
                 let mut gate = reader_core::SampleGate::new();
                 let mut last_warn: Option<Instant> = None;
                 loop {
@@ -434,7 +441,10 @@ impl TouchSampler {
                             queue.push_back((now_ms, sample));
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(SAMPLE_PERIOD_MS));
+                    // 必须 vTaskDelay 阻塞：std sleep(4ms)
+                    // 在 100Hz tick 下忙等不让出，饿死
+                    // IDLE0 触发 task_wdt（真机每 5 秒）。
+                    crate::util::freertos_delay_ms(SAMPLE_PERIOD_MS as u32);
                 }
             });
         if let Err(err) = spawned {
