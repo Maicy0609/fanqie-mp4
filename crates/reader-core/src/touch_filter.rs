@@ -49,6 +49,48 @@
 
 /// 按下稳定所需连续采样数。
 pub const PRESS_CONFIRM_SAMPLES: u8 = 2;
+/// 可疑样本（贴边/多点/area 或 intensity 为 0，见
+/// [`TouchSample::suspect`]）按下确认所需连续采样数。
+/// Maicy 真机偶发幽灵点击，疑排线受压：这类干扰多为
+/// 贴边、多点或无面积/强度的短促报点，4 采样（约
+/// 12ms）内消失即丢弃；真手指贴边点按持续远超
+/// 12ms，只晚约 8ms 发 Down，不误杀。正常样本仍
+/// 2 采样确认，灵敏度不变。
+pub const SUSPECT_CONFIRM_SAMPLES: u8 = 4;
+/// 贴边判定边距（像素）：坐标距屏边 ≤ 此值算贴边。
+/// 屏尺寸由调用方经 [`TouchSample`] 的 suspect 计算
+/// 传入，本模块不写死分辨率。
+pub const EDGE_MARGIN_PX: u16 = 3;
+
+/// 带报告元数据的采样。ST77922 报告块每点带 area 与
+/// intensity（firmware touch.rs），且可多点；旧板
+/// AXS15231B 经 esp_lcd_touch 只有 strength、单点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchSample {
+    pub x: u16,
+    pub y: u16,
+    /// 报告强度（ST77922 intensity / AXS strength）。
+    pub strength: u16,
+    /// 接触面积（ST77922 area；无此字段的驱动填 1）。
+    pub area: u8,
+    /// 本次报告有效点数（>1 多点，排线受压常见）。
+    pub points: u8,
+}
+
+impl TouchSample {
+    /// 是否可疑（幽灵特征）：贴边、多点、或 area/
+    /// intensity 为 0。只延长确认、不直接丢弃，
+    /// 避免误杀真点按（阈值无真机分布数据，不硬砍）。
+    pub fn suspect(&self, width: u16, height: u16) -> bool {
+        self.points > 1
+            || self.area == 0
+            || self.strength == 0
+            || self.x <= EDGE_MARGIN_PX
+            || self.y <= EDGE_MARGIN_PX
+            || self.x + EDGE_MARGIN_PX >= width
+            || self.y + EDGE_MARGIN_PX >= height
+    }
+}
 /// 抬起确认所需连续空读数。
 pub const RELEASE_CONFIRM_SAMPLES: u8 = 3;
 /// 抬起确认还须距最后报点至少这么久（毫秒），防止
@@ -69,7 +111,12 @@ enum State {
     /// 无按压，可接受新候选（冷却另由时间戳判定）。
     Idle,
     /// 已见报点、未达稳定确认；`samples` 为连续近点数。
-    Candidate { x: u16, y: u16, samples: u8 },
+    Candidate {
+        x: u16,
+        y: u16,
+        samples: u8,
+        required: u8,
+    },
     /// 已分发（或被抑制）的按压进行中，等抬起确认。
     /// `dispatched` 区分正常分发与冷却/唤醒抑制，
     /// 仅用于诊断，行为一致：都不再分发。
@@ -220,6 +267,29 @@ impl TapFilter {
     /// 按压至多一次），按压中位移达阈值发 Move，抬起
     /// 确认发 Up（坐标为最后报点）。抑制段不发事件。
     pub fn feed(&mut self, now_ms: u64, sample: Option<(u16, u16)>) -> Option<TouchEvent> {
+        self.feed_inner(now_ms, sample, false)
+    }
+
+    /// 带元数据喂采样：可疑样本（见 [`TouchSample::suspect`]）
+    /// 需 [`SUSPECT_CONFIRM_SAMPLES`] 连续采样才发 Down。
+    /// 已按下后的 Move/Up 不受影响（真滑动贴边不被抑制）。
+    pub fn feed_sample(
+        &mut self,
+        now_ms: u64,
+        sample: Option<TouchSample>,
+        width: u16,
+        height: u16,
+    ) -> Option<TouchEvent> {
+        let suspect = sample.is_some_and(|s| s.suspect(width, height));
+        self.feed_inner(now_ms, sample.map(|s| (s.x, s.y)), suspect)
+    }
+
+    fn feed_inner(
+        &mut self,
+        now_ms: u64,
+        sample: Option<(u16, u16)>,
+        suspect: bool,
+    ) -> Option<TouchEvent> {
         match (self.state, sample) {
             (State::Idle, None) => None,
             (State::Idle, Some((x, y))) => {
@@ -237,7 +307,16 @@ impl TapFilter {
                         at_ms: now_ms,
                     })
                 } else {
-                    self.state = State::Candidate { x, y, samples: 1 };
+                    self.state = State::Candidate {
+                        x,
+                        y,
+                        samples: 1,
+                        required: if suspect {
+                            SUSPECT_CONFIRM_SAMPLES
+                        } else {
+                            PRESS_CONFIRM_SAMPLES
+                        },
+                    };
                     None
                 }
             }
@@ -246,16 +325,35 @@ impl TapFilter {
                 self.state = State::Idle;
                 None
             }
-            (State::Candidate { x, y, samples }, Some((sx, sy))) => {
+            (
+                State::Candidate {
+                    x,
+                    y,
+                    samples,
+                    required,
+                },
+                Some((sx, sy)),
+            ) => {
+                // 可疑特征中途出现（变多点/贴边）也延长确认。
+                let required = if suspect {
+                    required.max(SUSPECT_CONFIRM_SAMPLES)
+                } else {
+                    required
+                };
                 if jumped(x, y, sx, sy) {
                     // 跳变：旧候选作废，以新点重新计数。
                     self.state = State::Candidate {
                         x: sx,
                         y: sy,
                         samples: 1,
+                        required: if suspect {
+                            SUSPECT_CONFIRM_SAMPLES
+                        } else {
+                            PRESS_CONFIRM_SAMPLES
+                        },
                     };
                     None
-                } else if samples + 1 >= PRESS_CONFIRM_SAMPLES {
+                } else if samples + 1 >= required {
                     self.state = Self::pressed(sx, sy, now_ms, true);
                     Some(TouchEvent::Down {
                         x: sx,
@@ -267,6 +365,7 @@ impl TapFilter {
                         x: sx,
                         y: sy,
                         samples: samples + 1,
+                        required,
                     };
                     None
                 }
@@ -406,9 +505,9 @@ pub struct SampleGate {
     last_push_ms: u64,
     /// 抬起后已补的空读次数（0..=2）。
     release_empties: u8,
-    /// 按下变化刚入队，下一个有点采样立即入队凑
-    /// 按下稳定确认（Down 不等 20ms 心跳）。
-    confirm_pending: bool,
+    /// 按下变化后还需立即入队的采样数：凑按下稳定
+    /// 确认（正常 2、可疑 4 采样，Down 不等 20ms 心跳）。
+    confirm_pending: u8,
     started: bool,
 }
 
@@ -424,7 +523,7 @@ impl SampleGate {
             last_pushed: None,
             last_push_ms: 0,
             release_empties: 2,
-            confirm_pending: false,
+            confirm_pending: 0,
             started: false,
         }
     }
@@ -437,7 +536,7 @@ impl SampleGate {
             match (self.last_pushed, sample) {
                 (None, Some(_)) | (Some(_), None) => true,
                 (Some((lx, ly)), Some((x, y))) => {
-                    self.confirm_pending
+                    self.confirm_pending > 0
                         || x.abs_diff(lx) >= 2
                         || y.abs_diff(ly) >= 2
                         || now_ms.saturating_sub(self.last_push_ms) >= 20
@@ -449,7 +548,11 @@ impl SampleGate {
             }
         };
         if push {
-            self.confirm_pending = self.last_pushed.is_none() && sample.is_some();
+            self.confirm_pending = if self.last_pushed.is_none() && sample.is_some() {
+                SUSPECT_CONFIRM_SAMPLES - 1
+            } else {
+                self.confirm_pending.saturating_sub(1)
+            };
             if self.last_pushed.is_some() && sample.is_none() {
                 self.release_empties = 0;
             } else if sample.is_none() && self.release_empties < 2 {
@@ -811,15 +914,86 @@ mod tests {
         // （Down +4ms 发出）；其后静止 20ms 心跳；移动入队。
         assert!(g.should_push(104, P));
         assert!(g.should_push(108, P));
-        assert!(!g.should_push(112, P));
-        assert!(g.should_push(128, P));
-        assert!(g.should_push(128, Some((110, 200))));
+        // 可疑确认要 4 采样：其后两采样也立即入队。
+        assert!(g.should_push(112, P));
+        assert!(g.should_push(116, P));
+        assert!(!g.should_push(120, P));
+        assert!(g.should_push(136, P));
+        assert!(g.should_push(136, Some((110, 200))));
         // 抬起入队 + 10/20ms 补两次空读凑抬起确认。
         assert!(g.should_push(132, N));
         assert!(!g.should_push(136, N));
         assert!(g.should_push(142, N));
         assert!(g.should_push(152, N));
         assert!(!g.should_push(156, N));
+    }
+
+    fn suspect_sample(x: u16, y: u16) -> TouchSample {
+        TouchSample {
+            x,
+            y,
+            strength: 10,
+            area: 5,
+            points: 1,
+        }
+    }
+
+    #[test]
+    fn edge_ghost_burst_discarded_real_edge_tap_passes() {
+        // 贴边 2 采样幽灵尖峰：不发 Down。
+        let mut f = TapFilter::new();
+        for t in [0, 4] {
+            assert!(f
+                .feed_sample(t, Some(suspect_sample(0, 240)), 320, 480)
+                .is_none());
+        }
+        assert!(f.feed_sample(8, None, 320, 480).is_none());
+        assert!(f.is_idle());
+        // 真贴边点按持续 4 采样：Down 正常发出。
+        let mut downs = 0;
+        for t in [100, 104, 108, 112] {
+            downs += matches!(
+                f.feed_sample(t, Some(suspect_sample(1, 240)), 320, 480),
+                Some(TouchEvent::Down { .. })
+            ) as u32;
+        }
+        assert_eq!(downs, 1);
+    }
+
+    #[test]
+    fn multipoint_and_zero_area_need_longer_confirm() {
+        for s in [
+            TouchSample {
+                points: 2,
+                ..suspect_sample(100, 200)
+            },
+            TouchSample {
+                area: 0,
+                ..suspect_sample(100, 200)
+            },
+            TouchSample {
+                strength: 0,
+                ..suspect_sample(100, 200)
+            },
+        ] {
+            let mut f = TapFilter::new();
+            assert!(f.feed_sample(0, Some(s), 320, 480).is_none());
+            assert!(f.feed_sample(4, Some(s), 320, 480).is_none(), "{s:?}");
+            assert!(f.feed_sample(8, Some(s), 320, 480).is_none(), "{s:?}");
+            assert!(matches!(
+                f.feed_sample(12, Some(s), 320, 480),
+                Some(TouchEvent::Down { .. })
+            ));
+        }
+        // 正常样本仍 2 采样 Down，不加延迟。
+        let mut f = TapFilter::new();
+        assert!(f
+            .feed_sample(0, Some(suspect_sample(100, 200)), 320, 480)
+            .is_none());
+        assert!(matches!(
+            f.feed_sample(4, Some(suspect_sample(100, 200)), 320, 480),
+            Some(TouchEvent::Down { .. })
+        ));
     }
 
     #[test]

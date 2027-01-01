@@ -125,6 +125,8 @@ fn send(tx: &std::sync::mpsc::Sender<TouchPoint>, x: u16, y: u16) {
         x: x.min(board::LCD_WIDTH - 1),
         y: y.min(board::LCD_HEIGHT - 1),
         strength: 1,
+        area: 1,
+        points: 1,
     };
     log::info!("qemu inject tap x={} y={}", point.x, point.y);
     let _ = tx.send(point);

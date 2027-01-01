@@ -154,7 +154,7 @@ pub use shelf::{
 };
 pub use state::{Action, Event, ReadingState, State, StateConfig};
 pub use theme::Theme;
-pub use touch_filter::{SampleGate, TapFilter, TouchEvent};
+pub use touch_filter::{SampleGate, TapFilter, TouchEvent, TouchSample};
 pub use touch_gesture::{Gesture, GestureRecognizer, SwipeDir, TouchPoint};
 pub use upload::{UploadEvent, UploadReceiver};
 pub use wifi::{
