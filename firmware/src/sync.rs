@@ -1594,6 +1594,12 @@ fn describe_update_event(event: &UpdateEvent) -> (String, String) {
 #[cfg(feature = "qemu")]
 fn mock_shelf() -> Shelf {
     let mut shelf = Shelf::new();
+    let mut local = LocalBook::new(
+        reader_core::local_import::local_book_id("", "致各位玩家.txt"),
+        String::from("致各位玩家（mock 本地书）"),
+    );
+    local.local_latest_chapter = 866;
+    shelf.add(local);
     let mut a = LocalBook::new(String::from("111"), String::from("山外山（mock）"));
     a.author = Some(String::from("佚名"));
     a.word_count = Some(1_234_567);
@@ -1655,6 +1661,7 @@ fn mock_chapter_text(book_id: &str, chapter_index: u32) -> Option<String> {
         // 搜索加入的演示书：mock 备 3 章正文（非真实正文），
         // 让加书架后能直接进阅读页演示翻页。
         "7143038691944959011" => ("十日终焉", 3),
+        id if reader_core::local_import::is_local_book_id(id) => ("致各位玩家", 866),
         _ => return None,
     };
     if chapter_index >= local {

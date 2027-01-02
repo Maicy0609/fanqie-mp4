@@ -1000,17 +1000,18 @@ fn reader_main() {
                                 d.clear_pressed();
                             }
                             if !swallow_gesture && screen == Screen::Shelf {
+                                let indices =
+                                    shelf_visible_indices(&sync_service, ui_state.shelf_tab);
                                 if let Some(row) = ui::library_row_at(
                                     point.x,
                                     point.y,
-                                    visible_on_page(
-                                        sync_service.shelf_books().len(),
-                                        ui_state.shelf_page,
-                                    ),
+                                    visible_on_page(indices.len(), ui_state.shelf_page),
                                 ) {
-                                    let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
-                                    if let Some(book) =
-                                        sync_service.shelf_books().get(index).cloned()
+                                    if let Some(book) = indices
+                                        .get(ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row)
+                                        .and_then(|&index| {
+                                            sync_service.shelf_books().get(index).cloned()
+                                        })
                                     {
                                         ui_state.pending_delete =
                                             Some((book.book_id.clone(), book.display_title()));
@@ -1056,8 +1057,13 @@ fn reader_main() {
                                 if list_delta != 0 {
                                     match screen {
                                         Screen::Shelf => {
-                                            let pages =
-                                                page_count(sync_service.shelf_books().len());
+                                            let pages = page_count(
+                                                shelf_visible_indices(
+                                                    &sync_service,
+                                                    ui_state.shelf_tab,
+                                                )
+                                                .len(),
+                                            );
                                             ui_state.shelf_page = ui_state
                                                 .shelf_page
                                                 .saturating_add_signed(list_delta as isize)
@@ -1499,10 +1505,12 @@ fn screen_signature(
         },
         Screen::Shelf => {
             sig.tag("shelf");
+            sig.write_bool(ui_state.shelf_tab == ui::ShelfTab::Local);
             let books = sync_service.shelf_books();
-            let pages = books.len().div_ceil(ui::LIBRARY_PAGE_ROWS).max(1);
+            let indices = shelf_visible_indices(sync_service, ui_state.shelf_tab);
+            let pages = indices.len().div_ceil(ui::LIBRARY_PAGE_ROWS).max(1);
             let page = ui_state.shelf_page.min(pages - 1);
-            sig.write_usize(books.len());
+            sig.write_usize(indices.len());
             sig.write_usize(page);
             sig.write_opt_str(
                 ui_state
@@ -1510,10 +1518,11 @@ fn screen_signature(
                     .as_deref()
                     .or_else(|| sync_service.shelf_notice()),
             );
-            for book in books
+            for book in indices
                 .iter()
                 .skip(page * ui::LIBRARY_PAGE_ROWS)
                 .take(ui::LIBRARY_PAGE_ROWS)
+                .map(|&i| &books[i])
             {
                 sig.write_str(&book.book_id);
                 sig.write_str(&book.title);
@@ -1846,8 +1855,8 @@ fn render_screen(
         },
         Screen::Shelf => display.render_shelf(
             sync_service.shelf_books(),
+            ui_state.shelf_tab,
             ui_state.shelf_page,
-            reading.is_some(),
             ui_state
                 .shelf_notice
                 .as_deref()
@@ -2482,6 +2491,8 @@ struct UiState {
     pin_setup: Option<PinSetup>,
     pin_setup_error: Option<String>,
     shelf_page: usize,
+    /// 书架分区（默认本地书：进书架扫 TF 卡直接展示）。
+    shelf_tab: ui::ShelfTab,
     /// 设置页点按反馈横幅（Wi-Fi/服务器不可用等）：
     /// 下一次设置点按先清掉再执行，不长期挡行。
     settings_notice: Option<String>,
@@ -2511,6 +2522,7 @@ impl Default for UiState {
             pin_setup: None,
             pin_setup_error: None,
             shelf_page: 0,
+            shelf_tab: ui::ShelfTab::Local,
             settings_notice: None,
             shelf_notice: None,
             results_page: 0,
@@ -2552,7 +2564,19 @@ fn visible_on_page(total: usize, page: usize) -> usize {
         .min(ui::LIBRARY_PAGE_ROWS)
 }
 
-/// 书架屏点按：搜索/更新/目录/阅读/设置/主屏六键 + 点书打开
+/// 当前书架分区的书在全书架中的下标（本地/在线分区过滤，
+/// 点行/长按/翻页都按这份下标换算，不打开错书）。
+fn shelf_visible_indices(sync_service: &sync::SyncService, tab: ui::ShelfTab) -> Vec<usize> {
+    sync_service
+        .shelf_books()
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| tab.matches(b.is_local_import()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 书架屏点按：本地/在线分区 + 本分区必要按钮 + 点书打开
 /// 本地章节阅读 + 列表翻页。
 /// 「更新」先进更新屏选下载方式（进屏不联网）：同步
 /// 更新每本最多 100 章，或强制下载全部；点下载键才
@@ -2628,60 +2652,53 @@ fn handle_shelf_tap(
     layout: reader_core::LayoutConfig,
     nav: &mut Nav,
 ) -> Screen {
-    let total = sync_service.shelf_books().len();
+    let indices = shelf_visible_indices(sync_service, ui_state.shelf_tab);
+    let total = indices.len();
     let visible = visible_on_page(total, ui_state.shelf_page);
-    match ui::shelf_tap_at(x, y, visible) {
+    match ui::shelf_tap_at(ui_state.shelf_tab, x, y, visible) {
+        Some(ui::ShelfTap::Tab(tab)) => {
+            ui_state.shelf_tab = tab;
+            ui_state.shelf_page = 0;
+            ui_state.shelf_notice = None;
+            if tab == ui::ShelfTab::Local {
+                // 切回本地页顺手重扫：新拷的 txt 直接出现。
+                sync_service.scan_and_import_local_books();
+            }
+            Screen::Shelf
+        }
+        Some(ui::ShelfTap::Rescan) => {
+            if !sync_service.sd_mounted() {
+                ui_state.shelf_notice = Some(String::from("没检测到 TF 卡，插卡后再扫描"));
+            } else {
+                let before = shelf_visible_indices(sync_service, ui::ShelfTab::Local).len();
+                sync_service.scan_and_import_local_books();
+                let after = shelf_visible_indices(sync_service, ui::ShelfTab::Local).len();
+                ui_state.shelf_notice = Some(if after > before {
+                    format!("扫描完成，新导入 {} 本本地书", after - before)
+                } else {
+                    format!("扫描完成，TF 卡本地书共 {after} 本")
+                });
+            }
+            Screen::Shelf
+        }
         Some(ui::ShelfTap::Search) => {
             ui_state.search_notice = None;
             Screen::Search
         }
         Some(ui::ShelfTap::SyncUpdate) => {
-            // 先进更新屏选下载方式（进屏不联网）：同步
-            // 更新每本最多 100 章，或强制下载全部。
             let detail = sync_service.update_choice_detail();
-            sync_service.set_update_message("一键更新", &detail, false);
+            sync_service.set_update_message("更新章节", &detail, false);
             Screen::Update
-        }
-        Some(ui::ShelfTap::Directory) => {
-            if reading.is_some() {
-                // 目录是书架子屏：Nav 不动，跳章/返回阅读
-                // 时才喂 OpenBook（handle_directory_tap）。
-                open_directory(DirectoryOrigin::Shelf, sync_service, ui_state, reading)
-            } else {
-                ui_state.shelf_notice = Some(String::from("尚未打开书籍，点一本书后看目录"));
-                Screen::Shelf
-            }
-        }
-        Some(ui::ShelfTap::Reading) => {
-            if let Some(session) = reading.as_mut() {
-                // 同步更新可能刚下载了新章节，章数以书架为准。
-                if let Some(book) = sync_service
-                    .shelf_books()
-                    .iter()
-                    .find(|b| b.book_id == session.book_id())
-                {
-                    session.set_local_chapters(book.local_latest_chapter);
-                    session.set_remote_chapters(book.remote_latest_chapter);
-                }
-                nav.handle(NavEvent::OpenBook);
-                Screen::Reading
-            } else {
-                // 还没打开过书（或书签恢复失败）：留在书架
-                // 提示点书，不进空阅读页、也不惊动 Nav。
-                ui_state.shelf_notice = Some(String::from("尚未打开书籍，点一本书开始阅读"));
-                Screen::Shelf
-            }
         }
         Some(ui::ShelfTap::Settings) => {
             nav.handle(NavEvent::OpenSettings);
             Screen::Settings
         }
-        Some(ui::ShelfTap::Home) => Screen::from_nav(nav.handle(NavEvent::Back).screen),
         Some(ui::ShelfTap::Row(row)) => {
-            let index = ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row;
-            // 点书真开本地章节（reading 分支）；shelf-titles
-            // 的 display_title 兜底在 open_book/恢复里保留，
-            // 书名还没补齐时提示与阅读页标题不空白。
+            let Some(&index) = indices.get(ui_state.shelf_page * ui::LIBRARY_PAGE_ROWS + row)
+            else {
+                return Screen::Shelf;
+            };
             let dest = open_book(index, sync_service, ui_state, reading, layout);
             if dest == Screen::Reading {
                 nav.handle(NavEvent::OpenBook);

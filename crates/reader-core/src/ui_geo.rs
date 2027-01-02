@@ -668,40 +668,62 @@ pub fn upload_tap_at(x: u16, y: u16) -> Option<UploadTap> {
 
 // ---- 书架 / 搜索结果 / 一键更新屏几何 ----
 //
-// 三屏共用一套列表几何（画的和点的是同一套）：
-//   顶栏（30px）→ 操作按钮行（40px）→ 提示行（不可点）
-//   → 列表 6 行（行高 44px，间距 6）→ 翻页按钮行（40px）。
-// 书架操作行六键：搜索 / 更新 / 目录 / 阅读 / 设置 / 主屏；
-// 搜索结果操作行一键整宽：返回书架。点结果行 = 一键加入
-// 本地书架；点书架行 = 打开进阅读页。
+// 书架逻辑（Maicy 2027-01-02 定）：默认「本地书」页，进书架
+// 自动扫 TF 卡已有 .txt 并直接展示；「在线书」页只放搜索加入
+// /下载的书。两页按钮各减到必要：
+//   本地书：重新扫描 TF 卡 / 设置
+//   在线书：搜索新书 / 更新章节 / 设置
+// 目录在阅读菜单、回主屏用统一返回键、点书直接阅读，
+// 不再在书架堆目录/阅读/主屏键。
 
 use crate::Rect;
 
+/// 书架分区：本地书（TF 卡 .txt 导入）/ 在线书（搜索加入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShelfTab {
+    #[default]
+    Local,
+    Online,
+}
+
+impl ShelfTab {
+    /// 这本书属于本分区吗（本地导入书只进本地页）。
+    pub fn matches(self, is_local_import: bool) -> bool {
+        matches!(
+            (self, is_local_import),
+            (ShelfTab::Local, true) | (ShelfTab::Online, false)
+        )
+    }
+}
+
 /// 列表每页行数。
 pub const LIBRARY_PAGE_ROWS: usize = 4;
-/// 列表行高（44px，书名+作者/章数两行字）。
+/// 列表行高（56px，书名+来源/章数两行字）。
 pub const LIBRARY_ROW_H: u16 = 56;
 const LIBRARY_ROW_STRIDE: u16 = LIBRARY_ROW_H + 8;
 const LIBRARY_ROWS_Y0: u16 = 170;
 
-/// 操作按钮行第 `index` 个（书架 6 键：搜索/更新/目录/
-/// 阅读/设置/主屏，每键 47×40px、间距 6；320px 宽排
-/// 6 键只能到 47px 宽，两字标签放得下）。
-/// 「目录」进当前打开书的目录（未打开书时提示先点书）、
-/// 「阅读」回上次阅读页、「主屏」回主屏网格——出口都要
-/// 在书架一眼可见，不能藏进手势。
-pub fn shelf_action_rect(index: usize) -> Rect {
-    // 真机反馈六键一排太挤（47px 宽）：两行三大键，
-    // 顺序不变（搜索/更新/目录 / 阅读/设置/主屏）。
-    three_button_rect(index % 3, if index < 3 { 40 } else { 98 })
+/// 分区切换键：0=本地书，1=在线书。
+pub fn shelf_tab_rect(index: usize) -> Rect {
+    Rect::new(12 + index as u16 * 152, 40, 144, BUTTON_H)
 }
 
-/// 搜索结果「返回书架」整宽按钮（与操作行同 y）。
+/// 当前分区操作键几何。本地页 2 键（重新扫描 TF 卡宽键+
+/// 设置），在线页 3 键（搜索新书/更新章节/设置）。
+pub fn shelf_action_rect(tab: ShelfTab, index: usize) -> Rect {
+    match (tab, index) {
+        (ShelfTab::Local, 0) => Rect::new(12, 98, 194, BUTTON_H),
+        (ShelfTab::Local, _) => Rect::new(216, 98, 92, BUTTON_H),
+        (ShelfTab::Online, _) => three_button_rect(index, 98),
+    }
+}
+
+/// 搜索结果「返回书架」整宽按钮（与分区行同 y）。
 pub fn results_back_rect() -> Rect {
     Rect::new(12, 40, LCD_WIDTH - 24, BUTTON_H)
 }
 
-/// 列表第 `visible` 行区域（整宽留 8px 边距）。
+/// 列表第 `visible` 行区域（整宽留 12px 边距）。
 pub fn library_row_rect(visible: usize) -> Rect {
     Rect::new(
         12,
@@ -725,35 +747,34 @@ pub fn library_row_at(x: u16, y: u16, visible_count: usize) -> Option<usize> {
 /// 书架屏一次点按的语义，main 按此分发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShelfTap {
+    /// 切分区（本地书/在线书）。
+    Tab(ShelfTab),
+    /// 本地页：重新扫描 TF 卡 .txt 导入。
+    Rescan,
+    /// 在线页：搜索新书。
     Search,
+    /// 在线页：更新已加入书的章节。
     SyncUpdate,
-    /// 进当前打开书的目录（列表/跳章）；未打开书只提示。
-    Directory,
-    /// 回上次阅读页（书签偏移）。
-    Reading,
     Settings,
-    /// 回主屏网格。
-    Home,
-    /// 点中本页第几行（main 换算成书架下标）。
+    /// 点中本页第几行（main 按分区换算成书架下标）。
     Row(usize),
     PrevPage,
     NextPage,
 }
 
-pub fn shelf_tap_at(x: u16, y: u16, visible_count: usize) -> Option<ShelfTap> {
-    for (index, tap) in [
-        ShelfTap::Search,
-        ShelfTap::SyncUpdate,
-        ShelfTap::Directory,
-        ShelfTap::Reading,
-        ShelfTap::Settings,
-        ShelfTap::Home,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if shelf_action_rect(index).contains(x, y) {
-            return Some(tap);
+pub fn shelf_tap_at(tab: ShelfTab, x: u16, y: u16, visible_count: usize) -> Option<ShelfTap> {
+    for (index, target) in [ShelfTab::Local, ShelfTab::Online].into_iter().enumerate() {
+        if shelf_tab_rect(index).contains(x, y) {
+            return Some(ShelfTap::Tab(target));
+        }
+    }
+    let actions: &[ShelfTap] = match tab {
+        ShelfTab::Local => &[ShelfTap::Rescan, ShelfTap::Settings],
+        ShelfTab::Online => &[ShelfTap::Search, ShelfTap::SyncUpdate, ShelfTap::Settings],
+    };
+    for (index, tap) in actions.iter().enumerate() {
+        if shelf_action_rect(tab, index).contains(x, y) {
+            return Some(*tap);
         }
     }
     if library_page_button_rect(0).contains(x, y) {
@@ -988,10 +1009,26 @@ mod tests {
             let (x, y) = center(download_prompt_button_rect(i));
             assert!(download_prompt_choice_at(x, y).is_some());
         }
-        for i in 0..6 {
-            let (x, y) = center(shelf_action_rect(i));
-            assert!(shelf_tap_at(x, y, 0).is_some(), "shelf action {i}");
+        for tab in [ShelfTab::Local, ShelfTab::Online] {
+            let actions = if tab == ShelfTab::Local { 2 } else { 3 };
+            for i in 0..actions {
+                let (x, y) = center(shelf_action_rect(tab, i));
+                assert!(
+                    shelf_tap_at(tab, x, y, 0).is_some(),
+                    "shelf {tab:?} action {i}"
+                );
+            }
         }
+        for (i, tab) in [ShelfTab::Local, ShelfTab::Online].into_iter().enumerate() {
+            let (x, y) = center(shelf_tab_rect(i));
+            assert_eq!(
+                shelf_tap_at(ShelfTab::Local, x, y, 0),
+                Some(ShelfTap::Tab(tab))
+            );
+        }
+        assert!(ShelfTab::Local.matches(true) && !ShelfTab::Local.matches(false));
+        assert!(ShelfTab::Online.matches(false) && !ShelfTab::Online.matches(true));
+        assert_eq!(ShelfTab::default(), ShelfTab::Local);
         for i in 0..SETTINGS_ROWS.len() {
             let (x, y, w, h) = settings_row_rect(i);
             assert_eq!(

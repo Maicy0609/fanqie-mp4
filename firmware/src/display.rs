@@ -2716,54 +2716,78 @@ impl Display {
         }
     }
 
-    /// 本地书架屏：操作行（搜索/更新/目录/阅读/设置/主屏）+
-    /// 提示行 + 书列表（书名/作者/本地章数/远端章数，
-    /// 行高 44px）+ 翻页行。几何在 ui 模块与命中共用。
+    /// 书架屏：本地书/在线书分区切换（默认本地，进书架已
+    /// 自动扫 TF 卡 .txt）+ 本分区必要按钮 + 书列表 + 翻页。
+    /// 几何在 ui 模块与命中共用。
     pub fn render_shelf(
         &mut self,
         books: &[reader_core::shelf::LocalBook],
+        tab: crate::ui::ShelfTab,
         page: usize,
-        has_current_book: bool,
         notice: Option<&str>,
     ) {
-        // 门控外绘制改帧缓冲：作废签名基线（见 redraw_gate 字段注释）。
         self.redraw_gate.invalidate();
         self.framebuffer.fill(self.theme.bg565());
-        self.draw_top_bar("本地书架");
-        for (index, label) in ["搜索", "更新", "目录", "阅读", "设置", "主屏"]
-            .iter()
-            .enumerate()
-        {
-            // 无当前书时目录/阅读置灰（点按仍给提示）。
-            if !has_current_book && (index == 2 || index == 3) {
-                self.draw_button_disabled(crate::ui::shelf_action_rect(index), label);
-            } else {
-                self.draw_button(crate::ui::shelf_action_rect(index), label, index == 1);
-            }
+        self.draw_top_bar("书架");
+        for (index, label) in ["本地书", "在线书"].iter().enumerate() {
+            let selected = (index == 0) == (tab == crate::ui::ShelfTab::Local);
+            self.draw_button(crate::ui::shelf_tab_rect(index), label, selected);
         }
-        let pages = books.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
+        let actions: &[&str] = match tab {
+            crate::ui::ShelfTab::Local => &["重新扫描 TF 卡", "设置"],
+            crate::ui::ShelfTab::Online => &["搜索新书", "更新章节", "设置"],
+        };
+        for (index, label) in actions.iter().enumerate() {
+            self.draw_button(crate::ui::shelf_action_rect(tab, index), label, false);
+        }
+        let visible: Vec<&reader_core::shelf::LocalBook> = books
+            .iter()
+            .filter(|b| tab.matches(b.is_local_import()))
+            .collect();
+        let pages = visible.len().div_ceil(crate::ui::LIBRARY_PAGE_ROWS).max(1);
         let page = page.min(pages - 1);
         let hint = match notice {
             Some(text) => text.to_string(),
-            None => format!("共 {} 本 · 第 {}/{} 页", books.len(), page + 1, pages),
+            None => match tab {
+                crate::ui::ShelfTab::Local => {
+                    format!(
+                        "TF 卡本地书 {} 本 · 第 {}/{} 页",
+                        visible.len(),
+                        page + 1,
+                        pages
+                    )
+                }
+                crate::ui::ShelfTab::Online => {
+                    format!("在线书 {} 本 · 第 {}/{} 页", visible.len(), page + 1, pages)
+                }
+            },
         };
         let hint = self.truncate(&hint, 13, 288);
         self.draw_centered(&hint, 162, 14, self.theme.muted565());
-        if books.is_empty() {
-            self.draw_centered("书架是空的", 252, 22, self.theme.ink565());
-            self.draw_centered("点「搜索」找书加入书架", 288, 15, self.theme.muted565());
-            self.draw_centered(
-                "或把 txt 放 TF 卡根目录，进书架自动导入",
-                314,
-                13,
-                self.theme.muted565(),
-            );
+        if visible.is_empty() {
+            match tab {
+                crate::ui::ShelfTab::Local => {
+                    self.draw_centered("TF 卡里还没有小说", 252, 22, self.theme.ink565());
+                    self.draw_centered("把 .txt 放 TF 卡根目录", 288, 15, self.theme.muted565());
+                    self.draw_centered(
+                        "点「重新扫描 TF 卡」就会出现在这里",
+                        314,
+                        13,
+                        self.theme.muted565(),
+                    );
+                }
+                crate::ui::ShelfTab::Online => {
+                    self.draw_centered("还没有在线书", 252, 22, self.theme.ink565());
+                    self.draw_centered("点「搜索新书」找书加入", 288, 15, self.theme.muted565());
+                    self.draw_centered("下载的章节在这里看", 314, 13, self.theme.muted565());
+                }
+            }
         }
-        for visible in 0..crate::ui::LIBRARY_PAGE_ROWS {
-            let Some(book) = books.get(page * crate::ui::LIBRARY_PAGE_ROWS + visible) else {
+        for slot in 0..crate::ui::LIBRARY_PAGE_ROWS {
+            let Some(book) = visible.get(page * crate::ui::LIBRARY_PAGE_ROWS + slot) else {
                 break;
             };
-            let row = crate::ui::library_row_rect(visible);
+            let row = crate::ui::library_row_rect(slot);
             self.framebuffer.fill_rounded_rect(
                 i32::from(row.x),
                 i32::from(row.y),
@@ -2780,8 +2804,6 @@ impl Display {
                 reader_core::theme::radius::CARD,
                 self.theme.border565(),
             );
-            // 缺书名回退标注过的 book_id（账号书架补齐前/
-            // 补齐失败时仍能认出是哪本，不画空白行）。
             let title = book.display_title();
             let title = self.truncate(&title, 18, i32::from(row.w) - 32);
             self.fonts.draw_text(
@@ -2793,14 +2815,14 @@ impl Display {
                 self.theme.ink565(),
             );
             let detail = if book.is_local_import() {
-                format!("本地导入 · {} 章", book.local_latest_chapter)
+                format!("TF 卡本地书 · {} 章", book.local_latest_chapter)
             } else {
                 let remote = book
                     .remote_latest_chapter
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "--".to_string());
                 format!(
-                    "{} · 本地 {} 章 / 远端 {} 章",
+                    "{} · 已下载 {} / 共 {} 章",
                     book.author.as_deref().unwrap_or("作者待补"),
                     book.local_latest_chapter,
                     remote
@@ -3732,26 +3754,6 @@ impl Display {
             baseline,
             px,
             color,
-        );
-    }
-
-    fn draw_button_disabled(&mut self, rect: reader_core::Rect, label: &str) {
-        self.framebuffer.fill_rounded_rect(
-            i32::from(rect.x),
-            i32::from(rect.y),
-            i32::from(rect.w),
-            i32::from(rect.h),
-            reader_core::theme::radius::BUTTON,
-            self.theme.nav_bg565(),
-        );
-        let w = self.fonts.text_width(label, 17);
-        self.fonts.draw_text(
-            &mut self.framebuffer,
-            label,
-            i32::from(rect.x) + (i32::from(rect.w) - w) / 2,
-            i32::from(rect.y) + 31,
-            17,
-            self.theme.muted565(),
         );
     }
 
