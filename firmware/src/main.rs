@@ -535,18 +535,7 @@ fn reader_main() {
                         }
                     };
                     #[cfg(not(feature = "qemu"))]
-                    let event = tap_filter.feed_sample(
-                        sample_ms,
-                        sample.map(|p| reader_core::TouchSample {
-                            x: p.x,
-                            y: p.y,
-                            strength: p.strength,
-                            area: p.area,
-                            points: p.points,
-                        }),
-                        board::LCD_WIDTH,
-                        board::LCD_HEIGHT,
-                    );
+                    let event = tap_filter.feed(sample_ms, sample.map(|p| (p.x, p.y)));
                     // 统一口径：Down 只反馈，Tap 在 Up 确认
                     // （阅读屏旧 Down 即翻页会吞滑动，已改）；
                     // Swipe 达阈值即触发；长按 tick 判定。

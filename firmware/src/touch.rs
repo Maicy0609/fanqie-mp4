@@ -55,11 +55,6 @@ pub struct TouchPoint {
     pub x: u16,
     pub y: u16,
     pub strength: u16,
-    /// 接触面积（ST77922 area；旧板无此字段填 1，
-    /// 免幽灵判定把旧板全判可疑）。
-    pub area: u8,
-    /// 本次报告有效点数（幽灵判定：多点可疑）。
-    pub points: u8,
 }
 
 pub struct Touch<'d> {
@@ -284,8 +279,6 @@ impl<'d> Touch<'d> {
                     x: points[0].x,
                     y: points[0].y,
                     strength: points[0].strength,
-                    area: 1,
-                    points: count,
                 }))
             }
         }
@@ -305,30 +298,18 @@ impl<'d> Touch<'d> {
             let mut report = [0u8; 40];
             let len = self.max_touches as usize * 8;
             read_reg(self.dev, 0x0014, &mut report[..len])?;
-            // 数有效点数（多点是排线受压幽灵特征之一），
-            // 坐标取第一个有效点（与旧行为一致）。
-            let mut first: Option<TouchPoint> = None;
-            let mut points = 0u8;
             for chunk in report[..len].chunks_exact(8) {
                 if chunk[0] & 0x80 != 0 {
-                    points += 1;
-                    if first.is_none() {
-                        let x = ((chunk[0] as u16 & 0x3F) << 8) | chunk[1] as u16;
-                        let y = ((chunk[2] as u16) << 8) | chunk[3] as u16;
-                        first = Some(TouchPoint {
-                            x: x.min(board::LCD_WIDTH - 1),
-                            y: y.min(board::LCD_HEIGHT - 1),
-                            strength: chunk[5] as u16,
-                            area: chunk[4],
-                            points: 0, // 下面回填总数
-                        });
-                    }
+                    let x = ((chunk[0] as u16 & 0x3F) << 8) | chunk[1] as u16;
+                    let y = ((chunk[2] as u16) << 8) | chunk[3] as u16;
+                    return Ok(Some(TouchPoint {
+                        x: x.min(board::LCD_WIDTH - 1),
+                        y: y.min(board::LCD_HEIGHT - 1),
+                        strength: chunk[5] as u16,
+                    }));
                 }
             }
-            Ok(first.map(|mut p| {
-                p.points = points;
-                p
-            }))
+            Ok(None)
         }
     }
 
@@ -432,9 +413,6 @@ impl TouchSampler {
                 unsafe { sys::vTaskPrioritySet(core::ptr::null_mut(), 3) };
                 let mut gate = reader_core::SampleGate::new();
                 let mut last_warn: Option<Instant> = None;
-                // 幽灵特征日志：报点段起止与元数据，
-                // 短段（<30ms）多半幽灵，真机复现时对表。
-                let mut press_start: Option<(u64, TouchPoint)> = None;
                 loop {
                     if touch.int_edge_pending() {
                         e.store(true, Ordering::Relaxed);
@@ -451,20 +429,6 @@ impl TouchSampler {
                             None
                         }
                     };
-                    match (press_start, sample) {
-                        (None, Some(p)) => press_start = Some((now_ms, p)),
-                        (Some((t0, p0)), None) => {
-                            let dur = now_ms.saturating_sub(t0);
-                            if dur < 30 || p0.points > 1 || p0.area == 0 || p0.strength == 0 {
-                                log::info!(
-                                    "touch ghost? dur={}ms x={} y={} area={} intensity={} points={}",
-                                    dur, p0.x, p0.y, p0.area, p0.strength, p0.points
-                                );
-                            }
-                            press_start = None;
-                        }
-                        _ => {}
-                    }
                     l.store(
                         sample.map_or(0, |p| 0x8000_0000 | ((p.x as u32) << 16) | p.y as u32),
                         Ordering::Relaxed,
@@ -525,8 +489,6 @@ impl TouchSampler {
             x: (packed >> 16) as u16 & 0x7FFF,
             y: packed as u16,
             strength: 0,
-            area: 1,
-            points: 1,
         })
     }
 }
