@@ -3428,9 +3428,9 @@ fn ensure_wifi(
     }
     #[cfg(not(feature = "qemu"))]
     {
-        if !sync_service.has_config() {
-            return Err(String::from("请先在设置里填同步服务器地址"));
-        }
+        // 无同步服务器地址 = 板载直连模式（搜索直连上游），
+        // 不再拦截；一键更新仍需服务器，run_update 内明示。
+        let _ = sync_service;
         let Some(service) = wifi_service else {
             return Err(String::from("Wi-Fi 不可用"));
         };
@@ -3549,7 +3549,7 @@ fn search_precondition(
             Some("未连 Wi-Fi：搜索时自动连已存网络，或先到设置连接")
         }
         Some(service) if service.server_address().is_none() => {
-            Some("未设同步服务器：先到设置填写地址")
+            Some("板载直连模式：搜索直连番茄，无需同步服务器")
         }
         _ => {
             let _ = sync_service;

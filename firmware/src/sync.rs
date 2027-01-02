@@ -159,6 +159,15 @@ impl SyncService {
         // 开机扫描 TF 卡直接拷入的 .txt 本地书并导入书架
         // （根目录/books/book，见 reader-core local_import）。
         service.scan_and_import_local_books();
+        #[cfg(feature = "qemu")]
+        {
+            // QEMU 无 Wi-Fi：开机跑一遍板载直连 mock 全链
+            // （签名->搜索->目录->正文解密）自检，日志为据。
+            match direct::qemu_mock_direct_chain("十日终焉") {
+                Ok(hits) => log::info!("direct: qemu selftest ok hits={}", hits.len()),
+                Err(e) => log::error!("direct: qemu selftest FAILED: {e}"),
+            }
+        }
         service
     }
 
@@ -452,12 +461,6 @@ impl SyncService {
         self.shelf_notice.as_deref()
     }
 
-    /// 服务器地址是否已配置（联网前先拦，免得白连 Wi-Fi）。
-    #[cfg(not(feature = "qemu"))]
-    pub fn has_config(&self) -> bool {
-        self.flow.config().is_some()
-    }
-
     /// 读一章本地正文（阅读页打开/跨章翻页时调用）。
     /// 返回存储格式原文（标题行+空行+段落），标题拆分与
     /// 分页在 reader-core。无卡/无此章文件/读失败都返回
@@ -604,19 +607,28 @@ impl SyncService {
     pub fn search(&mut self, query: &str) -> Result<usize, String> {
         #[cfg(feature = "qemu")]
         {
-            let _ = query;
+            // QEMU 无 Wi-Fi：mock 传输跑板载直连全链
+            // （签名->搜索->目录->正文解密），结果进结果屏。
             self.search_query = String::from(query);
-            self.search_hits = mock_search_hits();
-            log::info!("sync: qemu mock search -> {} hits", self.search_hits.len());
+            self.search_hits = direct::qemu_mock_direct_chain(query)?;
+            log::info!(
+                "sync: qemu direct mock chain -> {} hits",
+                self.search_hits.len()
+            );
             return Ok(self.search_hits.len());
         }
         #[cfg(not(feature = "qemu"))]
         {
-            let config = self.config_or_err()?;
-            let request = config.search_request(query).map_err(|e| e.message())?;
             log::info!("sync: search query_chars={}", query.chars().count());
-            let (status, body) = execute_http(&request)?;
-            let hits = parse_search(status, &body).map_err(|e| e.message())?;
+            let hits = match self.flow.config().cloned() {
+                Some(config) => {
+                    let request = config.search_request(query).map_err(|e| e.message())?;
+                    let (status, body) = execute_http(&request)?;
+                    parse_search(status, &body).map_err(|e| e.message())?
+                }
+                // 无同步服务器地址 = 板载直连模式。
+                None => direct::search_direct(query)?,
+            };
             self.search_query = String::from(query);
             self.search_hits = hits;
             log::info!("sync: search -> {} hits", self.search_hits.len());
@@ -1619,35 +1631,6 @@ fn mock_shelf() -> Shelf {
     shelf
 }
 
-#[cfg(feature = "qemu")]
-fn mock_search_hits() -> Vec<SearchHit> {
-    vec![
-        // 首条与 2026-12-26 真实联调搜索「十日终焉」数据一致，
-        // 供 QEMU 端到端演示搜索→加书架→阅读；正文仍 mock。
-        SearchHit {
-            book_id: String::from("7143038691944959011"),
-            title: String::from("十日终焉"),
-            author: Some(String::from("杀虫队队员")),
-            word_count: Some(3_201_288),
-            chapter_count: Some(1496),
-        },
-        SearchHit {
-            book_id: String::from("555"),
-            title: String::from("江湖夜雨十年灯（mock）"),
-            author: None,
-            word_count: None,
-            chapter_count: Some(88),
-        },
-        SearchHit {
-            book_id: String::from("111"),
-            title: String::from("山外山（mock）"),
-            author: Some(String::from("佚名")),
-            word_count: Some(1_234_567),
-            chapter_count: Some(12),
-        },
-    ]
-}
-
 /// QEMU mock 章节正文：与 mock 书架的本地章数对齐
 /// （111 本地 10 章、222 本地 5 章、333 本地 0 章），
 /// 存储格式与真机落盘一致（标题行+空行+段落逐行）。
@@ -1682,4 +1665,285 @@ fn mock_chapter_text(book_id: &str, chapter_index: u32) -> Option<String> {
         text.push('\n');
     }
     Some(text)
+}
+
+/// 板载直连执行层：direct-client 纯逻辑 + esp-idf-svc
+/// 阻塞 HTTP/mbedTLS + esp_random 熵 + SNTP 时钟 +
+/// NVS 单设备身份。无同步服务器地址时搜索走这里；
+/// 目录/正文直连下载尚未接一键更新（先模拟器跑通，
+/// docs/direct-mode.md）。QEMU 无 Wi-Fi 走 mock 传输
+/// 跑同一条链并如实标注。
+#[cfg_attr(feature = "qemu", allow(dead_code))]
+mod direct {
+    use super::*;
+    use direct_client::{
+        register_device, BlockingTransport, DeviceIdentity, DirectClient, DirectError,
+        HttpRequest as DirectRequest, HttpResponse as DirectResponse, RegisterEntropy, SignEntropy,
+    };
+
+    const KEY_DIRECT_DEVICE: &core::ffi::CStr = c"direct_dev";
+
+    pub struct EspTransport;
+
+    impl BlockingTransport for EspTransport {
+        fn execute(&mut self, request: &DirectRequest) -> Result<DirectResponse, DirectError> {
+            let connection = EspHttpConnection::new(&Configuration {
+                timeout: Some(HTTP_TIMEOUT),
+                follow_redirects_policy: FollowRedirectsPolicy::FollowNone,
+                buffer_size: Some(4096),
+                ..Default::default()
+            })
+            .map_err(|e| {
+                log::warn!("direct: http init failed: {e:?}");
+                DirectError::Transport(String::from("网络初始化失败"))
+            })?;
+            let mut client = Client::wrap(connection);
+            let headers: Vec<(&str, &str)> = request
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let method = if request.method == "POST" {
+                Method::Post
+            } else {
+                Method::Get
+            };
+            let mut req = client
+                .request(method, &request.url, &headers)
+                .map_err(|e| {
+                    log::warn!("direct: http start failed: {e:?}");
+                    DirectError::Transport(String::from("连不上番茄服务器，请检查 Wi-Fi"))
+                })?;
+            if let Some(body) = &request.body {
+                req.write_all(body).map_err(|e| {
+                    log::warn!("direct: http write failed: {e:?}");
+                    DirectError::Transport(String::from("发送请求失败"))
+                })?;
+            }
+            let mut response = req.submit().map_err(|e| {
+                log::warn!("direct: http submit failed: {e:?}");
+                DirectError::Transport(String::from("番茄服务器无响应，请稍后再试"))
+            })?;
+            let status = response.status();
+            let reserve = response
+                .content_len()
+                .map(|len| len.min(1024 * 1024) as usize)
+                .unwrap_or(16 * 1024);
+            let mut body = Vec::with_capacity(reserve);
+            let mut chunk = vec![0u8; 4096];
+            loop {
+                let read = response.read(&mut chunk).map_err(|e| {
+                    log::warn!("direct: http read failed: {e:?}");
+                    DirectError::Transport(String::from("读取响应失败"))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                if body.len() + read > MAX_RESPONSE_BYTES {
+                    return Err(DirectError::Transport(String::from("响应过大，已中止")));
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Ok(DirectResponse { status, body })
+        }
+    }
+
+    fn fill_random(buf: &mut [u8]) {
+        // SAFETY: esp_fill_random 写满传入缓冲。
+        unsafe {
+            esp_idf_svc::sys::esp_fill_random(
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len(),
+            );
+        }
+    }
+
+    fn random_array<const N: usize>() -> [u8; N] {
+        let mut buf = [0u8; N];
+        fill_random(&mut buf);
+        buf
+    }
+
+    /// 签名要真实墙钟：先 SNTP 对时（最多等约 5 秒），
+    /// 对不上就报错不发签名请求（错时间戳必被上游拒，
+    /// 还白耗风控额度）。
+    fn now_secs_synced() -> Result<i64, String> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        };
+        // 2024-01-01 之后视为已对时。
+        if now() > 1_704_067_200 {
+            return Ok(now());
+        }
+        let sntp = esp_idf_svc::sntp::EspSntp::new_default()
+            .map_err(|e| format!("对时初始化失败：{e:?}"))?;
+        for _ in 0..50 {
+            if sntp.get_sync_status() == esp_idf_svc::sntp::SyncStatus::Completed
+                && now() > 1_704_067_200
+            {
+                return Ok(now());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(String::from("网络对时失败，直连签名需要准确时间，请重试"))
+    }
+
+    fn sign_entropy() -> Result<SignEntropy, String> {
+        Ok(SignEntropy {
+            timestamp_secs: now_secs_synced()?,
+            ladon_random: random_array(),
+            argus_rand: i32::from_le_bytes(random_array()),
+            gorgon_random: random_array(),
+        })
+    }
+
+    fn load_identity() -> Option<DeviceIdentity> {
+        match crate::wifi::get_blob(KEY_DIRECT_DEVICE) {
+            Ok(Some(bytes)) => core::str::from_utf8(&bytes)
+                .ok()
+                .and_then(DeviceIdentity::parse),
+            _ => None,
+        }
+    }
+
+    fn save_identity(id: &DeviceIdentity) {
+        if let Err(e) = crate::wifi::set_blob(KEY_DIRECT_DEVICE, id.serialize().as_bytes()) {
+            log::warn!("direct: save device identity failed: {e:?}");
+        }
+    }
+
+    /// 拿直连客户端：有持久化身份直接用，没有才注册
+    /// 一次并存 NVS（注册失败不重试整链，防风控）。
+    fn client() -> Result<DirectClient, String> {
+        if let Some(id) = load_identity() {
+            log::info!("direct: reuse persisted device identity");
+            return DirectClient::new(id).map_err(|e| e.message());
+        }
+        log::info!("direct: registering single device identity");
+        let entropy = RegisterEntropy {
+            sign: sign_entropy()?,
+            tt_random32: random_array(),
+            register_iv: random_array(),
+            openudid_bytes: random_array(),
+            cdid_bytes: random_array(),
+            uuid_bytes: random_array(),
+            mac_bytes: random_array(),
+            rom_bytes: random_array(),
+        };
+        let mut transport = EspTransport;
+        let id = register_device(&mut transport, &entropy).map_err(|e| e.message())?;
+        save_identity(&id);
+        DirectClient::new(id).map_err(|e| e.message())
+    }
+
+    pub fn search_direct(query: &str) -> Result<Vec<SearchHit>, String> {
+        let client = client()?;
+        let mut transport = EspTransport;
+        client
+            .search(&mut transport, query, &sign_entropy()?)
+            .map_err(|e| e.message())
+    }
+
+    /// QEMU mock 直连全链：固定测试身份 + 录制形状响应，
+    /// 真跑签名装配/搜索解析/目录解析/正文 AES 解密，
+    /// 日志逐段标注 mock。返回搜索结果进结果屏截图。
+    #[cfg(feature = "qemu")]
+    pub fn qemu_mock_direct_chain(query: &str) -> Result<Vec<SearchHit>, String> {
+        struct MockTransport {
+            chapter_b64: String,
+        }
+        impl BlockingTransport for MockTransport {
+            fn execute(&mut self, req: &DirectRequest) -> Result<DirectResponse, DirectError> {
+                for name in ["x-argus", "x-ladon", "x-khronos"] {
+                    if !req.headers.iter().any(|(k, _)| k == name) {
+                        return Err(DirectError::Malformed(format!("mock: missing {name}")));
+                    }
+                }
+                let body = if req.url.contains("/search/tab/") {
+                    log::info!("direct: qemu mock search (signed, no network)");
+                    "{\"code\":0,\"data\":{\"search_tabs\":[{\"tab_type\":3,\"data\":[{\"book_data\":[{\"book_id\":\"7143038691944959011\",\"book_name\":\"十日终焉\",\"author\":\"杀虫队队员\",\"word_number\":\"3201288\",\"serial_count\":\"1496\"}]}]}]}}"
+                        .to_string()
+                } else if req.url.contains("/directory/all_items/") {
+                    log::info!("direct: qemu mock directory (signed, no network)");
+                    "{\"code\":0,\"data\":{\"item_data_list\":[{\"item_id\":\"7000000000000000001\",\"title\":\"第一章\"},{\"item_id\":\"7000000000000000002\",\"title\":\"第二章\"}]}}"
+                        .to_string()
+                } else if req.url.contains("/batch_full/") {
+                    log::info!("direct: qemu mock chapter (signed, no network)");
+                    format!(
+                        "{{\"code\":0,\"data\":[{{\"item_id\":\"7000000000000000001\",\"title\":\"第一章\",\"content\":\"{}\",\"crypt_status\":1}}]}}",
+                        self.chapter_b64
+                    )
+                } else {
+                    return Err(DirectError::Transport(format!(
+                        "mock: unexpected {}",
+                        req.url
+                    )));
+                };
+                Ok(DirectResponse {
+                    status: 200,
+                    body: body.into_bytes(),
+                })
+            }
+        }
+
+        // 测试向量身份（非真实设备）：secret 与 mock 正文
+        // 加密密钥配对，只在 QEMU mock 链用。
+        let identity = DeviceIdentity {
+            device_id: String::from("1234567890123456"),
+            install_id: String::from("1234567890123457"),
+            openudid: String::from("0123456789abcdef"),
+            cdid: String::from("12345678-1234-4234-8234-123456789abc"),
+            secret_key: String::from("00112233445566778899AABBCCDDEEFF"),
+        };
+        // mock 正文密文：与 direct-client 单测同向量
+        // （iv=07*16，gzip("<p>第一段。</p><p>第二段 &amp; 结尾。</p>")）。
+        let chapter_b64 = mock_chapter_b64();
+        let client = DirectClient::new(identity).map_err(|e| e.message())?;
+        let entropy = SignEntropy {
+            timestamp_secs: 1_767_225_600,
+            ladon_random: [1, 2, 3, 4],
+            argus_rand: 12345,
+            gorgon_random: [5, 6],
+        };
+        let mut mock = MockTransport { chapter_b64 };
+        let hits = client
+            .search(&mut mock, query, &entropy)
+            .map_err(|e| e.message())?;
+        let first = hits
+            .first()
+            .ok_or_else(|| String::from("mock: no hits"))?
+            .clone();
+        let chapters = client
+            .directory(&mut mock, &first.book_id, &entropy)
+            .map_err(|e| e.message())?;
+        let content = client
+            .chapter(&mut mock, &first.book_id, &chapters[0].item_id, &entropy)
+            .map_err(|e| e.message())?;
+        log::info!(
+            "direct: qemu mock chain ok hits={} chapters={} paragraphs={} first={}",
+            hits.len(),
+            chapters.len(),
+            content.paragraphs.len(),
+            content
+                .paragraphs
+                .first()
+                .map(String::as_str)
+                .unwrap_or("-")
+        );
+        Ok(hits)
+    }
+
+    #[cfg(feature = "qemu")]
+    fn mock_chapter_b64() -> String {
+        // 由 direct-client 单测同法生成后钉住（见
+        // crates/direct-client/src/tests.rs encrypted_chapter）。
+        String::from(MOCK_CHAPTER_B64)
+    }
+
+    #[cfg(feature = "qemu")]
+    const MOCK_CHAPTER_B64: &str = "BwcHBwcHBwcHBwcHBwcHByH2xeJJ9YN68PE6G7CobtymnGxwWqXiWXr7SA6G0BTakos9I9MAag30DxT4BtnIn+yeJDEdU1liOC/5Dt69Jr9fsgcqENYeWVGvUcmroYzS";
 }

@@ -1,0 +1,23 @@
+[package]
+name = "direct-client"
+version = "0.1.0"
+edition = "2021"
+description = "On-device direct client for the fanqie-mp4 reader: search / directory / chapter content straight from the upstream, no self-hosted backend. Pure logic, blocking transport supplied by firmware."
+license = "GPL-3.0-only"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+reader-core = { path = "../reader-core", default-features = false }
+sync-client = { path = "../sync-client", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+aes = { version = "0.8", default-features = false }
+cbc = { version = "0.1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+md-5 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
